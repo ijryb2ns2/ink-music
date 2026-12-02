@@ -16,7 +16,8 @@ name: Build iOS ipa
 on:
   workflow_dispatch:
   schedule:
-    - cron: '30 5 * * *'
+    - cron: '30 5 * * *'   # 13:30 Taipei / 01:30 US east coast
+    - cron: '30 8 * * *'   # 16:30 Taipei / 04:30 US east coast -- the deepest quiet hours, a second ticket
 
 permissions:
   contents: read

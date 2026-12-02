@@ -16,6 +16,7 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      - path: Assets.xcassets        # AppIcon: the store icon's recipe (tools/make-icon.py), at 1024
       - path: ../../app/src/main/res/font
         buildPhase: resources
       - path: ../../app/src/main/assets/ink-radio.json
@@ -43,6 +44,9 @@ targets:
         CFBundleDisplayName: ink music
         CFBundleShortVersionString: "0.1"
         CFBundleVersion: "1"
+        CFBundleIcons:
+          CFBundlePrimaryIcon:
+            CFBundleIconName: AppIcon
         UILaunchScreen:
           UIColorName: ""
         UIBackgroundModes: [audio]

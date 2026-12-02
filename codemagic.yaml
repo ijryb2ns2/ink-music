@@ -10,8 +10,7 @@ workflows:
     environment:
       java: 21
       xcode: latest
-      caches:
-        - gradle
+      # (caches: the field left the schema -- set gradle caching in Codemagic's "Caching" tab if wanted)
     scripts:
       # The Kotlin screens as an iosArm64 framework, as tools/build-ios.sh builds it
       - name: Kotlin framework (ios/)

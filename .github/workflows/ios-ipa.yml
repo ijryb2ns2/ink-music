@@ -8,10 +8,15 @@
 # makes). With a paid Apple Developer account, say so and the signing step can be added from repository secrets.
 #
 # Run it: Actions tab -> "Build iOS ipa" -> Run workflow (pick the branch), then download the artifact below the run.
+# The schedule below (2026-12-02): the macOS pool's peak hours (US business hours) kept dropping queued jobs, so it
+# also runs itself daily at 05:30 UTC -- 13:30 in Taipei, half past one at night on the US east coast, when the pool
+# is emptiest. Remove the schedule once an ipa is out (or keep it: it is free, and a new artifact each day).
 name: Build iOS ipa
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '30 5 * * *'
 
 permissions:
   contents: read
@@ -23,7 +28,8 @@ concurrency:
 jobs:
   ipa:
     name: Build the ipa (macOS, unsigned)
-    runs-on: macos-latest
+    # macos-15 pinned (2026-12-02): macos-latest rides whichever image is new and scarce; the settled pool takes jobs
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4

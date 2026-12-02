@@ -1,0 +1,30 @@
+# A one-off probe (2026-12-02): which macOS runner labels can actually get a machine right now?
+# The arm64 pool kept dropping jobs ("not acquired by Runner after multiple attempts"), so each label gets a tiny
+# job; whichever finishes proves that label has capacity. The Intel (x64) pool compiles iosArm64 just as well
+# (Kotlin/Native cross-compiles), so if macos-13 gets a machine fast, the ipa build moves there. Delete when done.
+name: Probe macOS runners
+
+on:
+  workflow_dispatch:
+
+jobs:
+  intel-13:
+    runs-on: macos-13
+    timeout-minutes: 10
+    steps:
+      - run: echo "macos-13 ACQUIRED"; uname -m; sw_vers -productVersion
+  arm-14:
+    runs-on: macos-14
+    timeout-minutes: 10
+    steps:
+      - run: echo "macos-14 ACQUIRED"; uname -m; sw_vers -productVersion
+  arm-15:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - run: echo "macos-15 ACQUIRED"; uname -m; sw_vers -productVersion
+  latest:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - run: echo "macos-latest ACQUIRED"; uname -m; sw_vers -productVersion

@@ -11,17 +11,19 @@ import kotlin.concurrent.Volatile
 object Similar {
     data class Track(val title: String, val artist: String, val weight: Double)
 
+    private val deezerIdsGuard = Guard() // core's own lock (2026-12-02, the iPhone: common code has no synchronized)
     private val deezerIds = HashMap<String, Long?>()
 
     /** Deezer's id for an artist, by name (the first whose name is theirs). */
     private fun deezerId(artist: String): Long? {
         val k = artist.lowercase().trim()
-        synchronized(deezerIds) { if (deezerIds.containsKey(k)) return deezerIds[k] }
+        val (known, cached) = deezerIdsGuard.run { deezerIds.containsKey(k) to deezerIds[k] }
+        if (known) return cached
         val id = runCatching {
             val a = JSONObject(Curation.get("https://api.deezer.com/search/artist?q=${urlEncode(artist)}&limit=5")).optJSONArray("data") ?: return@runCatching null
             (0 until a.length()).map { a.getJSONObject(it) }.firstOrNull { Curation.folded(it.optString("name")) == Curation.folded(artist) }?.optLong("id")
         }.getOrNull()
-        synchronized(deezerIds) { deezerIds[k] = id }
+        deezerIdsGuard.run { deezerIds[k] = id }
         return id
     }
 
@@ -82,7 +84,7 @@ object Similar {
     /** ListenBrainz's own pick of its algorithms (listening sessions over twenty years), as its artist pages use. */
     private const val ALGORITHM = "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
     private const val DAY = 24L * 3600 * 1000
-    private val labsGate = Any()
+    private val labsGate = Guard() // one ask at a time (core's lock; 2026-12-02: common code has no synchronized)
 
     /**
      * ListenBrainz's artists most like this one (2026-11-24: a second opinion beside Last.fm's, from what its listeners
@@ -94,7 +96,7 @@ object Similar {
         val id = Socials.id(d, artist) ?: return emptyList()
         val f = File(d, "lb-similar-$id")
         val kept = if (f.exists() && nowMs() - f.lastModified() < 7 * DAY) runCatching { f.readText() }.getOrNull() else null
-        val text = kept ?: synchronized(labsGate) {
+        val text = kept ?: labsGate.run {
             runCatching {
                 val r = http("$LABS?artist_mbids=$id&algorithm=$ALGORITHM", headers = mapOf("User-Agent" to AGENT, "Accept" to "application/json"),
                     connectMs = 8_000, readMs = 15_000)
@@ -151,7 +153,7 @@ object Similar {
         val lb = listenBrainz.associate { Curation.folded(it.first) to it.second }
         val lf = lastFm.associate { Curation.folded(it.first) to it.second }
         val names = LinkedHashMap<String, String>()
-        (lastFm + listenBrainz).forEach { names.putIfAbsent(Curation.folded(it.first), it.first) }
+        (lastFm + listenBrainz).forEach { val k = Curation.folded(it.first); if (!names.containsKey(k)) names[k] = it.first }
         return names.map { (k, name) ->
             val a = lf[k]; val b = lb[k]
             name to if (a != null && b != null) .6 + .4 * maxOf(a, b) else .55 * (a ?: b ?: 0.0)

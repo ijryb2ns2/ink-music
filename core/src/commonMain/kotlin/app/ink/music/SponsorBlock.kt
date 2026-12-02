@@ -8,11 +8,13 @@ package app.ink.music
  * Blocking; kept for the run.
  */
 object SponsorBlock {
+    private val guard = Guard() // core's own lock (2026-12-02, the iPhone: common code has no synchronized)
     private val kept = HashMap<String, List<LongRange>>()
 
     /** The parts of `video` (a YouTube id, no "y") that aren't music, in ms, in order; none where nobody's marked any. */
     fun notMusic(video: String): List<LongRange> {
-        synchronized(kept) { kept[video]?.let { return it } }
+        val known = guard.run { kept[video] }
+        if (known != null) return known
         val hash = sha256(video.encodeToByteArray()).hex()
         val got = runCatching {
             val r = http("https://sponsor.ajay.app/api/skipSegments/${hash.take(4)}?categories=" + urlEncode("[\"music_offtopic\"]"),
@@ -33,7 +35,7 @@ object SponsorBlock {
                         }.sortedBy { it.first }
                 }.orEmpty()
         }.getOrElse { return emptyList() }
-        synchronized(kept) { kept[video] = got }
+        guard.run { kept[video] = got }
         return got
     }
 }

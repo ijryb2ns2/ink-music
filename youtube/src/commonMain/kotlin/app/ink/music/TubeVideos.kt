@@ -48,7 +48,7 @@ object TubeVideos {
         var body = JSONObject().put("browseId", channel).put("params", VIDEOS_TAB)
         for (i in 0 until pages.coerceAtLeast(1)) {
             val page = runCatching { post(WEB, "browse", web, body) }.getOrNull() ?: break
-            read(page).forEach { out.putIfAbsent(it.id, it) }
+            read(page).forEach { if (!out.containsKey(it.id)) out[it.id] = it }
             // the grid's last item is what asks for more (the first continuationItemRenderer on the page): its token, if there's more. Not any
             // continuation on the page: the sort chips (latest, popular, oldest) have theirs too, and the last of those
             // answered the channel's front page, no videos (2026-11-12)

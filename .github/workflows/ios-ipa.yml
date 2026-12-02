@@ -1,0 +1,82 @@
+# ink music on an iPhone: build the .ipa on a GitHub macOS runner and upload it as an artifact.
+#
+# Why CI and not here: Kotlin/Native's iosArm64 framework and Apple's signing tools (xcodebuild, codesign)
+# run only on macOS, so the ipa is built on macos-latest exactly the way tools/build-ios.sh does it on a Mac.
+#
+# The artifact is UNSIGNED (no Apple certificate in CI): install it with Sideloadly, AltStore or SideStore,
+# which sign it with your own Apple ID (a free account's builds last 7 days, like the ones tools/build-ios.sh
+# makes). With a paid Apple Developer account, say so and the signing step can be added from repository secrets.
+#
+# Run it: Actions tab -> "Build iOS ipa" -> Run workflow (pick the branch), then download the artifact below the run.
+name: Build iOS ipa
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    name: Build the ipa (macOS, unsigned)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      # The Kotlin screens as an iosArm64 framework, as tools/build-ios.sh builds it
+      - name: Kotlin framework (ios/)
+        run: ./gradlew -q -Pios -PdesktopOnly -PphoneOnly :ios:linkReleaseFrameworkIosArm64
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Make the Xcode project (ios/app/project.yml)
+        working-directory: ios/app
+        run: xcodegen generate --quiet
+
+      # Unsigned: no Apple certificate here, so signing is left to Sideloadly/AltStore/SideStore on the installer's side
+      - name: Build the app (xcodebuild)
+        working-directory: ios/app
+        run: |
+          xcodebuild -quiet -project InkMusic.xcodeproj -scheme InkMusic -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package the ipa
+        working-directory: ios/app
+        run: |
+          app="build/Build/Products/Release-iphoneos/ink music.app"
+          ls -d "$app"
+          rm -rf Payload && mkdir Payload
+          cp -R "$app" Payload/          # -y keeps the framework's symlinks
+          zip -qry "ink-music-ios-unsigned-${GITHUB_SHA:0:7}.ipa" Payload
+          ls -lh *.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ink-music-ios-unsigned
+          path: ios/app/*.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Say what was built
+        run: |
+          {
+            echo "### ink music for iPhone"
+            echo ""
+            echo "Download **ink-music-ios-unsigned** below this run, then install it on the iPhone with"
+            echo "Sideloadly, AltStore or SideStore (they sign it with your own Apple ID; a free account"
+            echo "signs for 7 days). On a Mac of your own, \`tools/build-ios.sh\` signs and installs directly."
+          } >> "$GITHUB_STEP_SUMMARY"

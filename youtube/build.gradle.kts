@@ -18,6 +18,8 @@ kotlin {
         commonMain.dependencies {
             // the shared JSON, network and hashes
             implementation(project(":core"))
+            // a common pause (SpotifyLists' retry): Thread.sleep is the JVM's alone, delay runs everywhere (2026-12-02)
+            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
         }
         jvmMain.dependencies {
             // Android has its own org.json; the desktop brings one

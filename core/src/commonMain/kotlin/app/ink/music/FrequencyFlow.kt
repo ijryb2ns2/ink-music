@@ -39,28 +39,34 @@ object FrequencyFlow {
         return near - (if (listeners >= 1_500_000) .15 else 0.0)
     }
 
+    // Guard's around the two caches (2026-12-02, the iPhone: common code has no synchronized -- Guard is core's own
+    // lock, Java's synchronized on the JVM and NSRecursiveLock on the iPhone, as elsewhere in core)
+    private val gainsGuard = Guard()
     private val gains = HashMap<String, Double?>()
+    private val heardGuard = Guard()
     private val heard = HashMap<String, Long?>()
 
     /** A song's loudness by Deezer (its gain, dB; blocking, two reads, kept for the run), or null. */
     fun gain(title: String, artist: String): Double? {
         val k = "$title\u0000$artist".lowercase()
-        synchronized(gains) { if (gains.containsKey(k)) return gains[k] }
+        val (known, cached) = gainsGuard.run { gains.containsKey(k) to gains[k] }
+        if (known) return cached
         val g = runCatching {
             val a = JSONObject(Curation.get("https://api.deezer.com/search/track?q=${urlEncode("artist:\"${artist.substringBefore(", ")}\" track:\"$title\"")}&limit=1"))
                 .optJSONArray("data")?.optJSONObject(0) ?: return@runCatching null
             JSONObject(Curation.get("https://api.deezer.com/track/${a.optLong("id")}")).optDouble("gain").takeIf { !it.isNaN() && it != 0.0 }
         }.getOrNull()
-        synchronized(gains) { gains[k] = g }
+        gainsGuard.run { gains[k] = g }
         return g
     }
 
     /** A song's Last.fm listeners (blocking, one read, kept for the run), or null. */
     fun listeners(title: String, artist: String, key: String): Long? {
         val k = "$title\u0000$artist".lowercase()
-        synchronized(heard) { if (heard.containsKey(k)) return heard[k] }
+        val (known, cached) = heardGuard.run { heard.containsKey(k) to heard[k] }
+        if (known) return cached
         val l = Gems.heard(title, artist, key)?.listeners
-        synchronized(heard) { heard[k] = l }
+        heardGuard.run { heard[k] = l }
         return l
     }
 }

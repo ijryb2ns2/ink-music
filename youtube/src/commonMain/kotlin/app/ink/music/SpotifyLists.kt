@@ -1,5 +1,9 @@
 package app.ink.music
 
+import kotlin.concurrent.Volatile
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+
 /**
  * Public Spotify playlists read for INK's picks, song data only (the phone's since 2026-11-07; shared with the computer
  * since the same day, with the magazines' own lists): each list's public embed page, the track list in the page's own
@@ -34,7 +38,7 @@ object SpotifyLists {
         if (first.isNotEmpty()) return first
         // none answered at all (2026-11-23: the phone's network not up yet as the app started, every list "unable to
         // resolve host", and INK went half a day without them): once more, a few seconds on
-        Thread.sleep(5_000)
+        runBlocking { delay(5_000) } // the pause, common everywhere (Thread.sleep is the JVM's alone; 2026-12-02)
         return read(now, log)
     }
 

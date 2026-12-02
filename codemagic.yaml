@@ -1,0 +1,41 @@
+# ink music on an iPhone via Codemagic (2026-12-02): the same unsigned build as .github/workflows/ios-ipa.yml,
+# for when GitHub's macOS pool has no capacity (it did not, at peak). Manual only for now -- start it from
+# Codemagic's Builds page -- so it does not spend the free minutes on every push. The ipa it produces installs
+# the same way: Sideloadly / AltStore / SideStore sign it with the installer's own Apple ID.
+workflows:
+  ios-ipa:
+    name: Build the ipa (unsigned)
+    max_build_duration: 90
+    instance_type: mac_mini_m2
+    environment:
+      java: 21
+      xcode: latest
+      caches:
+        - gradle
+    scripts:
+      # The Kotlin screens as an iosArm64 framework, as tools/build-ios.sh builds it
+      - name: Kotlin framework (ios/)
+        script: ./gradlew -q -Pios -PdesktopOnly -PphoneOnly :ios:linkReleaseFrameworkIosArm64
+      - name: Install xcodegen
+        script: brew install xcodegen
+      - name: Make the Xcode project (ios/app/project.yml)
+        script: cd ios/app && xcodegen generate --quiet
+      # Unsigned, as on GitHub's runners: signing is left to Sideloadly/AltStore/SideStore on the installer's side
+      - name: Build the app (xcodebuild)
+        script: |
+          cd ios/app
+          xcodebuild -quiet -project InkMusic.xcodeproj -scheme InkMusic -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package the ipa
+        script: |
+          cd ios/app
+          app="build/Build/Products/Release-iphoneos/ink music.app"
+          ls -d "$app"
+          rm -rf Payload && mkdir Payload
+          cp -R "$app" Payload/
+          zip -qry "ink-music-ios-unsigned.ipa" Payload
+          ls -lh *.ipa
+    artifacts:
+      - ios/app/*.ipa

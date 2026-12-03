@@ -36,7 +36,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: app.ink.music.iphone
         PRODUCT_NAME: ink music
         FRAMEWORK_SEARCH_PATHS: $(SRCROOT)/../build/bin/iosArm64/releaseFramework
-        TARGETED_DEVICE_FAMILY: "1"
+        # 1 and 2: the phone's and the pad's. iPhone-only made iPad run it in a letterboxed compatibility window
+        TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO
     info:
       path: Info.plist
@@ -54,6 +55,12 @@ targets:
         UIStatusBarStyle: UIStatusBarStyleLightContent
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # the pad turns any way it likes; the phone stays in its portrait
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         CADisableMinimumFrameDurationOnPhone: true
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

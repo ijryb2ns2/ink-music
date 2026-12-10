@@ -30,6 +30,9 @@ object Moving {
     private val _artistVideo = MutableStateFlow(Store.get("moving.artist") != "off")
     val artistVideo: StateFlow<Boolean> = _artistVideo
 
+    private val _artistDither = MutableStateFlow(Store.get("moving.artistDither") == "on")
+    val artistDither: StateFlow<Boolean> = _artistDither
+
     private val _lockScreen = MutableStateFlow(Store.get("moving.lock") != "off")
     val lockScreen: StateFlow<Boolean> = _lockScreen
 
@@ -37,11 +40,13 @@ object Moving {
         on: Boolean = _on.value,
         canvasOn: Boolean = _canvasOn.value,
         artistVideo: Boolean = _artistVideo.value,
+        artistDither: Boolean = _artistDither.value,
         lockScreen: Boolean = _lockScreen.value,
     ) {
         _on.value = on; Store.set("moving.on", if (on) "on" else "off")
         _canvasOn.value = canvasOn; Store.set("moving.canvas", if (canvasOn) "on" else "off")
         _artistVideo.value = artistVideo; Store.set("moving.artist", if (artistVideo) "on" else "off")
+        _artistDither.value = artistDither; Store.set("moving.artistDither", if (artistDither) "on" else "off")
         _lockScreen.value = lockScreen; Store.set("moving.lock", if (lockScreen) "on" else "off")
     }
 }
@@ -226,12 +231,14 @@ object MotionCover {
         val text = get("$CATALOG/us/search?term=$term&types=albums&limit=10&extend=editorialVideo", bearer)
         val hits = JSONObject(text).optJSONObject("results")?.optJSONObject("albums")?.optJSONArray("data") ?: return null
         val a = Search.fold(artist); val r = Search.fold(cut(album))
-        for (i in 0 until hits.length()) {
-            val at = hits.optJSONObject(i)?.optJSONObject("attributes") ?: continue
+        fun extract(i: Int, exact: Boolean): MotionPack? {
+            val at = hits.optJSONObject(i)?.optJSONObject("attributes") ?: return null
             val theirArtist = Search.fold(at.optString("artistName"))
-            if (!(theirArtist == a || theirArtist.startsWith("$a ") || a.startsWith("$theirArtist "))) continue
-            if (Search.fold(cut(at.optString("name"))) != r) continue
-            val v = at.optJSONObject("editorialVideo") ?: continue
+            if (!(theirArtist == a || theirArtist.startsWith("$a ") || a.startsWith("$theirArtist "))) return null
+            val theirAlbum = Search.fold(cut(at.optString("name")))
+            val matches = if (exact) theirAlbum == r else (theirAlbum == r || (r.length >= 3 && (theirAlbum.startsWith("$r ") || r.startsWith("$theirAlbum "))))
+            if (!matches) return null
+            val v = at.optJSONObject("editorialVideo") ?: return null
             val squareEntry = listOf("motionDetailSquare", "motionSquareVideo1x1").firstNotNullOfOrNull {
                 v.optJSONObject(it)?.takeIf { o -> o.optString("video").startsWith("http") }
             }
@@ -240,14 +247,16 @@ object MotionCover {
             }
             val squareUrl = squareEntry?.optString("video")?.takeIf { it.startsWith("http") }
             val tallUrl = tallEntry?.optString("video")?.takeIf { it.startsWith("http") }
-            if (squareUrl == null && tallUrl == null) continue
+            if (squareUrl == null && tallUrl == null) return null
             return MotionPack(
                 squareUrl = squareUrl,
                 tallUrl = tallUrl,
-                squarePreview = previewUrl(squareEntry, 768, 768),
-                tallPreview = previewUrl(tallEntry, 768, 1024),
+                squarePreview = previewUrl(squareEntry, 1400, 1400),
+                tallPreview = previewUrl(tallEntry, 1200, 1600),
             )
         }
+        for (i in 0 until hits.length()) extract(i, exact = true)?.let { return it }
+        for (i in 0 until hits.length()) extract(i, exact = false)?.let { return it }
         return null
     }
 
@@ -312,11 +321,9 @@ object MotionCover {
                 val sqP = e.optString("squarePreview").ifEmpty { null }
                 val tlP = e.optString("tallPreview").ifEmpty { null }
                 val v = e.optInt("v", 1)
-                if (k.startsWith("artist:") || v >= 2) {
+                if (k.startsWith("artist:") || v >= 3 || (v >= 2 && (sq != null || tl != null))) {
                     val pack = if (sq != null || tl != null) MotionPack(sq, tl, sqP, tlP) else null
                     known[k] = pack to at
-                } else if (sq == null) {
-                    known[k] = null to at
                 }
             }
         }
@@ -328,7 +335,7 @@ object MotionCover {
             val o = JSONObject()
             known.forEach { (k, v) ->
                 val p = v.first
-                val item = JSONObject().put("v", 2).put("url", p?.squareUrl ?: "").put("at", v.second)
+                val item = JSONObject().put("v", 3).put("url", p?.squareUrl ?: "").put("at", v.second)
                 p?.tallUrl?.let { item.put("tallUrl", it) }
                 p?.squarePreview?.let { item.put("squarePreview", it) }
                 p?.tallPreview?.let { item.put("tallPreview", it) }

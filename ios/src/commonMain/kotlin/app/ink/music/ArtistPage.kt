@@ -115,10 +115,14 @@ fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
                 Column(Modifier.widthIn(max = 900.dp).fillMaxWidth().cascade(0, opened)) {
                     val photo = i?.photo
                     val artistName = i?.name ?: name
+                    val artistDither by Moving.artistDither.collectAsState()
                     if (photo != null || waiting) BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomStart) {
                         val side = minOf(maxWidth, 560.dp)
                         Box(Modifier.size(side).align(Alignment.Center)) {
-                            if (photo != null) Dithered(photo, Modifier.fillMaxSize())
+                            if (photo != null) {
+                                if (artistDither) Dithered(photo, Modifier.fillMaxSize())
+                                else Cover(photo, 1080, artistName, Modifier.fillMaxSize())
+                            }
                             ArtistVideo(artistName, Modifier.fillMaxSize())
                             Box(
                                 Modifier.fillMaxSize().background(

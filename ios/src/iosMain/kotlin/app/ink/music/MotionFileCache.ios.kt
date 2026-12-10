@@ -43,8 +43,8 @@ object LockArtworkBridge {
  * [MPMediaItemAnimatedArtwork] can play crisp, hardware-decoded looping covers on the Lock Screen.
  */
 object MotionFileCache {
-    private const val MAX_CACHE_BYTES = 64L * 1024L * 1024L
-    private const val MAX_VIDEO_BYTES = 25L * 1024L * 1024L
+    private const val MAX_CACHE_BYTES = 128L * 1024L * 1024L
+    private const val MAX_VIDEO_BYTES = 35L * 1024L * 1024L
     private const val MAX_SEGMENTS = 64
     private const val AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
@@ -88,23 +88,35 @@ object MotionFileCache {
         }
     }
 
+    private sealed class VideoSlot {
+        data class Ready(val path: String) : VideoSlot()
+        data class Pending(val waiter: CompletableDeferred<String?>, val amOwner: Boolean) : VideoSlot()
+    }
+
     suspend fun videoPath(sourceUrl: String): String? {
         if (!sourceUrl.startsWith("https://")) return null
         val fileName = "${md5(sourceUrl)}.mp4"
         val dest = "$dir/$fileName"
 
-        val existingOrWaiter: Any = lock.run {
+        val slot: VideoSlot = lock.run {
             val fm = NSFileManager.defaultManager
             if (fm.fileExistsAtPath(dest) && fileSize(fm, dest) > 1024L) {
                 touchFile(fm, dest)
-                return@run dest
+                return@run VideoSlot.Ready(dest)
             }
-            inFlight[fileName] ?: CompletableDeferred<String?>().also { inFlight[fileName] = it }
+            val existing = inFlight[fileName]
+            if (existing != null) {
+                VideoSlot.Pending(existing, amOwner = false)
+            } else {
+                val created = CompletableDeferred<String?>()
+                inFlight[fileName] = created
+                VideoSlot.Pending(created, amOwner = true)
+            }
         }
-        if (existingOrWaiter is String) return existingOrWaiter
-        val waiter = existingOrWaiter as CompletableDeferred<String?>
-        val amOwner = lock.run { inFlight[fileName] === waiter }
-        if (!amOwner) return waiter.await()
+        if (slot is VideoSlot.Ready) return slot.path
+        val pending = slot as VideoSlot.Pending
+        if (!pending.amOwner) return pending.waiter.await()
+        val waiter = pending.waiter
 
         val tmp = "$dest.${nowMs()}.tmp"
         var result: String? = null
@@ -219,7 +231,7 @@ object MotionFileCache {
                             fallbackPixels = pixels
                             fallbackUrl = url
                         }
-                        val bw = Regex("""(?:^|,)BANDWIDTH=(\d+)""").find(info)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                        val bw = Regex("""(?:^|[:,])BANDWIDTH=(\d+)""").find(info)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
                         val codecs = Regex("""CODECS="([^"]+)"""").find(info)?.groupValues?.get(1).orEmpty()
                         val codecBonus = when {
                             "avc1" in codecs -> 2_000_000_000L
@@ -227,7 +239,7 @@ object MotionFileCache {
                             else -> 0L
                         }
                         val score = codecBonus + bw
-                        if (minOf(w, h) <= 1080 && (pixels > bestPixels || (pixels == bestPixels && score > bestScore))) {
+                        if (minOf(w, h) <= 2160 && (pixels > bestPixels || (pixels == bestPixels && score > bestScore))) {
                             bestUrl = url
                             bestPixels = pixels
                             bestScore = score

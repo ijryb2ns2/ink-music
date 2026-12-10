@@ -6,6 +6,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -830,8 +832,7 @@ actual object Sound {
                     }
                 }
                 if (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true) {
-                    val pack = (if (resolved.album.isNotBlank()) MotionCover.pack(resolved.artist, resolved.album) else null)
-                        ?: MotionCover.packForSong(resolved.artist, resolved.title)
+                    val pack = resolveMotionPack(resolved)
                     pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
                     pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
                 }
@@ -843,8 +844,7 @@ actual object Sound {
         } else {
             if (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true) {
                 Here.work.launch {
-                    val pack = (if (n.album.isNotBlank()) MotionCover.pack(n.artist, n.album) else null)
-                        ?: MotionCover.packForSong(n.artist, n.title)
+                    val pack = resolveMotionPack(n)
                     pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
                     pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
                 }
@@ -934,6 +934,29 @@ actual object Sound {
 
     private fun songKey(s: Song) = "${s.artist}\u0000${s.album}\u0000${s.title}"
 
+    private fun primaryArtist(artist: String): String =
+        artist.substringBefore(", ").substringBefore(" & ").substringBefore(" feat. ").substringBefore(" ft. ").trim()
+
+    private fun resolveMotionPack(s: Song): MotionCover.MotionPack? {
+        val primary = primaryArtist(s.artist)
+        if (s.album.isNotBlank()) {
+            MotionCover.pack(primary, s.album)?.let { return it }
+            if (primary != s.artist) MotionCover.pack(s.artist, s.album)?.let { return it }
+        }
+        return MotionCover.packForSong(primary, s.title)
+            ?: if (primary != s.artist) MotionCover.packForSong(s.artist, s.title) else null
+    }
+
+    private fun hiResCoverId(id: String): String {
+        if ("lh3.googleusercontent.com" in id) {
+            return id.replace(Regex("""=w(\d+)-h\1(?=\b|-|$)"""), "=w1400-h1400")
+        }
+        if ("mzstatic.com" in id) {
+            return id.replace(Regex("""/\d+x\d+bb\."""), "/1400x1400bb.")
+        }
+        return id
+    }
+
     /** The song's cover (plus iOS 26+ animated Lock Screen artwork) read once per track/album. */
     private fun cover(s: Song) {
         if (s.kind == "station") {
@@ -944,7 +967,8 @@ actual object Sound {
         val id = s.cover
         if (id != null && artFor != id) {
             scope.launch {
-                val bytes = Images.bytes(id, 600) ?: return@launch
+                val hiId = hiResCoverId(id)
+                val bytes = Images.bytes(hiId, 1400) ?: Images.bytes(id, 1400) ?: return@launch
                 val img = UIImage.imageWithData(bytes.toNSData()) ?: return@launch
                 artImg = img
                 art = MPMediaItemArtwork(boundsSize = img.size) { _ -> img }
@@ -959,8 +983,7 @@ actual object Sound {
         val key = songKey(s)
         if (animSongKey == key && animEntries != null) return
         Here.work.launch {
-            val pack = (if (s.album.isNotBlank()) MotionCover.pack(s.artist, s.album) else null)
-                ?: MotionCover.packForSong(s.artist, s.title)
+            val pack = resolveMotionPack(s)
             if (pack == null || (pack.squareUrl == null && pack.tallUrl == null)) {
                 scope.launch {
                     if (queue.getOrNull(index)?.let(::songKey) == key) {
@@ -970,21 +993,37 @@ actual object Sound {
                 }
                 return@launch
             }
-            val packKey = "${pack.squareUrl.orEmpty()}|${pack.tallUrl.orEmpty()}"
             MotionFileCache.pin(listOfNotNull(pack.squareUrl, pack.tallUrl))
-            pack.tallUrl?.let { MotionFileCache.prefetch(it) }
-            pack.squareUrl?.let { MotionFileCache.prefetch(it) }
+            // Wait until the local .mp4 files are verified on disk before publishing MPMediaItemAnimatedArtwork,
+            // so iOS 26 mediaremoted never receives nil or a background timeout and freezes on a static frame.
+            val (squarePath, tallPath) = coroutineScope {
+                val sq = async { pack.squareUrl?.let { MotionFileCache.videoPath(it) } }
+                val tl = async { pack.tallUrl?.let { MotionFileCache.videoPath(it) } }
+                sq.await() to tl.await()
+            }
+            val readySquareUrl = if (squarePath != null) pack.squareUrl else null
+            val readyTallUrl = if (tallPath != null) pack.tallUrl else null
+            if (readySquareUrl == null && readyTallUrl == null) {
+                scope.launch {
+                    if (queue.getOrNull(index)?.let(::songKey) == key) {
+                        animKey = null; animSongKey = null; animEntries = null
+                        tell()
+                    }
+                }
+                return@launch
+            }
+            val packKey = "${readySquareUrl.orEmpty()}|${readyTallUrl.orEmpty()}"
             scope.launch {
                 if (queue.getOrNull(index)?.let(::songKey) != key) return@launch
                 if (animKey != packKey || animEntries == null) {
-                    val sqId = pack.squareUrl?.let { md5(it) }
-                    val tlId = pack.tallUrl?.let { md5(it) }
+                    val sqId = readySquareUrl?.let { md5(it) }
+                    val tlId = readyTallUrl?.let { md5(it) }
                     val created = LockArtworkBridge.driver?.createEntries(
                         squareArtworkId = sqId,
-                        squareVideoUrl = pack.squareUrl,
+                        squareVideoUrl = readySquareUrl,
                         squarePreviewUrl = pack.squarePreview,
                         tallArtworkId = tlId,
-                        tallVideoUrl = pack.tallUrl,
+                        tallVideoUrl = readyTallUrl,
                         tallPreviewUrl = pack.tallPreview,
                         fallbackImage = artImg,
                     ).orEmpty().mapNotNull { (k, v) -> if (k != null && v != null) k to v else null }.toMap()

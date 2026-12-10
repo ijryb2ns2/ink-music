@@ -402,6 +402,7 @@ private fun LookPart(opened: Long) {
     val movingOn by Moving.on.collectAsState()
     val canvasOn by Moving.canvasOn.collectAsState()
     val artistVideo by Moving.artistVideo.collectAsState()
+    val artistDither by Moving.artistDither.collectAsState()
     val lockScreenArt by Moving.lockScreen.collectAsState()
     val motionChoice by Moves.chosen.collectAsState()
     val rowOpen = rememberOpened("BEHIND THE PLAYER")
@@ -425,8 +426,23 @@ private fun LookPart(opened: Long) {
             "animated album art on your iOS 26+ lock screen, even when moving covers or canvas behind player are off") {
             Pick(listOf("on" to lockScreenArt, "off" to !lockScreenArt)) { Moving.set(lockScreen = it == 0) }
         }
-        SettingRow("ARTIST PAGES", if (artistVideo && movingOn) "video" else "photo", rowOpen, "their photo, or their moving clip where apple music has one") {
-            Pick(listOf("video" to artistVideo, "photo" to !artistVideo)) { Moving.set(artistVideo = it == 0, on = if (it == 0) true else movingOn) }
+        val artistChoice = when {
+            artistDither -> "dither"
+            artistVideo && movingOn -> "video"
+            else -> "photo"
+        }
+        SettingRow("ARTIST PAGES", artistChoice, rowOpen, "clear photo, moving clip over clear photo, or classic dither dots") {
+            Pick(listOf(
+                "video" to (artistChoice == "video"),
+                "photo" to (artistChoice == "photo"),
+                "dither" to (artistChoice == "dither"),
+            )) { i ->
+                when (i) {
+                    0 -> Moving.set(artistVideo = true, artistDither = false, on = true)
+                    1 -> Moving.set(artistVideo = false, artistDither = false)
+                    else -> Moving.set(artistVideo = false, artistDither = true)
+                }
+            }
         }
         SettingRow("THE NAME", "${if (marquee) "moving" else "still"} · $nameSize", rowOpen, "the artist's name along the player's foot") {
             Pick(listOf("moving" to marquee, "still" to !marquee)) { PlayerLook.setMarquee(it == 0) }

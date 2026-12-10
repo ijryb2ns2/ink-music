@@ -103,8 +103,9 @@ fun ListenPlace(top: Dp, foot: Dp) {
     val heardTick by Heard.changed.collectAsState()
     val tubeHistory by Tube.history.collectAsState()
     val albumUpgrades by Tube.albumUpgrades.collectAsState()
-    val tube by produceState<Tube.Library?>(Tube.library.value, who, changed, justYours, albumUpgrades) {
-        value = if (justYours) null else Here.off { Tube.readLibrary() }
+    val tubeLive by Tube.library.collectAsState()
+    val tube by produceState<Tube.Library?>(tubeLive, who, changed, justYours, albumUpgrades, tubeLive) {
+        value = if (justYours) null else (tubeLive ?: Here.off { Tube.readLibrary() })
     }
     val heard by produceState<Listening.Shelves?>(null, changed, heardTick, tube, tubeHistory, blocked, albumUpgrades) {
         value = Here.off {

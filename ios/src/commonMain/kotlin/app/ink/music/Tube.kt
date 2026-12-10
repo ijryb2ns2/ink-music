@@ -64,6 +64,7 @@ object Tube {
     private var albumMapLoaded = false
     private val albumMap = HashMap<String, Song>()
     private val albumTried = HashSet<String>()
+    private val videoThumbIds = HashSet<String>()
 
     private fun loadAlbumMapLocked() {
         if (albumMapLoaded) return
@@ -111,7 +112,7 @@ object Tube {
         .trim()
 
     private fun isOfficialSquare(s: Song): Boolean =
-        s.cover != null && "lh3.googleusercontent.com" in s.cover && s.albumId.isNotBlank()
+        s.cover != null && "lh3.googleusercontent.com" in s.cover && s.albumId.isNotBlank() && guard.run { s.id !in videoThumbIds }
 
     /** Synchronous cached album-version lookup (never blocks). */
     fun cachedAlbum(s: Song): Song {
@@ -150,27 +151,32 @@ object Tube {
         var candidate: InnerTube.Track? = null
         if (s.albumId.startsWith("MPREb")) {
             val albumTracks = runCatching { api.album(s.albumId).second }.getOrDefault(emptyList())
-            candidate = albumTracks.firstOrNull { sameTrack(it) && (it.art?.contains("lh3.googleusercontent.com") == true) }
-                ?: albumTracks.firstOrNull { sameTrack(it) }
+            candidate = albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && (it.art?.contains("lh3.googleusercontent.com") == true) }
+                ?: albumTracks.firstOrNull { sameTrack(it) && !it.art.isNullOrBlank() }
         }
+        val primaryArtist = s.artist.substringBefore(", ").substringBefore(" feat.").substringBefore(" ft.").trim()
         if (candidate == null) {
-            val primaryArtist = s.artist.substringBefore(", ").substringBefore(" feat.").substringBefore(" ft.").trim()
             val queries = listOfNotNull(
                 "$primaryArtist $cleanTitle".trim().takeIf { it.isNotEmpty() },
                 cleanTitle.takeIf { it != "$primaryArtist $cleanTitle".trim() && it.length >= 3 },
             )
             for (q in queries) {
                 val hits = runCatching { api.searchSongs(q, 8) }.getOrDefault(emptyList())
-                candidate = hits.firstOrNull { t -> sameTrack(t) && sameArtist(t) && (t.art?.contains("lh3.googleusercontent.com") == true) }
-                    ?: hits.firstOrNull { t -> sameTrack(t) && (t.art?.contains("lh3.googleusercontent.com") == true) && t.albumId != null }
+                candidate = hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && sameArtist(t) && (t.art?.contains("lh3.googleusercontent.com") == true) && t.albumId != null }
+                    ?: hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && sameArtist(t) && (t.art?.contains("lh3.googleusercontent.com") == true) }
+                    ?: hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && (t.art?.contains("lh3.googleusercontent.com") == true) && t.albumId != null }
                 if (candidate != null) break
             }
         }
-        val resolved = candidate?.takeIf { !it.art.isNullOrBlank() }?.let { song(it) } ?: return s
+        val resolved = candidate?.takeIf { !it.art.isNullOrBlank() }?.let { song(it) }
+            ?: runCatching { FoundCovers.song(File(Here.dir, "covers"), cleanTitle, primaryArtist) }.getOrNull()
+                ?.let { url -> s.copy(cover = url) }
+            ?: return s
         guard.run {
             loadAlbumMapLocked()
             albumMap[s.id] = resolved
             albumMap[resolved.id] = resolved
+            videoThumbIds.remove(resolved.id)
             saveAlbumMapLocked()
         }
         // refresh cached library/history entries in place
@@ -189,9 +195,9 @@ object Tube {
     /** Upgrade a list of YouTube songs in the background (skipping ones already square-album or already attempted). */
     fun upgradeSongs(songs: List<Song>) {
         if (!SoundPrefs.preferAlbumVersion.value) return
-        val todo = songs.filter { it.kind == "youtube" && !isOfficialSquare(it) && ("i.ytimg.com" in (it.cover.orEmpty()) || it.albumId.isBlank()) }
+        val todo = songs.filter { it.kind == "youtube" && !isOfficialSquare(it) }
             .distinctBy { it.id }
-            .take(16)
+            .take(48)
         if (todo.isEmpty()) return
         Here.work.launch {
             todo.forEach { preferAlbum(it) }
@@ -214,6 +220,21 @@ object Tube {
         val shelves = home.filter { s -> s.items.any { it.kind == InnerTube.Kind.RECORD } }
             .map { s -> s.title to s.items.filter { it.kind == InnerTube.Kind.RECORD }.map(::record) }.filter { it.second.isNotEmpty() }
         upgradeSongs(hist + liked)
+        val vidRecords = shelves.flatMap { it.second }.filter { "i.ytimg.com" in it.cover.orEmpty() }
+        if (vidRecords.isNotEmpty() && SoundPrefs.preferAlbumVersion.value) {
+            Here.work.launch {
+                val fixed = HashMap<String, String>()
+                vidRecords.take(20).forEach { a ->
+                    runCatching { FoundCovers.link(File(Here.dir, "covers"), a.title, a.artist) }.getOrNull()?.let { fixed[a.id] = it }
+                }
+                if (fixed.isNotEmpty()) {
+                    library.value = library.value?.let { lib ->
+                        lib.copy(home = lib.home.map { (t, recs) -> t to recs.map { r -> fixed[r.id]?.let { r.copy(cover = it) } ?: r } })
+                    }
+                    albumUpgrades.value += 1
+                }
+            }
+        }
         return Library(mixes, lists, liked, hist, shelves).also { library.value = it }
     }
 
@@ -257,8 +278,11 @@ object Tube {
     private val found = HashMap<String, Pair<String, Long>>()
     private val guard = Guard()
 
-    fun song(t: InnerTube.Track, record: String? = null): Song = Song(t.videoId, t.title, t.artists.joinToString(", "), t.album ?: record.orEmpty(),
-        t.albumId.orEmpty(), t.art, t.seconds * 1000L, 0, 1, kind = "youtube")
+    fun song(t: InnerTube.Track, record: String? = null): Song {
+        if (t.isVideo || "i.ytimg.com" in t.art.orEmpty()) guard.run { videoThumbIds += t.videoId }
+        return Song(t.videoId, t.title, t.artists.joinToString(", "), t.album ?: record.orEmpty(),
+            t.albumId.orEmpty(), t.art, t.seconds * 1000L, 0, 1, kind = "youtube")
+    }
 
     fun record(i: InnerTube.Item): Album = Album(i.id, i.title, i.subtitle.split(" • ").getOrNull(1) ?: i.subtitle, i.art,
         i.subtitle.split(" • ").lastOrNull()?.toIntOrNull() ?: 0, youtube = true)

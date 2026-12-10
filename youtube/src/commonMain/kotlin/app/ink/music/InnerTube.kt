@@ -19,6 +19,7 @@ class InnerTube(
     data class Track(
         val videoId: String, val title: String, val artists: List<String>,
         val album: String?, val albumId: String?, val seconds: Int, val art: String?,
+        val isVideo: Boolean = false,
     )
 
     /** A record, playlist or artist as a tile or a row: its browse id ("MPREb_", "VL", "UC"). */
@@ -542,8 +543,8 @@ class InnerTube(
         /** The largest picture, square ones asked for at 600 px. */
         private fun art(o: JSONObject?): String? = biggest(o)?.replace(Regex("=w\\d+-h\\d+"), "=w600-h600")
 
-        /** The largest picture under [o], as it is. */
-        private fun biggest(o: JSONObject?): String? {
+        /** The largest thumbnail JSON object under [o]. */
+        private fun biggestObj(o: JSONObject?): JSONObject? {
             var best: JSONObject? = null
             fun look(x: Any?) {
                 when (x) {
@@ -559,8 +560,11 @@ class InnerTube(
                 }
             }
             look(o)
-            return best?.optString("url")?.takeIf { it.isNotEmpty() }
+            return best
         }
+
+        /** The largest picture under [o], as it is. */
+        private fun biggest(o: JSONObject?): String? = biggestObj(o)?.optString("url")?.takeIf { it.isNotEmpty() }
 
         private val TIME = Regex("""^\d{1,2}(:\d{2}){1,2}$""")
 
@@ -596,7 +600,14 @@ class InnerTube(
                 ?.takeIf { it.isNotEmpty() && it != "Song" && it != "Video" && !TIME.matches(it) }?.let { artists += it }
             if (length == 0) runs(r.optJSONArray("fixedColumns")?.optJSONObject(0)?.optJSONObject("musicResponsiveListItemFixedColumnRenderer")
                 ?.optJSONObject("text")).firstOrNull()?.optString("text")?.trim()?.takeIf { TIME.matches(it) }?.let { length = seconds(it) }
-            return Track(videoId, title, artists, album, albumId, length, art(r.optJSONObject("thumbnail")))
+            val thumb = biggestObj(r.optJSONObject("thumbnail"))
+            val rawUrl = thumb?.optString("url").orEmpty()
+            val w = thumb?.optInt("width") ?: 0
+            val h = thumb?.optInt("height") ?: 0
+            val mvType = all(r, "watchEndpointMusicConfig").firstOrNull()?.optString("musicVideoType").orEmpty()
+            val isVid = "i.ytimg.com" in rawUrl || (w > 0 && h > 0 && w > h * 1.15) || (mvType.isNotEmpty() && mvType != "MUSIC_VIDEO_TYPE_ATV")
+            val artUrl = rawUrl.takeIf { it.isNotEmpty() }?.replace(Regex("=w\\d+-h\\d+"), "=w600-h600")
+            return Track(videoId, title, artists, album, albumId, length, artUrl, isVideo = isVid)
         }
 
         /** A tile: a record, playlist or artist; a mix that only plays (no page), as its playlist. */

@@ -21,6 +21,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -33,6 +34,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -41,6 +43,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -63,6 +66,13 @@ import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -1036,36 +1046,378 @@ fun Pixel(rows: List<String>, name: String, colour: Color, modifier: Modifier = 
     Box(modifier.clickable(src, indication = null, onClick = felt(then = onClick)).padding(horizontal = cell * 4, vertical = cell * 6)) { Sprite(rows, c, cell) }
 }
 
-/** At the foot (the phone's mini player): the line in the cover's colour, the cover, the song, pause; a tap opens the player. */
+/**
+ * At the foot (matching Desktop MiniPlayer bar): AutoMix progress + cut tick + dotted tail along top edge; cover,
+ * title/artist, full controls on iPad/wide, Heart, NOW (compact floating drawer), and MORE (Desktop BarMenu).
+ */
 @Composable
 fun MiniPlayer(n: Now, onOpen: () -> Unit) {
     val cover = rememberCover(n.song.cover, 400)
+    val accent = cover?.accent ?: Ink.ink
     val mixing by Automix.mixing.collectAsState()
+    val point by Automix.point.collectAsState()
     var pos by remember { mutableLongStateOf(n.position) }
-    LaunchedEffect(n) { val since = nowMs(); while (true) { pos = n.positionNow(0, since); if (!n.playing) break; delay(500) } }
-    val frac = if (n.duration > 0) (pos.toFloat() / n.duration).coerceIn(0f, 1f) else 0f
-    Column(Modifier.fillMaxWidth()) {
-    // what scrolls under it softens just above it
-    LocalFrost.current?.let { Box(Modifier.fillMaxWidth().height(BAND).softEdge(it, towardBottom = true)) }
-    Column(Modifier.fillMaxWidth().background(Ink.black).windowInsetsPadding(WindowInsets.navigationBars).padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line)) { Box(Modifier.fillMaxWidth(frac).height(1.dp).background(cover?.accent ?: Ink.ink)) }
-        Row(Modifier.widthIn(max = 840.dp).fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onOpen)),
-            verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(72.dp)) {
-                if (cover != null) Image(cover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                else NameCover(n.song.album.ifEmpty { n.song.title }, 72.dp)
-            }
-            Spacer(Modifier.width(16.dp))
-            Column(Modifier.weight(1f)) {
-                BasicText(n.song.title.uppercase(), style = headline(20.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.height(4.dp))
-                val sub = mixing?.takeIf { it.intoId == n.song.id }?.let { "${it.mode} from ${it.fromTitle.lowercase()}" } ?: n.song.artist.lowercase()
-                BasicText(sub, style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Word(if (n.playing) "pause" else "play", pixel(14.sp), Modifier.padding(start = 14.dp), touch = 12.dp) { Sound.toggle() }
+    LaunchedEffect(n) { val since = nowMs(); while (true) { pos = n.positionNow(0, since); if (!n.playing) break; delay(250) } }
+    val mixThrough by produceState<Float?>(null, mixing, n.playing) {
+        val m = mixing
+        if (m == null) { value = null; return@produceState }
+        while (true) {
+            val t = m.through(nowMs())
+            value = t
+            if (t == null || !n.playing) break
+            delay(33)
         }
     }
+    val activeMix = mixing?.takeIf { it.intoId == n.song.id }
+    val activeThrough = if (activeMix != null) mixThrough else null
+    val oldCover = activeMix?.fromCover?.let { rememberCover(it, 300) }
+    val oldAccent = oldCover?.accent ?: Ink.mid
+    val activePoint = if (activeThrough == null) point?.takeIf { it.songId == n.song.id && n.duration > 0 } else null
+    val frac = if (n.duration > 0) (pos.toFloat() / n.duration).coerceIn(0f, 1f) else 0f
+    var moreOpen by remember { mutableStateOf(false) }
+
+    Column(Modifier.fillMaxWidth()) {
+        // what scrolls under it softens just above it
+        LocalFrost.current?.let { Box(Modifier.fillMaxWidth().height(BAND).softEdge(it, towardBottom = true)) }
+        Column(
+            Modifier.fillMaxWidth().background(Ink.black).windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            // AutoMix-aware top bar progress line (matching image-4.png)
+            Canvas(Modifier.fillMaxWidth().height(6.dp)) {
+                val linePx = 1.dp.toPx()
+                val y = 1.dp.toPx()
+                val w = size.width
+                if (activeThrough != null) {
+                    val x = w * activeThrough.coerceIn(0f, 1f)
+                    drawRect(accent, Offset(0f, y), Size(x, linePx))
+                    drawRect(oldAccent, Offset(x, y), Size(w - x, linePx))
+                } else if (activePoint != null) {
+                    val cutFrac = (activePoint.cutMs.toFloat() / n.duration).coerceIn(0.02f, 0.98f)
+                    val cut = w * cutFrac
+                    drawRect(Ink.line, Offset(0f, y), Size(cut, linePx))
+                    drawRect(accent, Offset(0f, y), Size(w * frac.coerceAtMost(cutFrac), linePx))
+                    val dot = 2.dp.toPx()
+                    var dx = cut + dot * 2
+                    while (dx < w) {
+                        drawRect(Ink.dim, Offset(dx, y), Size(dot, linePx))
+                        dx += dot * 3
+                    }
+                    drawRect(Ink.mid, Offset(cut - 0.75.dp.toPx(), 0f), Size(1.5.dp.toPx(), 4.dp.toPx()))
+                } else {
+                    drawRect(Ink.line, Offset(0f, y), Size(w, linePx))
+                    drawRect(accent, Offset(0f, y), Size(w * frac, linePx))
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val wide = maxWidth >= 680.dp
+                Row(
+                    Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onOpen)),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    // LEFT: cover + title + artist
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(if (wide) 56.dp else 62.dp)) {
+                            if (cover != null) Image(cover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            else NameCover(n.song.album.ifEmpty { n.song.title }, if (wide) 56.dp else 62.dp)
+                        }
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            BasicText(n.song.title.uppercase(), style = headline(if (wide) 18.sp else 19.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(3.dp))
+                            val sub = activeMix?.let { "${it.mode} from ${it.fromTitle.lowercase()}" } ?: n.song.artist.lowercase()
+                            BasicText(sub, style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    // CENTER (iPad / wide): transport controls matching image-4.png
+                    if (wide) {
+                        Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Pixel(SHUFFLE, "shuffle", if (n.shuffle) Ink.ink else OFF, cell = 2.dp) { Sound.shuffle() }
+                            Pixel(BACK, "back", Ink.ink, cell = 2.dp) { Sound.previous() }
+                            Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 2.dp) { Sound.toggle() }
+                            Pixel(NEXT, "next", Ink.ink, cell = 2.dp) { Sound.next() }
+                            Pixel(if (n.repeat == Now.REPEAT_ONE) REPEAT_ONE else REPEAT, "repeat", if (n.repeat != Now.REPEAT_OFF) Ink.ink else OFF, cell = 2.dp) { Sound.repeat() }
+                        }
+                    }
+
+                    // RIGHT: heart + play/pause (compact) + NOW + MORE
+                    Row(
+                        modifier = if (wide) Modifier.weight(1f) else Modifier,
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Heart(n.song, if (wide) 3.dp else 2.5.dp)
+                        if (!wide) {
+                            Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 2.dp) { Sound.toggle() }
+                        }
+                        Word(
+                            "now",
+                            pixel(13.sp, if (Pages.nowOpen) Ink.ink else Ink.mid),
+                            Modifier.padding(start = 6.dp),
+                            touch = 8.dp,
+                        ) { Pages.nowOpen = !Pages.nowOpen }
+                        Box {
+                            Word(
+                                "more",
+                                pixel(13.sp, if (moreOpen) Ink.ink else Ink.mid),
+                                Modifier.padding(start = 10.dp),
+                                touch = 8.dp,
+                            ) { moreOpen = !moreOpen }
+                            if (moreOpen) MoreMenu(
+                                n = n,
+                                accent = accent,
+                                onClose = { moreOpen = false },
+                                onOpenQueue = { Pages.nowOpen = false; Pages.queue = true },
+                                onOpenNow = { Pages.nowOpen = true },
+                                onOpenPlayer = { Pages.nowOpen = false; onOpen() },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Desktop's MORE popup menu (image-6.png): UP NEXT, STOP, SIMILAR, TRANSITION, MINI PLAYER, FULL SCREEN,
+ * SLEEP timers, and SAVE UP NEXT AS A LIST.
+ */
+@Composable
+private fun MoreMenu(
+    n: Now,
+    accent: Color,
+    onClose: () -> Unit,
+    onOpenQueue: () -> Unit,
+    onOpenNow: () -> Unit,
+    onOpenPlayer: () -> Unit,
+) {
+    val radio by Sound.radio.collectAsState()
+    val mixMode by Automix.mode.collectAsState()
+    val sleepAt by Sleep.at.collectAsState()
+    val queue by Sound.songs.collectAsState()
+    val density = LocalDensity.current
+    val gap = with(density) { 8.dp.roundToPx() }
+
+    val groups = listOfNotNull(
+        listOf(
+            "up next" to onOpenQueue,
+            "stop" to { Sound.stop(); Pages.nowOpen = false },
+        ),
+        listOf(
+            "similar: ${if (radio) "on" else "off"}" to { Sound.radio(!radio) },
+            "transition: ${if (mixMode == Automix.OFF) "no fades" else mixMode}" to { Automix.cycleMode() },
+        ),
+        listOf(
+            "mini player" to onOpenNow,
+            "full screen" to { PlayerLook.setFullScreen(!PlayerLook.fullScreen.value); onOpenPlayer() },
+        ),
+        if (sleepAt == 0L) {
+            listOf(15, 30, 60).map { m -> "sleep in $m min" to { Sleep.set(m) } } +
+                listOf("sleep at the song's end" to { Sleep.set(0) })
+        } else {
+            listOf("${Sleep.said()} · off" to { Sleep.set(null) })
+        },
+        listOfNotNull(
+            ("save up next as a list" to {
+                val made = HereLists.make(n.song.title, queue)
+                Pages.open(Page.LocalList(made.id, made.name))
+            }).takeIf { queue.size > 1 },
+        ),
+    ).filter { it.isNotEmpty() }
+
+    Popup(
+        popupPositionProvider = object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize,
+            ): IntOffset {
+                val x = (anchorBounds.right - popupContentSize.width).coerceIn(gap, (windowSize.width - popupContentSize.width - gap).coerceAtLeast(gap))
+                val y = (anchorBounds.top - popupContentSize.height - gap).coerceAtLeast(gap)
+                return IntOffset(x, y)
+            }
+        },
+        onDismissRequest = onClose,
+        properties = PopupProperties(focusable = true),
+    ) {
+        Column(
+            Modifier.width(IntrinsicSize.Max).widthIn(min = 210.dp)
+                .background(Ink.black).border(1.dp, Ink.line)
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+        ) {
+            groups.forEachIndexed { g, rows ->
+                if (g > 0) Box(Modifier.padding(vertical = 8.dp).fillMaxWidth().height(1.dp).background(Ink.line))
+                val last = g == groups.lastIndex && g > 0 && rows.size == 1
+                rows.forEach { (label, act) ->
+                    BasicText(
+                        label.uppercase(),
+                        style = pixel(13.sp, if (last) Ink.mid else Ink.ink),
+                        modifier = Modifier.fillMaxWidth()
+                            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onClose(); act() })
+                            .padding(vertical = 6.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Floating NOW drawer (matching image-5.png): AutoMix scrubber at top, small cover + song + heart, controls,
+ * AUTOMIX toggle + expand to full Player, UP NEXT / STOP / SLEEP tabs, KEEP PLAYING SIMILAR + queue list.
+ */
+@Composable
+fun NowPanel(n: Now, onClose: () -> Unit, onOpenPlayer: () -> Unit) {
+    val cover = rememberCover(n.song.cover, 400)
+    val accent = cover?.accent ?: Ink.ink
+    val scrub = remember { Scrub() }
+    val mixMode by Automix.mode.collectAsState()
+    val mixing by Automix.mixing.collectAsState()
+    val sleepAt by Sleep.at.collectAsState()
+    val queue by Sound.songs.collectAsState()
+    val radio by Sound.radio.collectAsState()
+    val mixThrough by produceState<Float?>(null, mixing, n.playing) {
+        val m = mixing
+        if (m == null) { value = null; return@produceState }
+        while (true) {
+            val t = m.through(nowMs())
+            value = t
+            if (t == null || !n.playing) break
+            delay(33)
+        }
+    }
+    var sleepOpen by remember { mutableStateOf(false) }
+
+    Box(
+        Modifier.fillMaxSize()
+            .background(Ink.black.copy(alpha = 0.45f))
+            .clickable(remember { MutableInteractionSource() }, indication = null) { onClose() },
+    ) {
+        BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+            val wide = maxWidth >= 680.dp
+            val maxH = maxHeight
+            val panelMod = if (wide) {
+                Modifier.align(Alignment.BottomEnd)
+                    .padding(end = 20.dp, bottom = 92.dp)
+                    .width(380.dp)
+                    .heightIn(max = (maxH - 116.dp).coerceAtLeast(360.dp))
+            } else {
+                Modifier.align(Alignment.BottomCenter)
+                    .padding(horizontal = 12.dp)
+                    .padding(bottom = 94.dp)
+                    .fillMaxWidth()
+                    .heightIn(max = (maxH - 120.dp).coerceAtLeast(320.dp))
+            }
+            Column(
+                panelMod
+                    .background(Ink.black)
+                    .border(1.dp, Ink.line)
+                    .clickable(remember { MutableInteractionSource() }, indication = null) {}
+                    .padding(16.dp),
+            ) {
+                Scrubber(n, accent, scrub, line = 1.dp, reach = 4.dp, mixing = mixing, mixThrough = mixThrough)
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Cover(n.song.cover, 300, n.song.album.ifEmpty { n.song.title }, Modifier.size(64.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        BasicText(n.song.title.uppercase(), style = headline(18.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(3.dp))
+                        BasicText(n.song.artist.lowercase(), style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Heart(n.song, 2.5.dp)
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Pixel(SHUFFLE, "shuffle", if (n.shuffle) Ink.ink else OFF, cell = 2.dp) { Sound.shuffle() }
+                    Pixel(BACK, "back", Ink.ink, cell = 2.5.dp) { Sound.previous() }
+                    Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 2.5.dp) { Sound.toggle() }
+                    Pixel(NEXT, "next", Ink.ink, cell = 2.5.dp) { Sound.next() }
+                    Pixel(if (n.repeat == Now.REPEAT_ONE) REPEAT_ONE else REPEAT, "repeat", if (n.repeat != Now.REPEAT_OFF) Ink.ink else OFF, cell = 2.dp) { Sound.repeat() }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val mixLabel = when (mixMode) { Automix.AUTOMIX -> "AUTOMIX"; Automix.CROSSFADE -> "XFADE"; else -> "MIX OFF" }
+                    Word(mixLabel, pixel(12.sp, if (mixMode != Automix.OFF) Ink.ink else Ink.mid), touch = 6.dp) { Automix.cycleMode() }
+                    Spacer(Modifier.weight(1f))
+                    Word("FULL PLAYER", pixel(12.sp, Ink.mid), touch = 6.dp, onClick = onOpenPlayer)
+                }
+                Spacer(Modifier.height(8.dp))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Word("UP NEXT", pixel(12.sp, if (!sleepOpen) Ink.ink else Ink.dim), touch = 6.dp) { sleepOpen = false }
+                    Word("STOP", pixel(12.sp, Ink.mid), touch = 6.dp) { Sound.stop(); onClose() }
+                    Word(
+                        if (sleepAt == 0L) "SLEEP" else Sleep.said().uppercase(),
+                        pixel(12.sp, if (sleepOpen || sleepAt != 0L) Ink.ink else Ink.dim),
+                        touch = 6.dp,
+                    ) { sleepOpen = !sleepOpen }
+                }
+                Spacer(Modifier.height(8.dp))
+                if (sleepOpen) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(15, 30, 60).forEach { m ->
+                            Word("SLEEP IN $m MIN", pixel(13.sp), touch = 6.dp) { Sleep.set(m); sleepOpen = false }
+                        }
+                        Word("SLEEP AT THE SONG'S END", pixel(13.sp), touch = 6.dp) { Sleep.set(0); sleepOpen = false }
+                        if (sleepAt != 0L) Word("CANCEL SLEEP", pixel(13.sp, RED), touch = 6.dp) { Sleep.set(null); sleepOpen = false }
+                    }
+                } else {
+                    val list = rememberLazyListState()
+                    LaunchedEffect(n.index, queue.size) {
+                        if (n.index in queue.indices) list.animateScrollToItem(n.index)
+                    }
+                    Word(
+                        if (radio) "KEEP PLAYING SIMILAR" else "STOPS AT END",
+                        pixel(11.sp, if (radio) Ink.ink else Ink.mid),
+                        Modifier.padding(bottom = 6.dp),
+                        touch = 4.dp,
+                    ) { Sound.radio(!radio) }
+                    LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth().feather(list)) {
+                        itemsIndexed(queue) { i, s ->
+                            val on = i == n.index
+                            val played = i < n.index
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.jump(i) })
+                                    .padding(vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (on) {
+                                    Box(Modifier.width(2.dp).height(24.dp).background(accent))
+                                    Spacer(Modifier.width(8.dp))
+                                } else {
+                                    Spacer(Modifier.width(10.dp))
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    BasicText(
+                                        s.title.uppercase(),
+                                        style = headline(15.sp, if (on) Ink.ink else if (played) Ink.dim else Ink.mid),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    BasicText(
+                                        s.artist.lowercase(),
+                                        style = pixel(11.sp, if (on) Ink.ink else Ink.dim),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (s.duration > 0) {
+                                    BasicText(clock(s.duration), style = pixel(11.sp, if (on) Ink.ink else Ink.dim), modifier = Modifier.padding(start = 8.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

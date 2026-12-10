@@ -25,24 +25,74 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * The songs you love (the phone's Loved): a YouTube song's is its like on YouTube Music (your liked songs read in),
- * a server song's its star there. Kept in loved.json.
+ * The songs you love (unified across Ink Music, YouTube Music liked songs, your server's starred songs, and
+ * paired devices via Sync): kept in loved.json + loved-songs.json.
  */
 object Loved {
     private val file get() = File(Here.dir, "loved.json")
-    val ids = MutableStateFlow(runCatching { JSONArray(File(Here.dir, "loved.json").readText()).let { a -> (0 until a.length()).map { a.getString(it) }.toSet() } }.getOrDefault(emptySet()))
-    private fun keep() { runCatching { Keep.write(file, JSONArray(ids.value.toList()).toString()) } }
+    private val songsFile get() = File(Here.dir, "loved-songs.json")
 
-    /** Your YouTube Music likes read in (with the library). */
-    fun liked(songs: List<Song>) { val more = songs.map { it.id }.toSet(); if (!ids.value.containsAll(more)) { ids.value = ids.value + more; keep() } }
+    val ids = MutableStateFlow(runCatching { JSONArray(File(Here.dir, "loved.json").readText()).let { a -> (0 until a.length()).map { a.getString(it) }.toSet() } }.getOrDefault(emptySet()))
+    val songs = MutableStateFlow<List<Song>>(readSongs())
+
+    private fun readSongs(): List<Song> = runCatching {
+        val a = JSONArray(songsFile.readText())
+        (0 until a.length()).mapNotNull { i -> runCatching { songFromJson(a.getJSONObject(i)) }.getOrNull() }
+    }.getOrDefault(emptyList())
+
+    private fun keep() {
+        runCatching { Keep.write(file, JSONArray(ids.value.toList()).toString()) }
+        runCatching { Keep.write(songsFile, JSONArray(songs.value.map(::songToJson)).toString()) }
+    }
+
+    /** Your YouTube Music likes or server starred songs read in. */
+    fun liked(moreSongs: List<Song>) {
+        if (moreSongs.isEmpty()) return
+        val moreIds = moreSongs.map { it.id }.toSet()
+        val merged = (moreSongs + songs.value).distinctBy { it.id }
+        val changed = !ids.value.containsAll(moreIds) || merged.size != songs.value.size
+        if (changed) {
+            ids.value = ids.value + moreIds
+            songs.value = merged
+            keep()
+        }
+    }
+
+    /** Unified list of loved songs (local + YouTube Music liked + cached). */
+    fun all(tubeLiked: List<Song> = Tube.library.value?.liked.orEmpty()): List<Song> {
+        val set = ids.value
+        val byId = (tubeLiked + songs.value).associateBy { it.id }
+        return (tubeLiked.filter { it.id in set } + songs.value.filter { it.id in set }).distinctBy { it.id }
+            .ifEmpty { set.mapNotNull { byId[it] } }
+    }
+
+    /** Taken from a paired device via Sync. */
+    fun fromSync(on: Boolean, s: Song) {
+        if (on) {
+            ids.value = ids.value + s.id
+            songs.value = (listOf(s) + songs.value.filter { it.id != s.id })
+        } else {
+            ids.value = ids.value - s.id
+            songs.value = songs.value.filter { it.id != s.id }
+        }
+        keep()
+    }
 
     fun toggle(s: Song) {
         val on = s.id !in ids.value
         ids.value = if (on) ids.value + s.id else ids.value - s.id
+        songs.value = if (on) (listOf(s) + songs.value.filter { it.id != s.id }) else songs.value.filter { it.id != s.id }
         keep()
+        runCatching { Together.kept.putLove(Sync.songKey(s.title, s.artist), on, nowMs(), Together.wire(s)) }
         Here.work.launch {
             when (s.kind) {
-                "youtube" -> runCatching { Tube.api.like(s.id, on) }
+                "youtube" -> runCatching {
+                    Tube.api.like(s.id, on)
+                    Tube.library.value = Tube.library.value?.let { lib ->
+                        val nextLiked = if (on) (listOf(s) + lib.liked.filter { it.id != s.id }) else lib.liked.filter { it.id != s.id }
+                        lib.copy(liked = nextLiked)
+                    }
+                }
                 "server" -> Server.star(s.id, on)
             }
         }
@@ -53,7 +103,7 @@ object Loved {
 val HEART = listOf(".##.##.", "#######", "#######", ".#####.", "..###..", "...#...")
 
 /** The heart's red, the desktop's: shown only a moment after loving, the one colour that isn't the art. */
-private val RED = Color(0xFFE8302A)
+val RED = Color(0xFFE8302A)
 
 /** A song's heart, as the phone's: 35% while not loved; loving it, red two seconds, then ink. A tap loves or unloves. */
 @Composable

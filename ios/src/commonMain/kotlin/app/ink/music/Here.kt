@@ -3,6 +3,7 @@ package app.ink.music
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 
 /**
@@ -27,20 +28,28 @@ object Here {
 object Heard {
     const val ENOUGH = 30_000L
     private val guard = Guard()
+    val changed = MutableStateFlow(0)
 
     fun add(s: Song, at: Long, ms: Long) {
-        if (ms < ENOUGH || s.title.isEmpty() || s.kind == "station") return
+        if (ms < ENOUGH || s.title.isEmpty() || s.kind == "station" || s.kind == "episode") return
         val id = when (s.kind) { "server" -> "n" + s.id; "youtube" -> "y" + s.id; else -> s.id }
+        val rec = when (s.kind) { "server" -> "na" + s.albumId; "youtube" -> "y" + s.albumId; else -> "" }
         guard.run {
             runCatching {
                 File(Here.dir, "heard.jsonl").appendText(JSONObject().put("at", at).put("id", id).put("title", s.title).put("artist", s.artist)
-                    .put("album", s.album).put("record", if (s.kind == "server") "na" + s.albumId else "").put("ms", ms).toString() + "\n")
+                    .put("album", s.album).put("record", rec).put("art", s.cover ?: "").put("ms", ms).toString() + "\n")
             }
         }
+        changed.value++
     }
 
     /** Everything heard here and on the paired devices, oldest first. */
     fun all(): List<JSONObject> = runCatching {
         File(Here.dir, "heard.jsonl").readLines().mapNotNull { runCatching { JSONObject(it) }.getOrNull() }
     }.getOrDefault(emptyList())
+
+    fun forget() {
+        guard.run { runCatching { File(Here.dir, "heard.jsonl").delete() } }
+        changed.value++
+    }
 }

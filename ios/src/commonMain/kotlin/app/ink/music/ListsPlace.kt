@@ -1,0 +1,404 @@
+package app.ink.music
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+
+/**
+ * LISTS place (matching Desktop ListsPage & Android Lists): LIST / GRID toggle, LOVED (unified Ink Music + YouTube
+ * Music likes + Server stars), YOUR YEAR (`2026 STARTS NOW`), HISTORY (unified listening history), local lists on
+ * this device (HereLists + NEW > A NAME FOR IT), server playlists, and YouTube Music playlists.
+ */
+@Composable
+fun ListsPlace(top: Dp, foot: Dp) {
+    var grid by remember { mutableStateOf(Store.get("lists.grid") == "1") }
+    fun setGrid(on: Boolean) { grid = on; Store.set("lists.grid", if (on) "1" else "0") }
+
+    val account by Server.account.collectAsState()
+    val serverLists by Server.playlists.collectAsState()
+    val hereLists by HereLists.all.collectAsState()
+    val lovedIds by Loved.ids.collectAsState()
+    val lovedSongsState by Loved.songs.collectAsState()
+    val who by Tube.who.collectAsState()
+    val tubeLib by Tube.library.collectAsState()
+    val tubeHistory by Tube.history.collectAsState()
+    val heardTick by Heard.changed.collectAsState()
+    val syncTick by Together.changed.collectAsState()
+
+    LaunchedEffect(account) { if (account != null) Server.readPlaylists() }
+    LaunchedEffect(who) { if (who != null && tubeLib == null) Here.off { Tube.readLibrary() } }
+
+    val loved = remember(lovedIds, lovedSongsState, tubeLib) { Loved.all(tubeLib?.liked.orEmpty()) }
+    val yearMinutes by produceState(0L, heardTick, syncTick) {
+        value = Here.off { YearStats.of(Heard.all()).minutes }
+    }
+    val historyCount by produceState(0, heardTick, syncTick, tubeHistory) {
+        value = Here.off { (Heard.all().size + tubeHistory.size) }
+    }
+    val tubeLists = tubeLib?.lists.orEmpty()
+    val year = today().year
+
+    if (grid) {
+        LazyVerticalGrid(
+            GridCells.Adaptive(172.dp),
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top - 8.dp, bottom = foot),
+            horizontalArrangement = Arrangement.spacedBy(18.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp),
+        ) {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "view") {
+                ListsViewHeader(grid, ::setGrid)
+            }
+            item(key = "loved") {
+                ListTileBox(
+                    title = "loved",
+                    said = "${loved.size} ${if (loved.size == 1) "song" else "songs"}",
+                    onClick = { Pages.open(Page.Loved) },
+                ) {
+                    MosaicArt(loved, "loved")
+                }
+            }
+            item(key = "year") {
+                ListTileBox(
+                    title = "your year",
+                    said = if (yearMinutes > 0) "${formatComma(yearMinutes)} minutes so far" else "starts now",
+                    onClick = { Pages.open(Page.Year("year")) },
+                ) {
+                    Box(
+                        Modifier.fillMaxSize().background(Ink.black).border(1.dp, Ink.line).padding(12.dp),
+                        contentAlignment = Alignment.BottomStart,
+                    ) {
+                        BasicText(year.toString(), style = headline(42.sp))
+                    }
+                }
+            }
+            item(key = "history") {
+                ListTileBox(
+                    title = "history",
+                    said = if (historyCount > 0) "$historyCount plays recorded" else "ink & youtube music",
+                    onClick = { Pages.open(Page.Year("history")) },
+                ) {
+                    Box(
+                        Modifier.fillMaxSize().background(Ink.plate).border(1.dp, Ink.line).padding(12.dp),
+                        contentAlignment = Alignment.BottomStart,
+                    ) {
+                        BasicText("HEARD", style = headline(30.sp))
+                    }
+                }
+            }
+            items(hereLists, key = { it.id }) { m ->
+                ListTileBox(
+                    title = m.name,
+                    said = "${m.songs.size} ${if (m.songs.size == 1) "song" else "songs"}",
+                    onClick = { Pages.open(Page.LocalList(m.id, m.name)) },
+                ) {
+                    MosaicArt(m.songs, m.name)
+                }
+            }
+            item(span = { GridItemSpan(maxLineSpan) }, key = "new") {
+                NewListPrompt { name ->
+                    val m = HereLists.make(name, emptyList())
+                    Pages.open(Page.LocalList(m.id, m.name))
+                }
+            }
+            items(serverLists, key = { "srv:" + it.id }) { p ->
+                ListTileBox(
+                    title = p.name,
+                    said = "${p.count} ${if (p.count == 1) "song" else "songs"} · server",
+                    onClick = { Pages.open(Page.ServerList(p.id, p.name)) },
+                ) {
+                    if (p.cover != null) Cover(p.cover, 400, p.name, Modifier.fillMaxSize())
+                    else LetterTile(p.name)
+                }
+            }
+            items(tubeLists, key = { "yt:" + it.id }) { a ->
+                ListTileBox(
+                    title = a.title,
+                    said = listOf("youtube music", a.artist.lowercase()).filter { it.isNotEmpty() }.joinToString(" · "),
+                    onClick = { Pages.open(Page.Record(a)) },
+                ) {
+                    if (a.cover != null) Cover(a.cover, 400, a.title, Modifier.fillMaxSize())
+                    else LetterTile(a.title)
+                }
+            }
+        }
+    } else {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top - 8.dp, bottom = foot),
+        ) {
+            item(key = "view") { ListsViewHeader(grid, ::setGrid) }
+            item(key = "loved") {
+                Row(
+                    Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Pages.open(Page.Loved) }).padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Sprite(HEART, RED, 3.dp, Modifier.padding(end = 12.dp))
+                    Column {
+                        BasicText("LOVED", style = headline(22.sp))
+                        BasicText("${loved.size} ${if (loved.size == 1) "song" else "songs"} · ink & youtube music", style = pixel(12.sp, Ink.mid))
+                    }
+                }
+            }
+            item(key = "year") {
+                Named("your year", if (yearMinutes > 0) "${formatComma(yearMinutes)} minutes so far" else "starts now") {
+                    Pages.open(Page.Year("year"))
+                }
+            }
+            item(key = "history") {
+                Named("history", if (historyCount > 0) "$historyCount plays recorded · ink & youtube music" else "listening history (ink & youtube music)") {
+                    Pages.open(Page.Year("history"))
+                }
+            }
+            item(key = "here-label") { Label("here, on this device") }
+            items(hereLists, key = { it.id }) { m ->
+                Named(m.name, "${m.songs.size} ${if (m.songs.size == 1) "song" else "songs"}") {
+                    Pages.open(Page.LocalList(m.id, m.name))
+                }
+            }
+            item(key = "new") {
+                NewListPrompt { name ->
+                    val m = HereLists.make(name, emptyList())
+                    Pages.open(Page.LocalList(m.id, m.name))
+                }
+            }
+            if (serverLists.isNotEmpty()) {
+                item(key = "srv-label") { Label("on your server") }
+                items(serverLists, key = { "srv:" + it.id }) { p ->
+                    Named(p.name, "${p.count} ${if (p.count == 1) "song" else "songs"}") {
+                        Pages.open(Page.ServerList(p.id, p.name))
+                    }
+                }
+            }
+            if (tubeLists.isNotEmpty()) {
+                item(key = "yt-label") { Label("on youtube music") }
+                items(tubeLists, key = { "yt:" + it.id }) { a ->
+                    Named(a.title, a.artist.ifEmpty { "youtube music" }) { Pages.open(Page.Record(a)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ListsViewHeader(grid: Boolean, onGrid: (Boolean) -> Unit) {
+    Row(Modifier.padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+        Word("list", pixel(14.sp, if (!grid) Ink.ink else Ink.dim), touch = 8.dp) { onGrid(false) }
+        Word("grid", pixel(14.sp, if (grid) Ink.ink else Ink.dim), touch = 8.dp) { onGrid(true) }
+    }
+}
+
+@Composable
+private fun ListTileBox(title: String, said: String, onClick: () -> Unit, art: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onClick))) {
+        Box(Modifier.fillMaxWidth().aspectRatio(1f).background(Ink.black)) { art() }
+        Spacer(Modifier.height(8.dp))
+        UnderCover(title, said, pixel(12.sp, Ink.mid))
+    }
+}
+
+@Composable
+private fun MosaicArt(songs: List<Song>, name: String) {
+    val four = remember(songs) { songs.distinctBy { it.albumId.ifEmpty { it.id } }.take(4) }
+    when {
+        four.size == 4 -> Column(Modifier.fillMaxSize()) {
+            four.chunked(2).forEach { row ->
+                Row(Modifier.weight(1f)) {
+                    row.forEach { s -> Cover(s.cover, 320, s.album.ifEmpty { s.title }, Modifier.weight(1f).aspectRatio(1f)) }
+                }
+            }
+        }
+        four.isNotEmpty() -> Cover(four[0].cover, 480, four[0].album.ifEmpty { four[0].title }, Modifier.fillMaxSize())
+        else -> LetterTile(name)
+    }
+}
+
+@Composable
+private fun LetterTile(name: String) {
+    Box(Modifier.fillMaxSize().background(Ink.plate).padding(12.dp), contentAlignment = Alignment.BottomStart) {
+        BasicText(name.uppercase(), style = headline(20.sp, Ink.mid), maxLines = 3, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun NewListPrompt(onMake: (String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BasicText("NEW > ", style = pixel(13.sp, Ink.mid))
+            Box(Modifier.weight(1f)) {
+                if (name.isEmpty()) BasicText("A NAME FOR IT", style = pixel(13.sp, Ink.dim))
+                BasicTextField(
+                    name,
+                    { name = it },
+                    singleLine = true,
+                    textStyle = pixel(13.sp, Ink.ink),
+                    cursorBrush = SolidColor(Ink.ink),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (name.isNotBlank()) {
+                Word("CREATE", pixel(13.sp, Ink.ink), touch = 6.dp) {
+                    val clean = name.trim()
+                    name = ""
+                    if (clean.isNotEmpty()) onMake(clean)
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+    }
+}
+
+/**
+ * Detail page for LOVED, a local playlist (HereLists), or a server playlist.
+ */
+@Composable
+fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit) {
+    val lovedIds by Loved.ids.collectAsState()
+    val lovedSongsState by Loved.songs.collectAsState()
+    val tubeLib by Tube.library.collectAsState()
+    val hereLists by HereLists.all.collectAsState()
+    val who by Tube.who.collectAsState()
+    val scope = rememberCoroutineScope()
+    var status by remember { mutableStateOf<String?>(null) }
+    var sureDelete by remember { mutableStateOf(false) }
+
+    val serverSongs by produceState<List<Song>?>(null, kind, id) {
+        value = if (kind == "server") runCatching { Server.playlistSongs(id) }.getOrDefault(emptyList()) else null
+    }
+    val mine = if (kind == "local") hereLists.firstOrNull { it.id == id } else null
+    val songs: List<Song> = when (kind) {
+        "loved" -> remember(lovedIds, lovedSongsState, tubeLib) { Loved.all(tubeLib?.liked.orEmpty()) }
+        "local" -> mine?.songs.orEmpty()
+        else -> serverSongs.orEmpty()
+    }
+    val shownName = mine?.name ?: title
+    val now by Sound.now.collectAsState()
+
+    Box(Modifier.fillMaxSize().background(Ink.black).clickable(remember { MutableInteractionSource() }, indication = null) {}) {
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                BasicText(if (kind == "loved") "LOVED" else "LIST", style = pixel(12.sp, Ink.mid), modifier = Modifier.weight(1f))
+                Pixel(CLOSE, "close", Ink.mid, onClick = onClose)
+            }
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 120.dp)) {
+                item(key = "head") {
+                    Column(Modifier.padding(bottom = 16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            BasicText(shownName.uppercase(), style = headline(42.sp), maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                            if (kind == "loved") {
+                                Spacer(Modifier.width(14.dp))
+                                Sprite(HEART, RED, 5.dp)
+                            }
+                        }
+                        BasicText(
+                            "${songs.size} ${if (songs.size == 1) "song" else "songs"} · ${clock(songs.sumOf { it.duration })}",
+                            style = pixel(12.sp, Ink.mid),
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (songs.isNotEmpty()) {
+                                Word("PLAY", headline(20.sp), touch = 6.dp) { Sound.play(songs, 0) }
+                                Word("SHUFFLE", headline(20.sp, Ink.mid), touch = 6.dp) { Sound.play(songs.shuffled(), 0) }
+                            }
+                            if (kind == "local" && who != null && songs.isNotEmpty()) {
+                                Word("SAVE TO YT MUSIC", pixel(12.sp, Ink.mid), touch = 6.dp) {
+                                    status = "saving to youtube music..."
+                                    scope.launch {
+                                        val made = Here.off { Tube.makePlaylist(shownName, songs) }
+                                        status = if (made != null) "saved to youtube music" else "couldn't save to youtube music"
+                                    }
+                                }
+                            }
+                            if (kind == "local") {
+                                Word(
+                                    if (sureDelete) "DELETE: SURE?" else "DELETE",
+                                    pixel(12.sp, if (sureDelete) RED else Ink.dim),
+                                    touch = 6.dp,
+                                ) {
+                                    if (!sureDelete) sureDelete = true else { HereLists.delete(id); onClose() }
+                                }
+                            }
+                        }
+                        status?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 8.dp)) }
+                    }
+                }
+                if (kind == "server" && serverSongs == null) {
+                    item(key = "loading") { BasicText("reading playlist", style = pixel(12.sp, Ink.mid)) }
+                } else if (songs.isEmpty()) {
+                    item(key = "empty") {
+                        BasicText(
+                            if (kind == "loved") "tap the heart on any song, or like songs on youtube music" else "no songs here yet",
+                            style = pixel(12.sp, Ink.mid),
+                        )
+                    }
+                } else {
+                    itemsIndexed(songs, key = { i, s -> s.id + ":" + i }) { i, s ->
+                        val playing = now?.song?.id == s.id
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(songs, i) })
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BasicText((i + 1).toString().padStart(2, '0'), style = pixel(12.sp, if (playing) Ink.ink else Ink.dim), modifier = Modifier.width(34.dp))
+                            Column(Modifier.weight(1f)) {
+                                BasicText(s.title.uppercase(), style = headline(17.sp, if (playing) Ink.ink else Ink.ink.copy(alpha = .92f)), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                BasicText(s.artist.lowercase(), style = pixel(11.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Heart(s, 2.dp)
+                            if (kind == "local") {
+                                Word("x", pixel(12.sp, Ink.dim), touch = 8.dp) { HereLists.remove(id, i) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

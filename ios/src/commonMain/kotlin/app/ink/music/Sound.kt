@@ -44,4 +44,6 @@ expect object Sound {
     fun radio(on: Boolean)
     /** Silent from now on (pictures of the screens taken while it plays). */
     fun quiet()
+    /** Fade down smoothly over 10 seconds and pause (sleep timer). */
+    suspend fun sleepFadeOut()
 }

@@ -139,4 +139,25 @@ object Server {
     suspend fun scrobble(id: String) { runCatching { call("scrobble", "id" to id, "submission" to true) } }
     /** A song starred (loved) on the server, or not. */
     suspend fun star(id: String, on: Boolean) { runCatching { call(if (on) "star" else "unstar", "id" to id) } }
+
+    data class Playlist(val id: String, val name: String, val count: Int, val cover: String? = null)
+    val playlists = MutableStateFlow<List<Playlist>>(emptyList())
+
+    suspend fun readPlaylists(): List<Playlist> {
+        if (account.value == null) { playlists.value = emptyList(); return emptyList() }
+        val list = runCatching {
+            (call("getPlaylists")["playlists"]?.jsonObject?.get("playlist") as? JsonArray).orEmpty().map { it.jsonObject }.map { p ->
+                Playlist(str(p, "id")!!, str(p, "name").orEmpty(), p["songCount"]?.jsonPrimitive?.intOrNull ?: 0, str(p, "coverArt"))
+            }
+        }.getOrDefault(emptyList())
+        playlists.value = list
+        return list
+    }
+
+    suspend fun playlistSongs(id: String): List<Song> =
+        (call("getPlaylist", "id" to id)["playlist"]?.jsonObject?.get("entry") as? JsonArray).orEmpty().map { song(it.jsonObject) }
+
+    suspend fun starredSongs(): List<Song> = runCatching {
+        (call("getStarred2")["starred2"]?.jsonObject?.get("song") as? JsonArray).orEmpty().map { song(it.jsonObject) }
+    }.getOrDefault(emptyList())
 }

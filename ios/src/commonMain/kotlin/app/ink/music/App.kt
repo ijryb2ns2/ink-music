@@ -68,7 +68,22 @@ fun App() {
     val who by Tube.who.collectAsState()
     val peers by Together.peers.collectAsState()
     var youtubeOnly by remember { mutableStateOf(Store.get("youtube.only") == "1") }
-    LaunchedEffect(Unit) { Here.dir; Here.off { Blocked.load(); ListenBrainz.start(Here.dir); Tube.start(); SpotifyHanded.start() }; Together.open(); Here.off { Tube.warm() } }
+    LaunchedEffect(Unit) {
+        Here.dir
+        Here.off {
+            Blocked.load()
+            HereLists.start()
+            ListenBrainz.start(Here.dir)
+            Tube.start()
+            SpotifyHanded.start()
+        }
+        Together.open()
+        Here.off { Tube.warm() }
+        if (account != null) {
+            runCatching { Loved.liked(Server.starredSongs()) }
+            runCatching { Server.readPlaylists() }
+        }
+    }
     Box(Modifier.fillMaxSize().background(Ink.black)) {
         if (account == null && who == null && !youtubeOnly) {
             if (Pages.pairing) Pairing { Pages.pairing = false } else SignIn(paired = peers.isNotEmpty()) {

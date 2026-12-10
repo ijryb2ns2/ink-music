@@ -39,30 +39,33 @@ object Listening {
     data class Shelves(val recent: List<Song>, val repeat: List<Song>, val forgotten: List<Song>)
 
     /** A line heard, as a song to play here: YouTube's and your server's (the phone's own files can't be). */
-    private fun song(o: JSONObject, liked: Map<String, Song>): Song? {
+    fun song(o: JSONObject, liked: Map<String, Song> = emptyMap()): Song? {
         val id = o.optString("id")
+        val art = o.optString("art").ifEmpty { null }
         return when {
             id.startsWith("y") -> liked[id.drop(1)] ?: Song(id.drop(1), o.optString("title"), o.optString("artist"), o.optString("album"),
-                o.optString("record").removePrefix("y"), "https://i.ytimg.com/vi/${id.drop(1)}/hqdefault.jpg", 0, 0, 1, kind = "youtube")
+                o.optString("record").removePrefix("y"), art ?: "https://i.ytimg.com/vi/${id.drop(1)}/hqdefault.jpg", 0, 0, 1, kind = "youtube")
             id.startsWith("n") && !id.startsWith("na") -> o.optString("record").removePrefix("na").let { rec ->
-                Song(id.drop(1), o.optString("title"), o.optString("artist"), o.optString("album"), rec, rec.ifEmpty { null }, 0, 0, 1)
+                Song(id.drop(1), o.optString("title"), o.optString("artist"), o.optString("album"), rec, art ?: rec.ifEmpty { null }, 0, 0, 1)
             }
             else -> null
         }
     }
 
-    /** Blocking. Jump back in: the latest, each once; on repeat: the month's most heard; forgotten favorites: much heard, not lately. */
-    fun shelves(): Shelves {
+    /** Blocking. Jump back in: the latest (local + YouTube Music history), each once; on repeat: the month's most heard; forgotten favorites: much heard, not lately. */
+    fun shelves(tubeHistory: List<Song> = emptyList()): Shelves {
         val all = Heard.all()
         val liked = Tube.library.value?.liked.orEmpty().associateBy { it.id }
         val now = nowMs()
         val day = 86_400_000L
-        val recent = all.asReversed().distinctBy { it.optString("id") }.mapNotNull { song(it, liked) }.take(20)
+        val localRecent = all.asReversed().distinctBy { it.optString("id") }.mapNotNull { song(it, liked) }
+        val seenIds = localRecent.mapTo(HashSet()) { it.id }
+        val recent = (localRecent + tubeHistory.filter { it.id !in seenIds }).take(20)
         fun counted(lines: List<JSONObject>) = lines.groupBy { it.optString("id") }.mapValues { it.value.size }
         val month = counted(all.filter { now - it.optLong("at") < 30 * day })
         val repeat = month.filterValues { it >= 3 }.entries.sortedByDescending { it.value }
             .mapNotNull { (id, _) -> all.lastOrNull { it.optString("id") == id }?.let { song(it, liked) } }.take(20)
-        val lately = all.filter { now - it.optLong("at") < 60 * day }.mapTo(HashSet()) { it.optString("id") }
+        val lately = (all.filter { now - it.optLong("at") < 60 * day }.map { it.optString("id") } + tubeHistory.map { "y" + it.id }).toHashSet()
         val forgotten = counted(all).filter { (id, n) -> n >= 4 && id !in lately }.entries.sortedByDescending { it.value }
             .mapNotNull { (id, _) -> all.lastOrNull { it.optString("id") == id }?.let { song(it, liked) } }.take(20)
         return Shelves(recent, repeat, forgotten)
@@ -94,12 +97,14 @@ fun ListenPlace(top: Dp, foot: Dp) {
     val who by Tube.who.collectAsState()
     val justYours by PlaceFilter.justYours.collectAsState()
     val blocked by Blocked.kept.collectAsState()
+    val heardTick by Heard.changed.collectAsState()
+    val tubeHistory by Tube.history.collectAsState()
     val tube by produceState<Tube.Library?>(Tube.library.value, who, changed, justYours) {
         value = if (justYours) null else Here.off { Tube.readLibrary() }
     }
-    val heard by produceState<Listening.Shelves?>(null, changed, tube, blocked) {
+    val heard by produceState<Listening.Shelves?>(null, changed, heardTick, tube, tubeHistory, blocked) {
         value = Here.off {
-            Listening.shelves().let { s ->
+            Listening.shelves(if (justYours) emptyList() else tubeHistory).let { s ->
                 Listening.Shelves(
                     s.recent.filterNot(Blocked::isBlocked),
                     s.repeat.filterNot(Blocked::isBlocked),
@@ -129,7 +134,14 @@ fun ListenPlace(top: Dp, foot: Dp) {
         offer?.let { o -> item(key = "continue") { Box(Modifier.cascade(1, opened)) { ContinueHere(o) } } }
         val shelves = ArrayList<Pair<String, @Composable () -> Unit>>()
         heard?.recent?.takeIf { it.isNotEmpty() }?.let { r ->
-            shelves += "recent" to { ShelfLabel("jump back in"); ShelfIndexed(r) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(r, i) } } }
+            shelves += "recent" to {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    ShelfLabel("jump back in")
+                    Spacer(Modifier.weight(1f))
+                    Word("history", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Pages.open(Page.Year("history")) }
+                }
+                ShelfIndexed(r) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(r, i) } }
+            }
         }
         tube?.mixes?.takeIf { it.isNotEmpty() }?.let { m ->
             shelves += "mixes" to { ShelfLabel("your mixes on youtube music"); Shelf(m) { a -> Tile(a.cover, a.title, a.artist.ifEmpty { "mix" }, dither = true) { Pages.open(Page.Record(a)) } } }

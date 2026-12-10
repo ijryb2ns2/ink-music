@@ -65,7 +65,11 @@ object Together {
             return JSONObject().put("queue", JSONArray(part.map(::wire))).put("index", n.index - from)
                 .put("position", n.position).put("playing", n.playing).put("at", Sound.resumedAt)
         }
-        override fun loved(key: String, on: Boolean, song: JSONObject) {}
+        override fun loved(key: String, on: Boolean, song: JSONObject) {
+            resolve(song)?.let { Loved.fromSync(on, it); changed.value++ }
+        }
+        override fun lists(): JSONObject = HereLists.syncPart(::wire)
+        override fun takeLists(part: JSONObject) { HereLists.takeSync(part, ::resolve); changed.value++ }
         override fun signedIn(what: String) { if (what == "server") Server.reload(); changed.value++ }
         // YouTube's sign-in and Spotify's Canvas passes asked of the computer/phone if paired
         override fun wants(): List<String> = listOf("youtube", "spotify")

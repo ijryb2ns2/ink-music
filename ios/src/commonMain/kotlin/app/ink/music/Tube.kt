@@ -52,9 +52,10 @@ object Tube {
         who.value = null; library.value = null
     }
 
-    /** Your YouTube Music, read once a run (and after a sign-in): your mixes, your playlists, your liked songs, your home. */
-    data class Library(val mixes: List<Album>, val lists: List<Album>, val liked: List<Song>, val home: List<Pair<String, List<Album>>>)
+    /** Your YouTube Music, read once a run (and after a sign-in): your mixes, your playlists, your liked songs, your history, your home. */
+    data class Library(val mixes: List<Album>, val lists: List<Album>, val liked: List<Song>, val history: List<Song>, val home: List<Pair<String, List<Album>>>)
     val library = kotlinx.coroutines.flow.MutableStateFlow<Library?>(null)
+    val history = kotlinx.coroutines.flow.MutableStateFlow<List<Song>>(emptyList())
 
     fun readLibrary(): Library? {
         if (who.value == null) return null
@@ -66,10 +67,12 @@ object Tube {
         val lists = runCatching { t.items("FEmusic_liked_playlists", 200) }.getOrDefault(emptyList())
             .filter { it.kind == InnerTube.Kind.PLAYLIST && it.id != "VLLM" && it.id != "VLSE" }.map(::list)
         val liked = runCatching { t.tracks("VLLM", 500) }.getOrDefault(emptyList()).map { song(it) }
+        val hist = runCatching { t.tracks("FEmusic_history", 100) }.getOrDefault(emptyList()).map { song(it) }
+        history.value = hist
         Loved.liked(liked)
         val shelves = home.filter { s -> s.items.any { it.kind == InnerTube.Kind.RECORD } }
             .map { s -> s.title to s.items.filter { it.kind == InnerTube.Kind.RECORD }.map(::record) }.filter { it.second.isNotEmpty() }
-        return Library(mixes, lists, liked, shelves).also { library.value = it }
+        return Library(mixes, lists, liked, hist, shelves).also { library.value = it }
     }
 
     /** A playlist or a mix as a record-shaped thing: its id, its name, whose, its picture. */
@@ -77,6 +80,33 @@ object Tube {
 
     /** Heard here: told to YouTube's history (so its mixes know), respecting Private Listening and history setting. */
     fun played(id: String) { if (who.value != null && SoundPrefs.tellYoutube.value && !ListeningPrefs.privateOn.value) runCatching { api.played(id) } }
+
+    /** Keep YouTube's history list up to date immediately when a YouTube song finishes 30s here. */
+    fun recordLocalHistory(s: Song) {
+        if (s.kind != "youtube") return
+        val cur = history.value
+        val next = (listOf(s) + cur.filter { it.id != s.id }).take(100)
+        history.value = next
+        library.value = library.value?.copy(history = next)
+    }
+
+    fun addToPlaylist(listId: String, s: Song): Boolean {
+        if (who.value == null) return false
+        val vid = if (s.kind == "youtube") s.id else api.searchSongs("${s.artist} ${s.title}", 1).firstOrNull()?.videoId ?: return false
+        return runCatching { api.addTo(listId.removePrefix("VL"), vid) }.getOrDefault(false)
+    }
+
+    fun makePlaylist(name: String, songs: List<Song>): Album? {
+        if (who.value == null || songs.isEmpty()) return null
+        val vids = songs.mapNotNull { s ->
+            if (s.kind == "youtube") s.id else api.searchSongs("${s.artist} ${s.title}", 1).firstOrNull()?.videoId
+        }.distinct()
+        if (vids.isEmpty()) return null
+        val id = runCatching { api.makePlaylist(name, vids) }.getOrNull() ?: return null
+        val made = Album("VL$id", name, "", songs.firstOrNull()?.cover, 0, youtube = true)
+        library.value = library.value?.let { it.copy(lists = listOf(made) + it.lists) }
+        return made
+    }
 
     fun refreshLibrary(): Library? {
         library.value = null

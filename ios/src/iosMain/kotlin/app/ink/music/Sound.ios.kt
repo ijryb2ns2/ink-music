@@ -213,6 +213,23 @@ actual object Sound {
     }
     actual fun pause() { softPause() }
     actual fun quiet() { muted = true; softJob?.cancel(); softJob = null; players.forEach { it.volume = 0f } }
+    actual suspend fun sleepFadeOut() {
+        if (player.rate > 0f) {
+            for (i in 1..50) {
+                if (!muted) {
+                    val g = (50 - i) / 50f
+                    player.volume = g
+                    if (fadeJob != null) outgoing.volume = g
+                }
+                delay(200)
+            }
+            cancelFade()
+            player.pause()
+        }
+        delay(300)
+        players.forEach { it.volume = if (muted) 0f else 1f }
+        tell()
+    }
 
     private fun softPause() {
         softJob?.cancel(); softJob = null
@@ -573,7 +590,7 @@ actual object Sound {
         if (!priv && heardMs >= Heard.ENOUGH) {
             Heard.add(s, heardAt, heardMs)
             if (s.kind == "server") scope.launch { Server.scrobble(s.id) }
-            if (s.kind == "youtube") Here.work.launch { Tube.played(s.id) }
+            if (s.kind == "youtube") Here.work.launch { Tube.played(s.id); Tube.recordLocalHistory(s) }
         }
         // ListenBrainz: a listen at half the song, or four minutes (skipped in Private Listening)
         if (!priv && s.kind != "station" && s.kind != "episode" && heardMs >= minOf(length(s) / 2, 240_000L).coerceAtLeast(Heard.ENOUGH)) {

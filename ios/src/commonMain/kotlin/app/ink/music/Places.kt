@@ -30,7 +30,9 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import dev.chrisbanes.haze.HazeState
@@ -64,6 +66,10 @@ sealed class Page {
     data object Settings : Page()
     /** One of settings' pages: music, look, sound, listening, about. */
     data class SettingsPart(val part: String) : Page()
+    data class Year(val tab: String = "year") : Page()
+    data class LocalList(val id: String, val name: String) : Page()
+    data class ServerList(val id: String, val name: String) : Page()
+    data object Loved : Page()
 }
 
 /** The pages pushed over the places (back closes the top one), the pairing page, the place shown. */
@@ -72,8 +78,10 @@ object Pages {
     var place by mutableStateOf("listen")
     var pairing by mutableStateOf(false)
     var player by mutableStateOf(false)
-    /** Up next, open over the player. */
+    /** Up next, open over the player or mini player. */
     var queue by mutableStateOf(false)
+    /** The compact floating NOW drawer from the mini player's NOW button. */
+    var nowOpen by mutableStateOf(false)
     /** The top page's frost, for the mini player's soft edge over it. */
     var frost by mutableStateOf<HazeState?>(null)
     fun open(p: Page) { stack += p }
@@ -81,7 +89,7 @@ object Pages {
 }
 
 /** The places, as the phone's (its albums are your server's records); find and settings open over them, as there. */
-val PLACES = listOf("listen", "ink", "albums", "radio", "podcasts")
+val PLACES = listOf("listen", "ink", "albums", "radio", "podcasts", "lists")
 
 /** How far down a place's own words start: under the bar with the place's word. */
 private val HEAD = 64.dp
@@ -118,6 +126,7 @@ fun Places() {
                     "ink" -> InkPlace(HEAD, foot)
                     "podcasts" -> PodcastsPlace(HEAD, foot)
                     "radio" -> RadioPlace(HEAD, foot)
+                    "lists" -> ListsPlace(HEAD, foot)
                 }
             }
         }
@@ -145,7 +154,8 @@ fun Places() {
             enter = expandVertically(tween(Motion.ENTER, easing = Motion.expo), expandFrom = Alignment.Top) + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
             exit = shrinkVertically(tween(Motion.EXIT, easing = Motion.expo), shrinkTowards = Alignment.Top) + fadeOut(tween(Motion.EXIT, easing = Motion.expo))) {
             Column(Modifier.fillMaxSize().background(Ink.black).clickable(remember { MutableInteractionSource() }, indication = null) { menu = false }
-                .padding(start = 20.dp, end = 20.dp, top = 10.dp)) {
+                .verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = foot)) {
                 shownPlaces.forEachIndexed { i, p ->
                     Word(p.uppercase(), headline(48.sp, if (p == Pages.place) Ink.ink else Ink.mid), Modifier.arrive(i, menu), touch = 4.dp) {
                         menu = false
@@ -154,7 +164,9 @@ fun Places() {
                 }
                 Spacer(Modifier.height(24.dp))
                 Word("settings", pixel(14.sp, Ink.mid), Modifier.arrive(shownPlaces.size, menu), touch = 8.dp) { menu = false; Pages.open(Page.Settings) }
-                Row(Modifier.arrive(shownPlaces.size + 1, menu).padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Word("your year", pixel(14.sp, Ink.mid), Modifier.arrive(shownPlaces.size + 1, menu), touch = 8.dp) { menu = false; Pages.open(Page.Year("year")) }
+                Word("history", pixel(14.sp, Ink.mid), Modifier.arrive(shownPlaces.size + 2, menu), touch = 8.dp) { menu = false; Pages.open(Page.Year("history")) }
+                Row(Modifier.arrive(shownPlaces.size + 3, menu).padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
                     BasicText("made by ", style = pixel(12.sp, Ink.dim))
                     Word("ink", pixel(12.sp, Ink.mid), touch = 8.dp) { openLink("https://inkhome.app") }
                 }
@@ -168,16 +180,36 @@ fun Places() {
                 Page.Find -> Over("find") { FindPlace(HEAD, foot) }
                 Page.Settings -> SettingsPage(null) { Pages.close() }
                 is Page.SettingsPart -> SettingsPage(p.part) { Pages.close() }
+                is Page.Year -> YearPage(p.tab) { Pages.close() }
+                is Page.LocalList -> ListDetailPage("local", p.id, p.name) { Pages.close() }
+                is Page.ServerList -> ListDetailPage("server", p.id, p.name) { Pages.close() }
+                Page.Loved -> ListDetailPage("loved", "loved", "loved") { Pages.close() }
             }
         }
         if (Pages.pairing) Pairing { Pages.pairing = false }
-        // the mini player rises in; the player slides up over everything
+        // the mini player rises in; the floating NOW drawer and full player open over everything
         var last by remember { mutableStateOf(now) }
         if (now != null) last = now
+        AnimatedVisibility(Pages.nowOpen && !Pages.player && now != null,
+            enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { it / 4 } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+            exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { it / 4 } + fadeOut(tween(Motion.EXIT, easing = Motion.expo))) {
+            last?.let { n ->
+                NowPanel(
+                    n = now ?: n,
+                    onClose = { Pages.nowOpen = false },
+                    onOpenPlayer = { Pages.nowOpen = false; Pages.player = true },
+                )
+            }
+        }
         AnimatedVisibility(now != null, Modifier.align(Alignment.BottomCenter),
             enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { it / 3 } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
             exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { it / 3 } + fadeOut(tween(Motion.EXIT, easing = Motion.expo))) {
-            last?.let { n -> CompositionLocalProvider(LocalFrost provides (Pages.frost ?: frost)) { MiniPlayer(n) { Pages.player = true } } }
+            last?.let { n -> CompositionLocalProvider(LocalFrost provides (Pages.frost ?: frost)) { MiniPlayer(n) { Pages.nowOpen = false; Pages.player = true } } }
+        }
+        AnimatedVisibility(Pages.queue && !Pages.player && now != null,
+            enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { (it * .06f).toInt() } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+            exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { (it * .04f).toInt() } + fadeOut(tween(Motion.EXIT, easing = Motion.expo))) {
+            QueuePage { Pages.queue = false }
         }
         AnimatedVisibility(Pages.player && now != null,
             enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { it } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),

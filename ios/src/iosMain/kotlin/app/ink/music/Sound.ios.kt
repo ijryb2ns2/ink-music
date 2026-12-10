@@ -18,6 +18,7 @@ import platform.AVFoundation.AVPlayerItem
 import platform.AVFoundation.AVPlayerItemDidPlayToEndTimeNotification
 import platform.AVFoundation.AVPlayerItemFailedToPlayToEndTimeNotification
 import platform.AVFoundation.AVPlayerItemStatusFailed
+import platform.AVFoundation.AVPlayerTimeControlStatusPlaying
 import platform.AVFoundation.AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate
 import platform.AVFoundation.addPeriodicTimeObserverForInterval
 import platform.AVFoundation.automaticallyWaitsToMinimizeStalling
@@ -77,7 +78,7 @@ actual object Sound {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val endObservers = arrayOfNulls<Any>(2)
     private val failObservers = arrayOfNulls<Any>(2)
-    private var stationWatchJob: Job? = null
+    private var watchJob: Job? = null
     private var fadeJob: Job? = null
     private var softJob: Job? = null
     private var art: MPMediaItemArtwork? = null
@@ -209,6 +210,7 @@ actual object Sound {
     actual fun repeat() { repeating = (repeating + 1) % 3; invalidatePlan(); tell() }
 
     actual fun stop() {
+        watchJob?.cancel(); watchJob = null
         softJob?.cancel(); softJob = null
         cancelFade()
         player.pause()
@@ -266,11 +268,13 @@ actual object Sound {
             player.play()
             if (fadeJob != null) outgoing.play()
             tell()
+            queue.getOrNull(index)?.let { if (player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) watchBuffering(it, player.currentItem) }
             return
         }
         player.volume = 0f
         player.play()
         tell()
+        queue.getOrNull(index)?.let { if (player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) watchBuffering(it, player.currentItem) }
         softJob = scope.launch {
             for (i in 1..8) {
                 if (!muted && player.rate > 0f) player.volume = i / 8f
@@ -287,9 +291,9 @@ actual object Sound {
         val session = AVAudioSession.sharedInstance()
         session.setCategory(AVAudioSessionCategoryPlayback, null)
         session.setActive(true, null)
-        // playing as soon as there's a little: YouTube's and the server's links fill faster than it plays
+        // let AVPlayer buffer enough audio before starting so weak networks do not advance silently and reset to 0:00
         players.forEachIndexed { slot, p ->
-            p.automaticallyWaitsToMinimizeStalling = false
+            p.automaticallyWaitsToMinimizeStalling = true
             p.addPeriodicTimeObserverForInterval(CMTimeMakeWithSeconds(0.1, 600), null) { _ ->
                 if (slot == active) { count(); tell(); checkMix() }
             }
@@ -345,16 +349,19 @@ actual object Sound {
     }
 
     private fun load() {
+        watchJob?.cancel(); watchJob = null
         cancelFade()
         invalidatePlan()
         val s = queue.getOrNull(index) ?: return
         done()
+        player.pause()
+        player.replaceCurrentItemWithPlayerItem(null)
         heardOf = s; heardAt = nowMs(); heardMs = 0; tickAt = 0
         resumed = nowMs()
         if (s.kind == "youtube") {
             // Upgrade MV tracks to official album audio + square art when enabled, then resolve YouTube stream link
             val at = index
-            _now.value = Now(Tube.cachedAlbum(s), false, 0, s.duration, index, queue.size, shuffled, repeating)
+            _now.value = Now(Tube.cachedAlbum(s), false, 0, s.duration, index, queue.size, shuffled, repeating, moving = false)
             scope.launch {
                 val resolved = Here.off { Tube.preferAlbum(s) }
                 if (index != at || queue.getOrNull(index)?.id != s.id) return@launch
@@ -409,9 +416,8 @@ actual object Sound {
 
     private fun start(s: Song, url: NSURL) {
         softJob?.cancel(); softJob = null
-        stationWatchJob?.cancel(); stationWatchJob = null
-        // Live radio streams need AVPlayer's buffer/stall management; queued tracks start ASAP for Crossfade/AutoMix
-        player.automaticallyWaitsToMinimizeStalling = (s.kind == "station")
+        watchJob?.cancel(); watchJob = null
+        player.automaticallyWaitsToMinimizeStalling = true
         val item = AVPlayerItem(uRL = url)
         attachEndObserver(active, item, s, url)
         player.volume = if (muted) 0f else 1f
@@ -420,21 +426,7 @@ actual object Sound {
         if (s.kind == "episode") Podcasts.place(s.id).takeIf { it > 0 }?.let { player.seekToTime(CMTimeMakeWithSeconds(it / 1000.0, 600)) }
         player.play()
         tell()
-        if (s.kind == "station") {
-            stationWatchJob = scope.launch {
-                repeat(20) {
-                    delay(400)
-                    if (queue.getOrNull(index)?.id != s.id) return@launch
-                    if (item.status == AVPlayerItemStatusFailed) {
-                        println("ink-radio ${s.id}: item failed (${item.error?.localizedDescription})")
-                        tell()
-                        return@launch
-                    }
-                    tell()
-                    if (player.rate > 0f) return@launch
-                }
-            }
-        }
+        watchBuffering(s, item)
         if (!ListeningPrefs.privateOn.value && s.kind != "station" && s.kind != "episode") {
             Here.work.launch { runCatching { ListenBrainz.playingNow(Here.dir, said(s)) } }
         }
@@ -443,6 +435,24 @@ actual object Sound {
         ahead()
         topUp()
         checkMix()
+    }
+
+    private fun watchBuffering(s: Song, item: AVPlayerItem?) {
+        watchJob?.cancel()
+        if (item == null) { watchJob = null; return }
+        watchJob = scope.launch {
+            repeat(80) {
+                delay(150)
+                if (queue.getOrNull(index)?.id != s.id || player.currentItem !== item) return@launch
+                if (item.status == AVPlayerItemStatusFailed) {
+                    if (s.kind == "station") println("ink-radio ${s.id}: item failed (${item.error?.localizedDescription})")
+                    tell()
+                    return@launch
+                }
+                tell()
+                if (player.timeControlStatus == AVPlayerTimeControlStatusPlaying || player.rate <= 0f) return@launch
+            }
+        }
     }
 
     private fun fetchSkipTalking(s: Song) {
@@ -560,6 +570,9 @@ actual object Sound {
         heardOf = nextSong; heardAt = nowMs(); heardMs = 0; tickAt = 0
         resumed = nowMs()
         tell()
+        if (player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) {
+            watchBuffering(nextSong, player.currentItem)
+        }
         if (!ListeningPrefs.privateOn.value && nextSong.kind != "station" && nextSong.kind != "episode") {
             Here.work.launch { runCatching { ListenBrainz.playingNow(Here.dir, said(nextSong)) } }
         }
@@ -624,7 +637,14 @@ actual object Sound {
     actual fun previous() {
         if (position() > 3_000 || index == 0) seek(0) else { index--; load() }
     }
-    actual fun seek(ms: Long) { player.seekToTime(CMTimeMakeWithSeconds(ms / 1000.0, 600)); tell() }
+    actual fun seek(ms: Long) {
+        player.seekToTime(CMTimeMakeWithSeconds(ms / 1000.0, 600))
+        tell()
+        val s = queue.getOrNull(index)
+        if (s != null && player.rate > 0f && player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) {
+            watchBuffering(s, player.currentItem)
+        }
+    }
 
     private fun position(): Long = CMTimeGetSeconds(player.currentTime()).takeIf { !it.isNaN() }?.times(1000)?.toLong() ?: 0L
 
@@ -635,10 +655,10 @@ actual object Sound {
     /** Every half second while it plays: the listen counted on, an episode's place kept now and then. */
     private fun count() {
         val t = nowMs()
-        if (player.rate > 0f && tickAt > 0) heardMs += (t - tickAt).coerceIn(0, 2_000)
+        if (player.timeControlStatus == AVPlayerTimeControlStatusPlaying && tickAt > 0) heardMs += (t - tickAt).coerceIn(0, 2_000)
         tickAt = t
         val s = heardOf ?: return
-        if (s.kind == "episode" && player.rate > 0f && t - placeAt > 10_000) { placeAt = t; val p = position(); Here.work.launch { Podcasts.setPlace(s.id, p) } }
+        if (s.kind == "episode" && player.timeControlStatus == AVPlayerTimeControlStatusPlaying && t - placeAt > 10_000) { placeAt = t; val p = position(); Here.work.launch { Podcasts.setPlace(s.id, p) } }
     }
 
     private fun said(s: Song) = ListenBrainz.Said(s.title, s.artist, s.album, length(s), s.track, s.id.takeIf { s.kind == "youtube" })
@@ -664,17 +684,18 @@ actual object Sound {
     /** The screens and the lock screen told where it is. */
     private fun tell() {
         val s = queue.getOrNull(index) ?: return
-        val bufferingStation = s.kind == "station" &&
-            player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate &&
-            player.currentItem?.status != AVPlayerItemStatusFailed
-        val playing = player.rate > 0f || bufferingStation
+        val status = player.timeControlStatus
+        val failed = player.currentItem?.status == AVPlayerItemStatusFailed
+        val waiting = status == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate && !failed
+        val moving = status == AVPlayerTimeControlStatusPlaying
+        val playing = player.rate > 0f || (s.kind == "station" && waiting)
         val pos = position()
         val len = length(s)
-        _now.value = Now(s, playing, pos, len, index, queue.size, shuffled, repeating)
+        _now.value = Now(s, playing, pos, len, index, queue.size, shuffled, repeating, moving = moving)
         val info = mutableMapOf<Any?, Any?>(
             MPMediaItemPropertyTitle to s.title, MPMediaItemPropertyArtist to s.artist, MPMediaItemPropertyAlbumTitle to s.album,
             MPMediaItemPropertyPlaybackDuration to len / 1000.0, MPNowPlayingInfoPropertyElapsedPlaybackTime to pos / 1000.0,
-            MPNowPlayingInfoPropertyPlaybackRate to if (playing) 1.0 else 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate to if (moving) 1.0 else 0.0,
         )
         if (artFor == s.cover) art?.let { info[MPMediaItemPropertyArtwork] = it }
         MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo = info

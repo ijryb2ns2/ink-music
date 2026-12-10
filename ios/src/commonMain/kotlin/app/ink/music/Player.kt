@@ -134,8 +134,8 @@ val BAND = 16.dp
 /** A scrub in progress (`at`, the finger's), shared by the line and the clickwheel. */
 private class Scrub { var at by mutableStateOf<Long?>(null) }
 
-/** Where it is now, read between the player's half-second ticks (a playing song's clock runs on). */
-private fun Now.positionNow(at: Long, since: Long): Long = if (playing) (position + nowMs() - since).coerceAtMost(if (duration > 0) duration else Long.MAX_VALUE) else position
+/** Where it is now, read between the player's half-second ticks (a playing song's clock runs on only while audio is actually advancing). */
+private fun Now.positionNow(at: Long, since: Long): Long = if (playing && moving) (position + nowMs() - since).coerceAtMost(if (duration > 0) duration else Long.MAX_VALUE) else position
 
 @Composable
 fun Player(n: Now, onClose: () -> Unit) {
@@ -670,7 +670,7 @@ private fun Scrubber(
     var pos by remember { mutableLongStateOf(n.position) }
     LaunchedEffect(n) {
         val since = nowMs()
-        while (true) { pos = n.positionNow(0, since); if (!n.playing) break; delay(200) }
+        while (true) { pos = n.positionNow(0, since); if (!n.playing || !n.moving) break; delay(200) }
     }
     val point by Automix.point.collectAsState()
     val mixMode by Automix.mode.collectAsState()
@@ -1095,7 +1095,7 @@ fun MiniPlayer(n: Now, onOpen: () -> Unit) {
     val mixing by Automix.mixing.collectAsState()
     val point by Automix.point.collectAsState()
     var pos by remember { mutableLongStateOf(n.position) }
-    LaunchedEffect(n) { val since = nowMs(); while (true) { pos = n.positionNow(0, since); if (!n.playing) break; delay(250) } }
+    LaunchedEffect(n) { val since = nowMs(); while (true) { pos = n.positionNow(0, since); if (!n.playing || !n.moving) break; delay(250) } }
     val mixThrough by produceState<Float?>(null, mixing, n.playing) {
         val m = mixing
         if (m == null) { value = null; return@produceState }
@@ -1484,7 +1484,7 @@ fun rememberLines(s: Song, on: Boolean): List<Line>? {
 fun rememberLyric(n: Now, lines: List<Line>?): Lyric? {
     val pos by produceState(n.position, n) {
         val since = nowMs()
-        while (true) { value = n.positionNow(0, since); if (!n.playing) break; delay(100) }
+        while (true) { value = n.positionNow(0, since); if (!n.playing || !n.moving) break; delay(100) }
     }
     val all = lines
     if (all.isNullOrEmpty()) return null

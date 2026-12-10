@@ -21,6 +21,7 @@ import platform.AVFoundation.AVMediaTypeAudio
 import platform.AVFoundation.AVPlayerItem
 import platform.AVFoundation.AVURLAsset
 import platform.AVFoundation.AVURLAssetPreferPreciseDurationAndTimingKey
+import platform.AVFoundation.tracksWithMediaType
 import platform.CoreAudioTypes.kAudioFormatLinearPCM
 import platform.CoreFoundation.CFRelease
 import platform.CoreMedia.CMBlockBufferCopyDataBytes
@@ -87,9 +88,9 @@ object AudioAnalysis {
         if (s.kind == "station" || s.kind == "episode") return
         val shouldStart = guard.run {
             val existing = endsMap[s.id]
-            if (existing != null && (!needBeats || (existing.tail != null && existing.head != null))) return
-            if (s.id in inFlight) return
-            if ((attempts[s.id] ?: 0) >= 3) return
+            if (existing != null && (!needBeats || (existing.tail != null && existing.head != null))) return@run false
+            if (s.id in inFlight) return@run false
+            if ((attempts[s.id] ?: 0) >= 3) return@run false
             inFlight += s.id
             true
         }

@@ -51,7 +51,7 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         durationSec: Double,
         elapsedSec: Double,
         rate: Double,
-        playing: Boolean,
+        playing: Bool,
         queueIndex: Int32,
         queueCount: Int32,
         coverKey: String?,

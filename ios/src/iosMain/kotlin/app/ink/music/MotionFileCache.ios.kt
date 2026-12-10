@@ -23,8 +23,24 @@ import platform.UIKit.UIImage
 
 interface LockArtworkDriver {
     fun isSupported(): Boolean
-    fun setPlaybackState(playing: Boolean, stopped: Boolean)
-    fun createEntries(
+    fun publishNowPlaying(
+        title: String,
+        artist: String,
+        album: String,
+        isLive: Boolean,
+        durationSec: Double,
+        elapsedSec: Double,
+        rate: Double,
+        playing: Boolean,
+        queueIndex: Int,
+        queueCount: Int,
+        coverKey: String?,
+        coverImage: UIImage?,
+        animToken: String?,
+    )
+    fun clearNowPlaying()
+    fun prepareAnimatedEntries(
+        animToken: String,
         squareArtworkId: String?,
         squareVideoPath: String?,
         squarePreviewImage: UIImage?,
@@ -33,7 +49,7 @@ interface LockArtworkDriver {
         tallPreviewImage: UIImage?,
         fallbackArtworkId: String?,
         fallbackImage: UIImage?,
-    ): Map<Any?, *>
+    ): Boolean
 }
 
 object LockArtworkBridge {
@@ -47,7 +63,7 @@ object LockArtworkBridge {
 object MotionFileCache {
     private const val MAX_CACHE_BYTES = 128L * 1024L * 1024L
     private const val MAX_VIDEO_BYTES = 35L * 1024L * 1024L
-    private const val MAX_SEGMENTS = 64
+    private const val MAX_SEGMENTS = 256
     private const val AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
     private val lock = Guard()

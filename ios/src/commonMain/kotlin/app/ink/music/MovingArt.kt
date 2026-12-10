@@ -338,7 +338,7 @@ object SpotifyHanded {
 @Composable
 fun MovingCover(artist: String, album: String, title: String, playing: Boolean, modifier: Modifier = Modifier) {
     val on by Moving.on.collectAsState()
-    val firstArtist = remember(artist) { artist.substringBefore(", ").substringBefore(" & ").trim() }
+    val firstArtist = remember(artist) { artist.substringBefore(", ").substringBefore(" & ").substringBefore(" feat. ").substringBefore(" ft. ").trim() }
     val url by produceState<String?>(null, firstArtist, album, title, on) {
         value = if (!on) null else Here.off {
             if (album.isNotBlank()) MotionCover.of(firstArtist, album) else MotionCover.ofSong(firstArtist, title)
@@ -376,7 +376,7 @@ fun CanvasBehind(title: String, artist: String, album: String, playing: Boolean,
     val canvasOn by Moving.canvasOn.collectAsState()
     val pass by SpotifyHanded.pass.collectAsState()
     if (!on || !canvasOn || strength <= 0f) return
-    val firstArtist = remember(artist) { artist.substringBefore(", ").substringBefore(" & ").trim() }
+    val firstArtist = remember(artist) { artist.substringBefore(", ").substringBefore(" & ").substringBefore(" feat. ").substringBefore(" ft. ").trim() }
     val url by produceState<String?>(null, title, firstArtist, album, pass != null) {
         value = Here.off {
             SpotifyHanded.canvas(title, firstArtist)

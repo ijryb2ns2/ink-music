@@ -14,17 +14,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.UIKitView
 import kotlinx.coroutines.delay
 import platform.AVFoundation.AVLayerVideoGravityResizeAspectFill
+import platform.AVFoundation.AVPlayer
 import platform.AVFoundation.AVPlayerActionAtItemEndNone
-import platform.AVFoundation.AVPlayerItem
+import platform.AVFoundation.AVPlayerItemDidPlayToEndTimeNotification
 import platform.AVFoundation.AVPlayerLayer
-import platform.AVFoundation.AVPlayerLooper
-import platform.AVFoundation.AVQueuePlayer
 import platform.AVFoundation.actionAtItemEnd
+import platform.AVFoundation.currentItem
 import platform.AVFoundation.muted
 import platform.AVFoundation.pause
 import platform.AVFoundation.play
 import platform.AVFoundation.preventsDisplaySleepDuringVideoPlayback
+import platform.AVFoundation.replaceCurrentItemWithPlayerItem
+import platform.AVFoundation.seekToTime
 import platform.CoreGraphics.CGRectMake
+import platform.CoreMedia.CMTimeMakeWithSeconds
+import platform.Foundation.NSNotificationCenter
+import platform.Foundation.NSOperationQueue
 import platform.Foundation.NSURL
 import platform.QuartzCore.CATransaction
 import platform.UIKit.UIColor
@@ -47,11 +52,15 @@ private class LoopView(val playerLayer: AVPlayerLayer) : UIView(frame = CGRectMa
     }
 }
 
-private class LoopHolder(val player: AVQueuePlayer, val looper: AVPlayerLooper, val layer: AVPlayerLayer, val view: LoopView) {
+/**
+ * Loops both HLS `.m3u8` (Apple Music motion artwork) and `.mp4` (Spotify Canvas) reliably using a plain AVPlayer
+ * with an end-of-item observer (AVPlayerLooper does not support HLS `.m3u8` streams on iOS).
+ */
+private class LoopHolder(val player: AVPlayer, val layer: AVPlayerLayer, val view: LoopView, val endObserver: Any) {
     fun release() {
-        looper.disableLooping()
+        NSNotificationCenter.defaultCenter.removeObserver(endObserver)
         player.pause()
-        player.removeAllItems()
+        player.replaceCurrentItemWithPlayerItem(null)
         layer.removeFromSuperlayer()
     }
 }
@@ -62,15 +71,21 @@ actual fun VideoLoop(url: String, playing: Boolean, alpha: Float, modifier: Modi
     key(url) {
         val holder = remember(url) {
             val u = NSURL.URLWithString(url) ?: return@remember null
-            val item = AVPlayerItem(uRL = u)
-            val player = AVQueuePlayer()
+            val player = AVPlayer(uRL = u)
             player.muted = true
             player.actionAtItemEnd = AVPlayerActionAtItemEndNone
             player.preventsDisplaySleepDuringVideoPlayback = false
-            val looper = AVPlayerLooper.playerLooperWithPlayer(player, item)
+            val endObserver = NSNotificationCenter.defaultCenter.addObserverForName(
+                AVPlayerItemDidPlayToEndTimeNotification,
+                player.currentItem,
+                NSOperationQueue.mainQueue,
+            ) { _ ->
+                player.seekToTime(CMTimeMakeWithSeconds(0.0, 600))
+                player.play()
+            }
             val layer = AVPlayerLayer.playerLayerWithPlayer(player)
             layer.videoGravity = AVLayerVideoGravityResizeAspectFill
-            LoopHolder(player, looper, layer, LoopView(layer))
+            LoopHolder(player, layer, LoopView(layer), endObserver)
         } ?: return@key
 
         var fired by remember(url) { mutableStateOf(false) }

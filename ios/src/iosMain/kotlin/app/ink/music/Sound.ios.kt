@@ -97,6 +97,9 @@ actual object Sound {
     private val notMusic = HashMap<String, List<LongRange>>()
     private val fetchingSkips = HashSet<String>()
     private var skipLoggedFor: String? = null
+    private var preloadedId: String? = null
+    private var preloadedUrl: NSURL? = null
+    private var preloadingId: String? = null
 
     actual fun queue(): List<Song> = queue
     private var shuffled = false
@@ -262,7 +265,7 @@ actual object Sound {
         // playing as soon as there's a little: YouTube's and the server's links fill faster than it plays
         players.forEachIndexed { slot, p ->
             p.automaticallyWaitsToMinimizeStalling = false
-            p.addPeriodicTimeObserverForInterval(CMTimeMakeWithSeconds(0.5, 600), null) { _ ->
+            p.addPeriodicTimeObserverForInterval(CMTimeMakeWithSeconds(0.1, 600), null) { _ ->
                 if (slot == active) { count(); tell(); checkMix() }
             }
         }
@@ -290,6 +293,9 @@ actual object Sound {
     private fun cancelFade() {
         fadeJob?.cancel()
         fadeJob = null
+        preloadedId = null
+        preloadedUrl = null
+        preloadingId = null
         outgoing.pause()
         outgoing.replaceCurrentItemWithPlayerItem(null)
         outgoing.volume = if (muted) 0f else 1f
@@ -300,6 +306,9 @@ actual object Sound {
     private fun invalidatePlan() {
         planSongId = null
         planNextId = null
+        preloadedId = null
+        preloadedUrl = null
+        preloadingId = null
         currentPlan = null
         Automix.setPoint(null)
     }
@@ -415,11 +424,40 @@ actual object Sound {
             planV1 = v1
             planRepeat = repeating
             planDuration = len
-            currentPlan = Automix.plan(s, nextSong, len, shuffled, repeating, cachedLyrics[s.id])
+            val sameAlbumQueue = s.albumId.isNotBlank() && queue.all { it.albumId == s.albumId }
+            currentPlan = Automix.plan(s, nextSong, len, shuffled, repeating, sameAlbumQueue, cachedLyrics[s.id])
         }
         val plan = currentPlan ?: return
         if (fadeJob != null || player.rate <= 0f || nextIdx < 0 || nextSong == null) return
-        if (pos < plan.cutMs || pos >= len - 200L) return
+        // pre-load next track on spare player 14 s ahead so crossfade starts with zero network buffer lag
+        if (pos >= plan.cutMs - 14_000L && preloadedId != nextSong.id) {
+            val link = if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
+            if (link == null && nextSong.kind == "youtube" && preloadingId != nextSong.id) {
+                preloadingId = nextSong.id
+                Here.work.launch {
+                    runCatching { Tube.stream(nextSong.id) }
+                    if (preloadingId == nextSong.id) preloadingId = null
+                }
+            } else if (link != null) {
+                val u = NSURL.URLWithString(link)
+                if (u != null) {
+                    val nextSlot = 1 - active
+                    val incoming = players[nextSlot]
+                    val item = AVPlayerItem(uRL = u)
+                    attachEndObserver(nextSlot, item, nextSong)
+                    incoming.pause()
+                    incoming.volume = 0f
+                    incoming.replaceCurrentItemWithPlayerItem(item)
+                    preloadedId = nextSong.id
+                    preloadedUrl = u
+                }
+            }
+        }
+        if (pos < plan.cutMs - 120L || pos >= len - 150L) return
+        if (preloadedId == nextSong.id && preloadedUrl != null) {
+            crossfadeTo(s, nextIdx, nextSong, preloadedUrl!!, plan.fadeMs, alreadyLoaded = true)
+            return
+        }
         val link = if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
         if (link == null) {
             if (skipLoggedFor != s.id) {
@@ -430,17 +468,24 @@ actual object Sound {
             return
         }
         val nextUrl = NSURL.URLWithString(link) ?: return
-        crossfadeTo(s, nextIdx, nextSong, nextUrl, plan.fadeMs)
+        crossfadeTo(s, nextIdx, nextSong, nextUrl, plan.fadeMs, alreadyLoaded = false)
     }
 
-    private fun crossfadeTo(oldSong: Song, nextIdx: Int, nextSong: Song, nextUrl: NSURL, fadeMs: Long) {
+    private fun crossfadeTo(oldSong: Song, nextIdx: Int, nextSong: Song, nextUrl: NSURL, fadeMs: Long, alreadyLoaded: Boolean) {
         softJob?.cancel(); softJob = null
         val nextSlot = 1 - active
         val incoming = players[nextSlot]
-        val item = AVPlayerItem(uRL = nextUrl)
-        attachEndObserver(nextSlot, item, nextSong)
-        incoming.volume = 0f
-        incoming.replaceCurrentItemWithPlayerItem(item)
+        if (!alreadyLoaded) {
+            val item = AVPlayerItem(uRL = nextUrl)
+            attachEndObserver(nextSlot, item, nextSong)
+            incoming.volume = 0f
+            incoming.replaceCurrentItemWithPlayerItem(item)
+        } else {
+            incoming.volume = 0f
+        }
+        preloadedId = null
+        preloadedUrl = null
+        preloadingId = null
         incoming.play()
 
         active = nextSlot
@@ -459,6 +504,7 @@ actual object Sound {
         topUp()
 
         Automix.beginFade(oldSong, nextSong, fadeMs)
+        val v1Curve = Automix.mode.value == Automix.AUTOMIX && Automix.v1.value
         fadeJob = scope.launch {
             var elapsed = 0L
             var last = nowMs()
@@ -469,8 +515,13 @@ actual object Sound {
                 last = now
                 val k = (elapsed.toFloat() / fadeMs).coerceIn(0f, 1f)
                 if (!muted) {
-                    player.volume = sin(k * PI / 2.0).toFloat()
-                    outgoing.volume = cos(k * PI / 2.0).toFloat()
+                    if (v1Curve) {
+                        player.volume = ((sin(k * PI / 2.0) + k) / 2.0).toFloat()
+                        outgoing.volume = ((cos(k * PI / 2.0) + 1.0 - k) / 2.0).toFloat()
+                    } else {
+                        player.volume = sin(k * PI / 2.0).toFloat()
+                        outgoing.volume = cos(k * PI / 2.0).toFloat()
+                    }
                 }
             }
             outgoing.pause()

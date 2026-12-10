@@ -160,6 +160,7 @@ private fun SettingsIndex(opened: Long) {
     val coverLook by PlayerLook.cover.collectAsState()
     val movingOn by Moving.on.collectAsState()
     val canvasOn by Moving.canvasOn.collectAsState()
+    val lockScreenArt by Moving.lockScreen.collectAsState()
     val lessMotion by Moves.less.collectAsState()
     val quality by SoundPrefs.quality.collectAsState()
     val softPause by SoundPrefs.softPause.collectAsState()
@@ -197,6 +198,7 @@ private fun SettingsIndex(opened: Long) {
             look.word,
             coverLook?.let { "cover ${it.word}" },
             if (movingOn && canvasOn) "canvas" else if (movingOn) "moving art" else "still covers",
+            if (lockScreenArt) "lock screen" else null,
             if (lessMotion) "moving less" else null,
         ).joinToString(" · "),
         "look",
@@ -400,6 +402,7 @@ private fun LookPart(opened: Long) {
     val movingOn by Moving.on.collectAsState()
     val canvasOn by Moving.canvasOn.collectAsState()
     val artistVideo by Moving.artistVideo.collectAsState()
+    val lockScreenArt by Moving.lockScreen.collectAsState()
     val motionChoice by Moves.chosen.collectAsState()
     val rowOpen = rememberOpened("BEHIND THE PLAYER")
 
@@ -417,6 +420,10 @@ private fun LookPart(opened: Long) {
         SettingRow("CANVAS BEHIND PLAYER", if (!movingOn) "moving art off" else if (canvasOn) "on" else "off", rowOpen,
             "looping video behind the player (spotify canvas when paired, else apple music motion artwork)") {
             Pick(listOf("on" to canvasOn, "off" to !canvasOn)) { Moving.set(canvasOn = it == 0, on = if (it == 0) true else movingOn) }
+        }
+        SettingRow("LOCK SCREEN ART", if (lockScreenArt) "on" else "off", rowOpen,
+            "animated album art on your iOS 26+ lock screen, even when moving covers or canvas behind player are off") {
+            Pick(listOf("on" to lockScreenArt, "off" to !lockScreenArt)) { Moving.set(lockScreen = it == 0) }
         }
         SettingRow("ARTIST PAGES", if (artistVideo && movingOn) "video" else "photo", rowOpen, "their photo, or their moving clip where apple music has one") {
             Pick(listOf("video" to artistVideo, "photo" to !artistVideo)) { Moving.set(artistVideo = it == 0, on = if (it == 0) true else movingOn) }

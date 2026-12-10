@@ -30,10 +30,19 @@ object Moving {
     private val _artistVideo = MutableStateFlow(Store.get("moving.artist") != "off")
     val artistVideo: StateFlow<Boolean> = _artistVideo
 
-    fun set(on: Boolean = _on.value, canvasOn: Boolean = _canvasOn.value, artistVideo: Boolean = _artistVideo.value) {
+    private val _lockScreen = MutableStateFlow(Store.get("moving.lock") != "off")
+    val lockScreen: StateFlow<Boolean> = _lockScreen
+
+    fun set(
+        on: Boolean = _on.value,
+        canvasOn: Boolean = _canvasOn.value,
+        artistVideo: Boolean = _artistVideo.value,
+        lockScreen: Boolean = _lockScreen.value,
+    ) {
         _on.value = on; Store.set("moving.on", if (on) "on" else "off")
         _canvasOn.value = canvasOn; Store.set("moving.canvas", if (canvasOn) "on" else "off")
         _artistVideo.value = artistVideo; Store.set("moving.artist", if (artistVideo) "on" else "off")
+        _lockScreen.value = lockScreen; Store.set("moving.lock", if (lockScreen) "on" else "off")
     }
 }
 
@@ -52,9 +61,17 @@ object MotionCover {
         val tallPreview: String? = null,
     )
 
+    data class TrackMatch(
+        val title: String,
+        val artist: String,
+        val album: String,
+        val coverUrl: String?,
+    )
+
     private val lock = Guard()
     private val known = HashMap<String, Pair<MotionPack?, Long>>()
     private val records = HashMap<String, String?>()
+    private val trackMatches = HashMap<String, TrackMatch?>()
     private var loaded = false
     private var pass: String? = null
     private var passUntil = 0L
@@ -138,21 +155,55 @@ object MotionCover {
         return null
     }
 
-    private fun record(artist: String, title: String, bearer: String): String? {
-        val term = urlEncode("$artist $title")
-        val hits = JSONObject(get("$CATALOG/us/search?term=$term&types=songs&limit=10", bearer))
+    fun resolveTrack(artist: String, title: String): TrackMatch? {
+        if (title.isBlank()) return null
+        val key = Search.fold("$artist / $title")
+        lock.run { if (trackMatches.containsKey(key)) return trackMatches[key] }
+        var found: TrackMatch? = null
+        var ok = false
+        for (n in 0 until 3) {
+            val bearer = lock.run { pass() } ?: return null
+            val res = runCatching { searchTrack(artist, title, bearer) }
+            if (res.isSuccess) { found = res.getOrNull(); ok = true }
+            if (lock.run { bearer !in refused }) break
+        }
+        if (!ok) return null
+        lock.run {
+            trackMatches[key] = found
+            if (found != null && found.album.isNotBlank()) records[key] = found.album
+        }
+        return found
+    }
+
+    private fun searchTrack(artist: String, title: String, bearer: String): TrackMatch? {
+        val q = if (artist.isNotBlank()) "$artist $title" else title
+        val hits = JSONObject(get("$CATALOG/us/search?term=${urlEncode(q)}&types=songs&limit=10", bearer))
             .optJSONObject("results")?.optJSONObject("songs")?.optJSONArray("data") ?: return null
         val a = Search.fold(artist); val t = Search.fold(cut(title))
-        for (i in 0 until hits.length()) {
-            val at = hits.optJSONObject(i)?.optJSONObject("attributes") ?: continue
-            val theirArtist = Search.fold(at.optString("artistName"))
-            if (!(theirArtist == a || theirArtist.startsWith("$a ") || a.startsWith("$theirArtist "))) continue
-            val theirs = Search.fold(cut(at.optString("name")))
-            if (theirs != t && !theirs.startsWith("$t ") && !t.startsWith("$theirs ")) continue
-            return at.optString("albumName").takeIf { it.isNotBlank() }
+        fun matchAt(i: Int, strictArtist: Boolean): TrackMatch? {
+            val at = hits.optJSONObject(i)?.optJSONObject("attributes") ?: return null
+            val theirArtistName = at.optString("artistName")
+            val theirArtist = Search.fold(theirArtistName)
+            if (strictArtist && a.isNotEmpty() && !(theirArtist == a || theirArtist.startsWith("$a ") || a.startsWith("$theirArtist ") || theirArtist in a || a in theirArtist)) return null
+            val theirName = at.optString("name")
+            val theirs = Search.fold(cut(theirName))
+            if (theirs != t && !(t.length >= 3 && (theirs.startsWith("$t ") || t.startsWith("$theirs ")))) return null
+            val albumName = at.optString("albumName").takeIf { it.isNotBlank() } ?: return null
+            val artTmpl = at.optJSONObject("artwork")?.optString("url")?.takeIf { it.startsWith("http") }
+            val coverUrl = artTmpl?.replace("{w}", "600")?.replace("{h}", "600")?.replace("{c}", "bb")?.replace("{f}", "jpg")
+            return TrackMatch(
+                title = theirName.ifBlank { title },
+                artist = theirArtistName.ifBlank { artist },
+                album = albumName,
+                coverUrl = coverUrl,
+            )
         }
+        for (i in 0 until hits.length()) matchAt(i, strictArtist = true)?.let { return it }
+        if (a.isEmpty()) for (i in 0 until hits.length()) matchAt(i, strictArtist = false)?.let { return it }
         return null
     }
+
+    private fun record(artist: String, title: String, bearer: String): String? = searchTrack(artist, title, bearer)?.album
 
     private fun previewUrl(entry: JSONObject?, tw: Int, th: Int): String? {
         val pf = entry?.optJSONObject("previewFrame") ?: return null

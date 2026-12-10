@@ -317,6 +317,18 @@ actual object Sound {
             (e as? MPChangePlaybackPositionCommandEvent)?.let { seek((it.positionTime * 1000).toLong()) }
             MPRemoteCommandHandlerStatusSuccess
         }
+        scope.launch {
+            var first = true
+            Moving.lockScreen.collect { on ->
+                if (first) { first = false; return@collect }
+                if (!on) {
+                    animKey = null; animSongKey = null; animEntries = null
+                    tell()
+                } else {
+                    queue.getOrNull(index)?.let(::cover)
+                }
+            }
+        }
     }
 
     actual fun play(songs: List<Song>, index: Int) {
@@ -381,7 +393,7 @@ actual object Sound {
             scope.launch {
                 val resolved = Here.off { Tube.preferAlbum(s) }
                 if (index != at || queue.getOrNull(index)?.id != s.id) return@launch
-                if (resolved.id != s.id || resolved.cover != s.cover) {
+                if (resolved != s) {
                     val q = queue.toMutableList()
                     if (at in q.indices) q[at] = resolved
                     queue = q
@@ -805,18 +817,10 @@ actual object Sound {
         val needMix = Automix.mode.value != Automix.OFF
         val needBeats = Automix.mode.value == Automix.AUTOMIX
         if (needBeats) ensureVocals(n)
-        if (Moving.on.value && LockArtworkBridge.driver?.isSupported() == true) {
-            Here.work.launch {
-                val pack = (if (n.album.isNotBlank()) MotionCover.pack(n.artist, n.album) else null)
-                    ?: MotionCover.packForSong(n.artist, n.title)
-                pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
-                pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
-            }
-        }
         if (n.kind == "youtube") {
             Here.work.launch {
                 val resolved = Tube.preferAlbum(n)
-                if (resolved.id != n.id || resolved.cover != n.cover) {
+                if (resolved != n) {
                     scope.launch {
                         val q = queue.toMutableList()
                         if (nextIdx in q.indices && q[nextIdx].id == n.id) {
@@ -825,15 +829,31 @@ actual object Sound {
                         }
                     }
                 }
+                if (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true) {
+                    val pack = (if (resolved.album.isNotBlank()) MotionCover.pack(resolved.artist, resolved.album) else null)
+                        ?: MotionCover.packForSong(resolved.artist, resolved.title)
+                    pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
+                    pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
+                }
                 val link = runCatching { Tube.stream(resolved.id) }.getOrNull()
                 if (needMix && link != null) {
                     AudioAnalysis.prepare(resolved, link, needBeats) { scope.launch { invalidatePlan() } }
                 }
             }
-        } else if (needMix) {
-            val link = Server.stream(n) ?: return
-            Here.work.launch {
-                AudioAnalysis.prepare(n, link, needBeats) { scope.launch { invalidatePlan() } }
+        } else {
+            if (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true) {
+                Here.work.launch {
+                    val pack = (if (n.album.isNotBlank()) MotionCover.pack(n.artist, n.album) else null)
+                        ?: MotionCover.packForSong(n.artist, n.title)
+                    pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
+                    pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
+                }
+            }
+            if (needMix) {
+                val link = Server.stream(n) ?: return
+                Here.work.launch {
+                    AudioAnalysis.prepare(n, link, needBeats) { scope.launch { invalidatePlan() } }
+                }
             }
         }
     }
@@ -906,7 +926,7 @@ actual object Sound {
             MPNowPlayingInfoPropertyPlaybackRate to if (moving) 1.0 else 0.0,
         )
         if (artFor == s.cover) art?.let { info[MPMediaItemPropertyArtwork] = it }
-        if (Moving.on.value && s.kind != "station" && s.kind != "episode" && animSongKey == songKey(s)) {
+        if (Moving.lockScreen.value && s.kind != "station" && s.kind != "episode" && animSongKey == songKey(s)) {
             animEntries?.forEach { (k, v) -> info[k] = v }
         }
         MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo = info
@@ -932,7 +952,7 @@ actual object Sound {
                 tell()
             }
         }
-        if (s.kind == "episode" || !Moving.on.value || LockArtworkBridge.driver?.isSupported() != true) {
+        if (s.kind == "episode" || !Moving.lockScreen.value || LockArtworkBridge.driver?.isSupported() != true) {
             animKey = null; animSongKey = null; animEntries = null
             return
         }

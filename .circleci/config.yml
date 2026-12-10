@@ -1,11 +1,10 @@
-# ink music on an iPhone via CircleCI: builds an unsigned .ipa on a macOS runner and stores it as a job artifact.
+# ink music on an iPhone / iPad via CircleCI: builds an unsigned .ipa on a macOS runner and stores it as a job artifact.
 # Install the resulting .ipa with Sideloadly, AltStore, or SideStore (signed with your own Apple ID).
 version: 2.1
 
 jobs:
   ios-ipa:
     macos:
-      # Swap to a newer Xcode version listed in CircleCI's macOS images if this one is retired on your plan.
       xcode: "16.4.0"
     steps:
       - checkout
@@ -14,12 +13,15 @@ jobs:
           name: Ensure Java 21
           command: |
             if /usr/libexec/java_home -v 21 >/dev/null 2>&1; then
-              echo "export JAVA_HOME=\"$(/usr/libexec/java_home -v 21)\"" >> "$BASH_ENV"
+              JAVA_HOME_21="$(/usr/libexec/java_home -v 21)"
             else
               HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install openjdk@21
-              echo "export JAVA_HOME=\"$(brew --prefix openjdk@21)/libexec/openjdk.jdk/Contents/Home\"" >> "$BASH_ENV"
+              JAVA_HOME_21="$(brew --prefix openjdk@21)/libexec/openjdk.jdk/Contents/Home"
             fi
+            echo "export JAVA_HOME=\"$JAVA_HOME_21\"" >> "$BASH_ENV"
+            echo "export PATH=\"$JAVA_HOME_21/bin:\$PATH\"" >> "$BASH_ENV"
             source "$BASH_ENV"
+            which java
             java -version
 
       - restore_cache:
@@ -30,7 +32,7 @@ jobs:
       - run:
           name: Kotlin framework (ios/)
           no_output_timeout: 30m
-          command: ./gradlew --no-daemon -q -Pios -PdesktopOnly -PphoneOnly :ios:linkReleaseFrameworkIosArm64
+          command: ./gradlew --no-daemon --console=plain -Pios -PdesktopOnly -PphoneOnly :ios:linkReleaseFrameworkIosArm64
 
       - save_cache:
           key: v1-gradle-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "build.gradle.kts" }}
@@ -46,10 +48,10 @@ jobs:
           name: Make the Xcode project and build unsigned app
           command: |
             cd ios/app
-            xcodegen generate --quiet
-            xcodebuild -quiet -project InkMusic.xcodeproj -scheme InkMusic -configuration Release \
+            xcodegen generate
+            xcodebuild -project InkMusic.xcodeproj -scheme InkMusic -configuration Release \
               -destination 'generic/platform=iOS' -derivedDataPath build \
-              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
               build
 
       - run:

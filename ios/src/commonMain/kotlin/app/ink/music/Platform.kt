@@ -10,6 +10,7 @@ expect object Store {
 }
 expect fun md5(s: String): String
 expect fun decodeImage(bytes: ByteArray): ImageBitmap?
+expect fun encodeJpeg(img: ImageBitmap): ByteArray?
 expect fun fontBytes(name: String): ByteArray
 
 /** The app's own folder for its files (Application Support). */

@@ -61,6 +61,10 @@ actual fun md5(s: String): String {
 
 actual fun decodeImage(bytes: ByteArray): ImageBitmap? = runCatching { org.jetbrains.skia.Image.makeFromEncoded(bytes).toComposeImageBitmap() }.getOrNull()
 
+actual fun encodeJpeg(img: ImageBitmap): ByteArray? = runCatching {
+    org.jetbrains.skia.Image.makeFromBitmap(img.asSkiaBitmap()).encodeToData(org.jetbrains.skia.EncodedImageFormat.JPEG, 92)?.bytes
+}.getOrNull()
+
 actual fun fontBytes(name: String): ByteArray =
     NSBundle.mainBundle.pathForResource(name, "ttf")?.let { NSData.dataWithContentsOfFile(it)?.toByteArray() } ?: ByteArray(0)
 

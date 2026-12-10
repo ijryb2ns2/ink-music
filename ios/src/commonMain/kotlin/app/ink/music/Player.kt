@@ -167,7 +167,8 @@ fun Player(n: Now, onClose: () -> Unit) {
             .clickable(remember { MutableInteractionSource() }, indication = null) {},   // nothing under it takes a tap
     ) {
         val cover = rememberCover(n.song.cover, 1200)
-        val accent by animateColorAsState(cover?.accent ?: Ink.ink, tween(Motion.ENTER), label = "accent")
+        val stationColor = remember(n.song.id, n.song.kind) { if (n.song.kind == "station") Color(StationSleeve.colorOf(n.song.id)) else null }
+        val accent by animateColorAsState(stationColor ?: cover?.accent ?: Ink.ink, tween(Motion.ENTER), label = "accent")
         Box(Modifier.fillMaxSize()) { Backdrop(cover, n) }
         val sing by Lyrics.on.collectAsState()
         val lines = rememberLines(n.song, sing)
@@ -269,9 +270,21 @@ fun Player(n: Now, onClose: () -> Unit) {
                         val through = mixThrough
                         if (m != null && through != null) MixBar(m, n.song, through, accent)
                     }
-                    // the controls on black, so their small words read over any look
-                    Column(Modifier.fillMaxWidth().background(Ink.black).then(if (fullScreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars)).padding(top = 6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally) {
+                    // full-bleed controls over a soft gradient scrim so album art / animated Canvas runs full screen behind
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    0f to Color.Transparent,
+                                    0.25f to Ink.black.copy(alpha = 0.56f),
+                                    0.72f to Ink.black.copy(alpha = 0.82f),
+                                    1f to Ink.black.copy(alpha = 0.94f),
+                                ),
+                            )
+                            .then(if (fullScreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                            .padding(top = 14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
                         Row(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically) {
                             Pixel(SHUFFLE, if (n.shuffle) "shuffle, on" else "shuffle, off", if (n.shuffle) Ink.ink else OFF) { Sound.shuffle() }
@@ -891,7 +904,7 @@ private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing?
             }
         }
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = inAlpha; scaleX = inScale; scaleY = inScale }) {
-            if (t.song.kind == "station" && t.song.cover == null) StationCover(t.song, Modifier.fillMaxSize(), moving = t.playing)
+            if (t.song.kind == "station") StationCover(t.song, Modifier.fillMaxSize(), moving = t.playing)
             else if (styledCover != null) {
                 val (img, crisp) = styledCover!!
                 Image(img, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = if (crisp) FilterQuality.None else FilterQuality.Low)
@@ -907,11 +920,22 @@ private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing?
 @Composable
 private fun Backdrop(cover: Art?, n: Now) {
     val look by Looks.on.collectAsState()
+    val canvasOn by Moving.canvasOn.collectAsState()
     var canvasShown by remember(n.song.id) { mutableStateOf(false) }
     val dimStatic by animateFloatAsState(if (canvasShown) 0.42f else 1f, tween(600), label = "canvas-dim")
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val density = LocalDensity.current.density
         val shown = maxOf(maxWidth, maxHeight).value * density
+        if (n.song.kind == "station") {
+            val stationRings by produceState<ImageBitmap?>(null, n.song.id, shown) {
+                val cells = StationSleeve.cells(shown, density)
+                value = Here.off { StationSleeve.rings(n.song.id, cells, 1f, 0) }
+            }
+            stationRings?.let { img ->
+                Image(img, null, Modifier.fillMaxSize().graphicsLayer { alpha = 0.28f }, contentScale = ContentScale.Crop, filterQuality = FilterQuality.None)
+            }
+            return@BoxWithConstraints
+        }
         val drawn by produceState<Pair<androidx.compose.ui.graphics.ImageBitmap, Look>?>(null, cover, look, shown) {
             if (cover == null || look == Look.PLAIN) { value = null; return@produceState }
             Here.off { Looks.draw(cover.image, look, cover.accent, shown, density) }?.let { value = it to look }
@@ -922,22 +946,22 @@ private fun Backdrop(cover: Art?, n: Now) {
             Image(img, null, Modifier.fillMaxSize().graphicsLayer { alpha = fade.value * dimStatic }, contentScale = ContentScale.Crop,
                 filterQuality = if (shape.crisp) FilterQuality.None else FilterQuality.Low)
         }
-        if (look != Look.PLAIN && n.song.kind != "station") {
+        if ((canvasOn || look != Look.PLAIN) && n.song.kind != "station") {
             CanvasBehind(
                 title = n.song.title,
                 artist = n.song.artist,
                 album = n.song.album,
                 playing = n.playing,
-                strength = if (look == Look.AS_IS) 0.55f else look.alpha.coerceAtLeast(0.42f),
+                strength = if (look == Look.AS_IS || look == Look.PLAIN) 0.6f else look.alpha.coerceAtLeast(0.45f),
                 modifier = Modifier.fillMaxSize(),
                 onShown = { canvasShown = true },
             )
             if (canvasShown) Box(
                 Modifier.fillMaxSize().background(
                     Brush.verticalGradient(
-                        0f to Ink.black.copy(alpha = 0.28f),
-                        0.45f to Ink.black.copy(alpha = 0.16f),
-                        1f to Ink.black.copy(alpha = 0.68f),
+                        0f to Ink.black.copy(alpha = 0.22f),
+                        0.5f to Ink.black.copy(alpha = 0.12f),
+                        1f to Ink.black.copy(alpha = 0.44f),
                     ),
                 ),
             )
@@ -1053,7 +1077,7 @@ fun Pixel(rows: List<String>, name: String, colour: Color, modifier: Modifier = 
 @Composable
 fun MiniPlayer(n: Now, onOpen: () -> Unit) {
     val cover = rememberCover(n.song.cover, 400)
-    val accent = cover?.accent ?: Ink.ink
+    val accent = if (n.song.kind == "station") Color(StationSleeve.colorOf(n.song.id)) else (cover?.accent ?: Ink.ink)
     val mixing by Automix.mixing.collectAsState()
     val point by Automix.point.collectAsState()
     var pos by remember { mutableLongStateOf(n.position) }
@@ -1120,7 +1144,8 @@ fun MiniPlayer(n: Now, onOpen: () -> Unit) {
                     // LEFT: cover + title + artist
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(if (wide) 56.dp else 62.dp)) {
-                            if (cover != null) Image(cover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            if (n.song.kind == "station") StationCover(n.song, Modifier.fillMaxSize(), moving = n.playing)
+                            else if (cover != null) Image(cover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                             else NameCover(n.song.album.ifEmpty { n.song.title }, if (wide) 56.dp else 62.dp)
                         }
                         Spacer(Modifier.width(14.dp))
@@ -1274,7 +1299,7 @@ private fun MoreMenu(
 @Composable
 fun NowPanel(n: Now, onClose: () -> Unit, onOpenPlayer: () -> Unit) {
     val cover = rememberCover(n.song.cover, 400)
-    val accent = cover?.accent ?: Ink.ink
+    val accent = if (n.song.kind == "station") Color(StationSleeve.colorOf(n.song.id)) else (cover?.accent ?: Ink.ink)
     val scrub = remember { Scrub() }
     val mixMode by Automix.mode.collectAsState()
     val mixing by Automix.mixing.collectAsState()
@@ -1323,7 +1348,8 @@ fun NowPanel(n: Now, onClose: () -> Unit, onOpenPlayer: () -> Unit) {
                 Scrubber(n, accent, scrub, line = 1.dp, reach = 4.dp, mixing = mixing, mixThrough = mixThrough)
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Cover(n.song.cover, 300, n.song.album.ifEmpty { n.song.title }, Modifier.size(64.dp))
+                    if (n.song.kind == "station") StationCover(n.song, Modifier.size(64.dp), moving = n.playing)
+                    else Cover(n.song.cover, 300, n.song.album.ifEmpty { n.song.title }, Modifier.size(64.dp))
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         BasicText(n.song.title.uppercase(), style = headline(18.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)

@@ -43,8 +43,10 @@ object Listening {
         val id = o.optString("id")
         val art = o.optString("art").ifEmpty { null }
         return when {
-            id.startsWith("y") -> liked[id.drop(1)] ?: Song(id.drop(1), o.optString("title"), o.optString("artist"), o.optString("album"),
-                o.optString("record").removePrefix("y"), art ?: "https://i.ytimg.com/vi/${id.drop(1)}/hqdefault.jpg", 0, 0, 1, kind = "youtube")
+            id.startsWith("y") -> Tube.cachedAlbum(
+                liked[id.drop(1)] ?: Song(id.drop(1), o.optString("title"), o.optString("artist"), o.optString("album"),
+                    o.optString("record").removePrefix("y"), art ?: "https://i.ytimg.com/vi/${id.drop(1)}/hqdefault.jpg", 0, 0, 1, kind = "youtube"),
+            )
             id.startsWith("n") && !id.startsWith("na") -> o.optString("record").removePrefix("na").let { rec ->
                 Song(id.drop(1), o.optString("title"), o.optString("artist"), o.optString("album"), rec, art ?: rec.ifEmpty { null }, 0, 0, 1)
             }
@@ -60,7 +62,7 @@ object Listening {
         val day = 86_400_000L
         val localRecent = all.asReversed().distinctBy { it.optString("id") }.mapNotNull { song(it, liked) }
         val seenIds = localRecent.mapTo(HashSet()) { it.id }
-        val recent = (localRecent + tubeHistory.filter { it.id !in seenIds }).take(20)
+        val recent = (localRecent + tubeHistory.filter { it.id !in seenIds }).map { Tube.cachedAlbum(it) }.take(20)
         fun counted(lines: List<JSONObject>) = lines.groupBy { it.optString("id") }.mapValues { it.value.size }
         val month = counted(all.filter { now - it.optLong("at") < 30 * day })
         val repeat = month.filterValues { it >= 3 }.entries.sortedByDescending { it.value }
@@ -68,6 +70,7 @@ object Listening {
         val lately = (all.filter { now - it.optLong("at") < 60 * day }.map { it.optString("id") } + tubeHistory.map { "y" + it.id }).toHashSet()
         val forgotten = counted(all).filter { (id, n) -> n >= 4 && id !in lately }.entries.sortedByDescending { it.value }
             .mapNotNull { (id, _) -> all.lastOrNull { it.optString("id") == id }?.let { song(it, liked) } }.take(20)
+        Tube.upgradeSongs(recent + repeat + forgotten)
         return Shelves(recent, repeat, forgotten)
     }
 
@@ -99,10 +102,11 @@ fun ListenPlace(top: Dp, foot: Dp) {
     val blocked by Blocked.kept.collectAsState()
     val heardTick by Heard.changed.collectAsState()
     val tubeHistory by Tube.history.collectAsState()
-    val tube by produceState<Tube.Library?>(Tube.library.value, who, changed, justYours) {
+    val albumUpgrades by Tube.albumUpgrades.collectAsState()
+    val tube by produceState<Tube.Library?>(Tube.library.value, who, changed, justYours, albumUpgrades) {
         value = if (justYours) null else Here.off { Tube.readLibrary() }
     }
-    val heard by produceState<Listening.Shelves?>(null, changed, heardTick, tube, tubeHistory, blocked) {
+    val heard by produceState<Listening.Shelves?>(null, changed, heardTick, tube, tubeHistory, blocked, albumUpgrades) {
         value = Here.off {
             Listening.shelves(if (justYours) emptyList() else tubeHistory).let { s ->
                 Listening.Shelves(

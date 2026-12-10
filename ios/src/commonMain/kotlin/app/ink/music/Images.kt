@@ -28,6 +28,16 @@ object Images {
         return imageOf(IntArray(side * side) { k -> px[(y0 + k / side) * img.width + x0 + k % side] }, side)
     }
 
-    /** The cover's file as it came (the lock screen's artwork). */
-    suspend fun bytes(id: String, size: Int): ByteArray? = Server.cover(id, size)?.let { runCatching { fetch(it) }.getOrNull() }
+    /** The cover's file as it came, or cropped square if it's a 16:9/4:3 YouTube video frame (the lock screen's artwork). */
+    suspend fun bytes(id: String, size: Int): ByteArray? {
+        val url = Server.cover(id, size) ?: return null
+        val raw = runCatching { fetch(url) }.getOrNull() ?: return null
+        if ("i.ytimg.com/vi/" !in url) return raw
+        val squared = Here.off {
+            val decoded = decodeImage(raw) ?: return@off null
+            val cropped = inner(decoded)
+            if (cropped.width == decoded.width && cropped.height == decoded.height) raw else encodeJpeg(cropped) ?: raw
+        }
+        return squared ?: raw
+    }
 }

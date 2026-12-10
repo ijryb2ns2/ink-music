@@ -1,5 +1,7 @@
 package app.ink.music
 
+import kotlinx.coroutines.launch
+
 /** The iPhone's runners for YouTube's streams (iosMain: JavaScriptCore and a hidden WKWebView). */
 expect fun tubeJs(): TubeJs
 
@@ -56,6 +58,140 @@ object Tube {
     data class Library(val mixes: List<Album>, val lists: List<Album>, val liked: List<Song>, val history: List<Song>, val home: List<Pair<String, List<Album>>>)
     val library = kotlinx.coroutines.flow.MutableStateFlow<Library?>(null)
     val history = kotlinx.coroutines.flow.MutableStateFlow<List<Song>>(emptyList())
+    val albumUpgrades = kotlinx.coroutines.flow.MutableStateFlow(0)
+
+    private val albumMapFile get() = File(Here.dir, "album-versions.json")
+    private var albumMapLoaded = false
+    private val albumMap = HashMap<String, Song>()
+    private val albumTried = HashSet<String>()
+
+    private fun loadAlbumMapLocked() {
+        if (albumMapLoaded) return
+        albumMapLoaded = true
+        val o = runCatching { JSONObject(albumMapFile.readText()) }.getOrNull() ?: return
+        o.keys().forEach { k ->
+            val v = o.optJSONObject(k) ?: return@forEach
+            val id = v.optString("id").ifEmpty { return@forEach }
+            albumMap[k] = Song(
+                id = id,
+                title = v.optString("title"),
+                artist = v.optString("artist"),
+                album = v.optString("album"),
+                albumId = v.optString("albumId"),
+                cover = v.optString("cover").ifEmpty { null },
+                duration = v.optLong("duration"),
+                track = 0,
+                disc = 1,
+                kind = "youtube",
+            )
+        }
+    }
+
+    private fun saveAlbumMapLocked() {
+        val o = JSONObject()
+        albumMap.entries.toList().takeLast(600).forEach { (k, s) ->
+            o.put(
+                k,
+                JSONObject()
+                    .put("id", s.id)
+                    .put("title", s.title)
+                    .put("artist", s.artist)
+                    .put("album", s.album)
+                    .put("albumId", s.albumId)
+                    .put("cover", s.cover.orEmpty())
+                    .put("duration", s.duration),
+            )
+        }
+        Keep.write(albumMapFile, o.toString())
+    }
+
+    private fun cleanYtTitle(raw: String): String = raw
+        .replace(Regex("""\s*[\[(][^)\]]*(?:official|music video|video|m/v|mv|audio|lyrics?|ver\.|version|performance|live|visualizer|4k|hd)[^)\]]*[\])]""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\s*(?:official\s*(?:music\s*)?video|official\s*audio|m/v)\s*$""", RegexOption.IGNORE_CASE), "")
+        .trim()
+
+    private fun isOfficialSquare(s: Song): Boolean =
+        s.cover != null && "lh3.googleusercontent.com" in s.cover && s.albumId.isNotBlank()
+
+    /** Synchronous cached album-version lookup (never blocks). */
+    fun cachedAlbum(s: Song): Song {
+        if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return s
+        val found = guard.run { loadAlbumMapLocked(); albumMap[s.id] } ?: return s
+        return found.copy(track = s.track, disc = s.disc)
+    }
+
+    /** Upgrade a YouTube Music video track (16:9 thumbnail / MV audio) to its official album track (square art + album audio). */
+    fun preferAlbum(s: Song): Song {
+        if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return s
+        if (isOfficialSquare(s)) return s
+        guard.run {
+            loadAlbumMapLocked()
+            albumMap[s.id]?.let { return it.copy(track = s.track, disc = s.disc) }
+            if (s.id in albumTried) return s
+            albumTried += s.id
+        }
+        val cleanTitle = cleanYtTitle(s.title).ifEmpty { s.title }
+        val foldedTitle = Search.fold(cleanTitle)
+        val rawArtists = s.artist.split(", ", " & ", " feat. ", " ft. ").map { Search.fold(it) }.filter { it.isNotEmpty() }
+        fun sameTrack(t: InnerTube.Track): Boolean {
+            val f = Search.fold(cleanYtTitle(t.title).ifEmpty { t.title })
+            return f == foldedTitle || (foldedTitle.length >= 4 && (f.startsWith(foldedTitle) || foldedTitle.startsWith(f)))
+        }
+        fun sameArtist(t: InnerTube.Track): Boolean {
+            if (rawArtists.isEmpty()) return true
+            val ta = t.artists.map { Search.fold(it) }
+            return rawArtists.any { a -> ta.any { it == a || it.contains(a) || a.contains(it) } }
+        }
+        var candidate: InnerTube.Track? = null
+        if (s.albumId.startsWith("MPREb")) {
+            val albumTracks = runCatching { api.album(s.albumId).second }.getOrDefault(emptyList())
+            candidate = albumTracks.firstOrNull { sameTrack(it) && (it.art?.contains("lh3.googleusercontent.com") == true) }
+                ?: albumTracks.firstOrNull { sameTrack(it) }
+        }
+        if (candidate == null) {
+            val primaryArtist = s.artist.substringBefore(", ").substringBefore(" feat.").substringBefore(" ft.").trim()
+            val queries = listOfNotNull(
+                "$primaryArtist $cleanTitle".trim().takeIf { it.isNotEmpty() },
+                cleanTitle.takeIf { it != "$primaryArtist $cleanTitle".trim() && it.length >= 3 },
+            )
+            for (q in queries) {
+                val hits = runCatching { api.searchSongs(q, 8) }.getOrDefault(emptyList())
+                candidate = hits.firstOrNull { t -> sameTrack(t) && sameArtist(t) && (t.art?.contains("lh3.googleusercontent.com") == true) }
+                    ?: hits.firstOrNull { t -> sameTrack(t) && (t.art?.contains("lh3.googleusercontent.com") == true) && t.albumId != null }
+                if (candidate != null) break
+            }
+        }
+        val resolved = candidate?.takeIf { !it.art.isNullOrBlank() }?.let { song(it) } ?: return s
+        guard.run {
+            loadAlbumMapLocked()
+            albumMap[s.id] = resolved
+            albumMap[resolved.id] = resolved
+            saveAlbumMapLocked()
+        }
+        // refresh cached library/history entries in place
+        history.value = history.value.map { if (it.id == s.id) resolved else it }
+        library.value = library.value?.let { lib ->
+            lib.copy(
+                liked = lib.liked.map { if (it.id == s.id) resolved else it },
+                history = lib.history.map { if (it.id == s.id) resolved else it },
+            )
+        }
+        library.value?.liked?.let { Loved.liked(it) }
+        albumUpgrades.value += 1
+        return resolved.copy(track = s.track, disc = s.disc)
+    }
+
+    /** Upgrade a list of YouTube songs in the background (skipping ones already square-album or already attempted). */
+    fun upgradeSongs(songs: List<Song>) {
+        if (!SoundPrefs.preferAlbumVersion.value) return
+        val todo = songs.filter { it.kind == "youtube" && !isOfficialSquare(it) && ("i.ytimg.com" in (it.cover.orEmpty()) || it.albumId.isBlank()) }
+            .distinctBy { it.id }
+            .take(16)
+        if (todo.isEmpty()) return
+        Here.work.launch {
+            todo.forEach { preferAlbum(it) }
+        }
+    }
 
     fun readLibrary(): Library? {
         if (who.value == null) return null
@@ -66,12 +202,13 @@ object Tube {
             .distinctBy { it.id }.map(::list)
         val lists = runCatching { t.items("FEmusic_liked_playlists", 200) }.getOrDefault(emptyList())
             .filter { it.kind == InnerTube.Kind.PLAYLIST && it.id != "VLLM" && it.id != "VLSE" }.map(::list)
-        val liked = runCatching { t.tracks("VLLM", 500) }.getOrDefault(emptyList()).map { song(it) }
-        val hist = runCatching { t.tracks("FEmusic_history", 100) }.getOrDefault(emptyList()).map { song(it) }
+        val liked = runCatching { t.tracks("VLLM", 500) }.getOrDefault(emptyList()).map { cachedAlbum(song(it)) }
+        val hist = runCatching { t.tracks("FEmusic_history", 100) }.getOrDefault(emptyList()).map { cachedAlbum(song(it)) }
         history.value = hist
         Loved.liked(liked)
         val shelves = home.filter { s -> s.items.any { it.kind == InnerTube.Kind.RECORD } }
             .map { s -> s.title to s.items.filter { it.kind == InnerTube.Kind.RECORD }.map(::record) }.filter { it.second.isNotEmpty() }
+        upgradeSongs(hist + liked)
         return Library(mixes, lists, liked, hist, shelves).also { library.value = it }
     }
 
@@ -141,11 +278,15 @@ object Tube {
     fun quality(id: String): String? = guard.run { rates[id] }?.let { "aac $it" }
 
     /** A record's songs, in order; a playlist's; a mix's first page (a mix never ends). */
-    fun songs(a: Album): List<Song> = when {
-        a.id.startsWith("MPREb") -> api.album(a.id).second.map { song(it, a.title) }
-        a.id.removePrefix("VL").startsWith("RD") -> api.queue(a.id.removePrefix("VL"), 50).map { song(it) }
-        else -> api.tracks(if (a.id.startsWith("VL")) a.id else "VL" + a.id, 500).map { song(it) }
-    }.mapIndexed { i, s -> s.copy(track = i + 1) }
+    fun songs(a: Album): List<Song> {
+        val raw = when {
+            a.id.startsWith("MPREb") -> api.album(a.id).second.map { song(it, a.title) }
+            a.id.removePrefix("VL").startsWith("RD") -> api.queue(a.id.removePrefix("VL"), 50).map { cachedAlbum(song(it)) }
+            else -> api.tracks(if (a.id.startsWith("VL")) a.id else "VL" + a.id, 500).map { cachedAlbum(song(it)) }
+        }.mapIndexed { i, s -> s.copy(track = i + 1) }
+        if (!a.id.startsWith("MPREb")) upgradeSongs(raw)
+        return raw
+    }
 
     /** A critic's pick found on YouTube Music: its record of that name by that artist (a song's, for a song), or null. */
     fun find(title: String, artist: String, record: Boolean): Album? {

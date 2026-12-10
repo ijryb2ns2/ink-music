@@ -138,13 +138,14 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
     val syncTick by Together.changed.collectAsState()
     val tubeHistory by Tube.history.collectAsState()
     val who by Tube.who.collectAsState()
+    val albumUpgrades by Tube.albumUpgrades.collectAsState()
     LaunchedEffect(who) {
         if (who != null && Tube.history.value.isEmpty()) Here.off { Tube.readLibrary() }
     }
     val stats by produceState<YearStats?>(null, heardTick, syncTick) {
         value = Here.off { YearStats.of(Heard.all()) }
     }
-    val entries by produceState<List<HistoryEntry>>(emptyList(), heardTick, syncTick, tubeHistory, filter) {
+    val entries by produceState<List<HistoryEntry>>(emptyList(), heardTick, syncTick, tubeHistory, filter, albumUpgrades) {
         value = Here.off {
             val liked = Tube.library.value?.liked.orEmpty().associateBy { it.id }
             val local = Heard.all().asReversed().mapNotNull { o ->
@@ -154,8 +155,9 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
                 HistoryEntry(s, o.optLong("at"), o.optLong("ms"), src)
             }
             val yt = tubeHistory.filterNot(Blocked::isBlocked).map { s ->
-                HistoryEntry(s, 0L, s.duration, "youtube music")
+                HistoryEntry(Tube.cachedAlbum(s), 0L, s.duration, "youtube music")
             }
+            Tube.upgradeSongs((local + yt).take(20).map { it.song })
             when (filter) {
                 "ink" -> local
                 "youtube" -> (local.filter { it.song.kind == "youtube" } + yt).distinctBy { it.song.id + ":" + it.at }

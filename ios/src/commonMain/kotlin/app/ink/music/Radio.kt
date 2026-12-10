@@ -14,7 +14,7 @@ object Radio {
         (0 until a.length()).map { a.getJSONObject(it) }.map { o ->
             val id = "s" + o.getString("id")
             val city = o.optString("city").substringBefore(" (")
-            Station(Song(id, o.getString("name"), city, "", id, null, 0, 0, 1, kind = "station", url = o.getString("url")),
+            Station(Song(id, o.getString("name"), city, "", null, null, 0, 0, 1, kind = "station", url = o.getString("url")),
                 city, o.optString("line"), o.optString("genre"), o.optBoolean("star"))
         }.sortedByDescending { it.star }
     }.getOrDefault(emptyList()).also { all = it }

@@ -16,16 +16,22 @@ import platform.AVFAudio.setActive
 import platform.AVFoundation.AVPlayer
 import platform.AVFoundation.AVPlayerItem
 import platform.AVFoundation.AVPlayerItemDidPlayToEndTimeNotification
+import platform.AVFoundation.AVPlayerItemFailedToPlayToEndTimeNotification
+import platform.AVFoundation.AVPlayerItemStatusFailed
+import platform.AVFoundation.AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate
 import platform.AVFoundation.addPeriodicTimeObserverForInterval
 import platform.AVFoundation.automaticallyWaitsToMinimizeStalling
 import platform.AVFoundation.currentItem
 import platform.AVFoundation.currentTime
 import platform.AVFoundation.duration
+import platform.AVFoundation.error
 import platform.AVFoundation.pause
 import platform.AVFoundation.play
 import platform.AVFoundation.rate
 import platform.AVFoundation.replaceCurrentItemWithPlayerItem
 import platform.AVFoundation.seekToTime
+import platform.AVFoundation.status
+import platform.AVFoundation.timeControlStatus
 import platform.AVFoundation.volume
 import platform.CoreMedia.CMTimeGetSeconds
 import platform.CoreMedia.CMTimeMakeWithSeconds
@@ -70,6 +76,8 @@ actual object Sound {
     private var muted = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val endObservers = arrayOfNulls<Any>(2)
+    private val failObservers = arrayOfNulls<Any>(2)
+    private var stationWatchJob: Job? = null
     private var fadeJob: Job? = null
     private var softJob: Job? = null
     private var art: MPMediaItemArtwork? = null
@@ -344,14 +352,22 @@ actual object Sound {
         heardOf = s; heardAt = nowMs(); heardMs = 0; tickAt = 0
         resumed = nowMs()
         if (s.kind == "youtube") {
-            // YouTube's link found as it starts (off the main thread: the player, its challenges, its tokens)
+            // Upgrade MV tracks to official album audio + square art when enabled, then resolve YouTube stream link
             val at = index
-            _now.value = Now(s, false, 0, s.duration, index, queue.size, shuffled, repeating)
+            _now.value = Now(Tube.cachedAlbum(s), false, 0, s.duration, index, queue.size, shuffled, repeating)
             scope.launch {
-                val link = Here.off { Tube.stream(s.id) }
+                val resolved = Here.off { Tube.preferAlbum(s) }
                 if (index != at || queue.getOrNull(index)?.id != s.id) return@launch
-                if (link == null) { println("ink-youtube ${s.id}: no stream, on to the next"); if (index + 1 < queue.size) { index++; load() }; return@launch }
-                start(s, NSURL.URLWithString(link) ?: return@launch)
+                if (resolved.id != s.id || resolved.cover != s.cover) {
+                    val q = queue.toMutableList()
+                    if (at in q.indices) q[at] = resolved
+                    queue = q
+                    heardOf = resolved
+                }
+                val link = Here.off { Tube.stream(resolved.id) }
+                if (index != at || queue.getOrNull(index)?.id != resolved.id) return@launch
+                if (link == null) { println("ink-youtube ${resolved.id}: no stream, on to the next"); if (index + 1 < queue.size) { index++; load() }; return@launch }
+                start(resolved, NSURL.URLWithString(link) ?: return@launch)
             }
             return
         }
@@ -359,8 +375,9 @@ actual object Sound {
         start(s, url)
     }
 
-    private fun attachEndObserver(slot: Int, item: AVPlayerItem, s: Song) {
+    private fun attachEndObserver(slot: Int, item: AVPlayerItem, s: Song, itemUrl: NSURL? = null) {
         endObservers[slot]?.let { NSNotificationCenter.defaultCenter.removeObserver(it) }
+        failObservers[slot]?.let { NSNotificationCenter.defaultCenter.removeObserver(it) }
         endObservers[slot] = NSNotificationCenter.defaultCenter.addObserverForName(AVPlayerItemDidPlayToEndTimeNotification, item, NSOperationQueue.mainQueue) { _ ->
             if (slot != active) {
                 players[slot].pause()
@@ -375,18 +392,49 @@ actual object Sound {
                 else -> { player.pause(); done(); tell() }
             }
         }
+        failObservers[slot] = NSNotificationCenter.defaultCenter.addObserverForName(AVPlayerItemFailedToPlayToEndTimeNotification, item, NSOperationQueue.mainQueue) { _ ->
+            if (slot != active) return@addObserverForName
+            val err = item.error?.localizedDescription ?: "stream failed"
+            println("ink-sound ${s.id}: failed ($err)")
+            if (s.kind == "station") {
+                val cur = itemUrl?.absoluteString ?: s.url.orEmpty()
+                if (cur.startsWith("http://")) {
+                    val httpsUrl = NSURL.URLWithString("https://" + cur.removePrefix("http://"))
+                    if (httpsUrl != null) { start(s, httpsUrl); return@addObserverForName }
+                }
+            }
+            tell()
+        }
     }
 
     private fun start(s: Song, url: NSURL) {
         softJob?.cancel(); softJob = null
+        stationWatchJob?.cancel(); stationWatchJob = null
+        // Live radio streams need AVPlayer's buffer/stall management; queued tracks start ASAP for Crossfade/AutoMix
+        player.automaticallyWaitsToMinimizeStalling = (s.kind == "station")
         val item = AVPlayerItem(uRL = url)
-        attachEndObserver(active, item, s)
+        attachEndObserver(active, item, s, url)
         player.volume = if (muted) 0f else 1f
         player.replaceCurrentItemWithPlayerItem(item)
         // an episode carries on where it was left
         if (s.kind == "episode") Podcasts.place(s.id).takeIf { it > 0 }?.let { player.seekToTime(CMTimeMakeWithSeconds(it / 1000.0, 600)) }
         player.play()
         tell()
+        if (s.kind == "station") {
+            stationWatchJob = scope.launch {
+                repeat(20) {
+                    delay(400)
+                    if (queue.getOrNull(index)?.id != s.id) return@launch
+                    if (item.status == AVPlayerItemStatusFailed) {
+                        println("ink-radio ${s.id}: item failed (${item.error?.localizedDescription})")
+                        tell()
+                        return@launch
+                    }
+                    tell()
+                    if (player.rate > 0f) return@launch
+                }
+            }
+        }
         if (!ListeningPrefs.privateOn.value && s.kind != "station" && s.kind != "episode") {
             Here.work.launch { runCatching { ListenBrainz.playingNow(Here.dir, said(s)) } }
         }
@@ -552,8 +600,21 @@ actual object Sound {
 
     /** The next song's YouTube link found while this one plays, so it starts at once. */
     private fun ahead() {
-        val n = queue.getOrNull(nextIndex())?.takeIf { it.kind == "youtube" } ?: return
-        Here.work.launch { runCatching { Tube.stream(n.id) } }
+        val nextIdx = nextIndex()
+        val n = queue.getOrNull(nextIdx)?.takeIf { it.kind == "youtube" } ?: return
+        Here.work.launch {
+            val resolved = Tube.preferAlbum(n)
+            if (resolved.id != n.id || resolved.cover != n.cover) {
+                scope.launch {
+                    val q = queue.toMutableList()
+                    if (nextIdx in q.indices && q[nextIdx].id == n.id) {
+                        q[nextIdx] = resolved
+                        queue = q
+                    }
+                }
+            }
+            runCatching { Tube.stream(resolved.id) }
+        }
     }
 
     actual fun toggle() {
@@ -603,7 +664,10 @@ actual object Sound {
     /** The screens and the lock screen told where it is. */
     private fun tell() {
         val s = queue.getOrNull(index) ?: return
-        val playing = player.rate > 0f
+        val bufferingStation = s.kind == "station" &&
+            player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate &&
+            player.currentItem?.status != AVPlayerItemStatusFailed
+        val playing = player.rate > 0f || bufferingStation
         val pos = position()
         val len = length(s)
         _now.value = Now(s, playing, pos, len, index, queue.size, shuffled, repeating)
@@ -618,6 +682,7 @@ actual object Sound {
 
     /** The song's cover on the lock screen, read once a record. */
     private fun cover(s: Song) {
+        if (s.kind == "station") { art = null; artFor = null; return }
         val id = s.cover ?: return
         if (artFor == id) return
         scope.launch {

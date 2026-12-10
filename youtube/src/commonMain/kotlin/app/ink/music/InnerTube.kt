@@ -53,7 +53,7 @@ class InnerTube(
             // your own playlist's last page is YouTube Music's "Suggestions" shelf, songs it picks: not the list's
             val suggested = all(page, "musicShelfRenderer").filter { text(it.optJSONObject("title")) == "Suggestions" }
                 .flatMap { all(it, "musicResponsiveListItemRenderer") }.toSet()
-            all(page, "musicResponsiveListItemRenderer").filter { it !in suggested }.mapNotNullTo(out, ::track)
+            all(page, "musicResponsiveListItemRenderer").filter { it !in suggested }.mapNotNullTo(out, ::audioTrack)
             each?.invoke(out.distinctBy { it.videoId }.take(max))
             out.size
         }
@@ -203,7 +203,7 @@ class InnerTube(
      */
     private fun top(page: JSONObject): List<Track> {
         val shelf = all(page, "musicShelfRenderer").firstOrNull()
-        val first = all(page, "musicShelfRenderer").flatMap { all(it, "musicResponsiveListItemRenderer") }.mapNotNull(::track).distinctBy { it.videoId }
+        val first = all(page, "musicShelfRenderer").flatMap { all(it, "musicResponsiveListItemRenderer") }.mapNotNull(::audioTrack).distinctBy { it.videoId }
         if (first.size >= 6 || shelf == null) return first
         val more = all(shelf, "browseEndpoint").map { it.optString("browseId") }.firstOrNull { it.startsWith("VL") }
             ?.let { runCatching { tracks(it, 12) }.getOrDefault(emptyList()) }.orEmpty()
@@ -344,12 +344,13 @@ class InnerTube(
      * mountain" start 5 s late, 2026-11-01); its menu's song credits ("MPTC" and an id) name the record's own audio,
      * which YouTube Music itself plays there, so that's the song's.
      */
+    private fun audioTrack(r: JSONObject): Track? =
+        track(r)?.let { t -> AUDIO.find(r.optJSONObject("menu")?.toString().orEmpty())?.groupValues?.get(1)?.let { t.copy(videoId = it) } ?: t }
+
     fun album(browseId: String): Pair<String?, List<Track>> {
         val page = post("browse", JSONObject().put("browseId", browseId))
         return Regex("OLAK5uy_[A-Za-z0-9_-]+").find(page.toString())?.value to
-            all(page, "musicResponsiveListItemRenderer").mapNotNull { r ->
-                track(r)?.let { t -> AUDIO.find(r.optJSONObject("menu")?.toString().orEmpty())?.groupValues?.get(1)?.let { t.copy(videoId = it) } ?: t }
-            }.distinctBy { it.videoId }
+            all(page, "musicResponsiveListItemRenderer").mapNotNull(::audioTrack).distinctBy { it.videoId }
     }
     private val AUDIO = Regex("\"MPTC([A-Za-z0-9_-]{11})\"")
 

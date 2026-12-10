@@ -238,6 +238,7 @@ private fun MusicPart(opened: Long) {
     val justYours by PlaceFilter.justYours.collectAsState()
     val hidden by PlaceFilter.hidden.collectAsState()
     val tellYoutube by SoundPrefs.tellYoutube.collectAsState()
+    val preferAlbum by SoundPrefs.preferAlbumVersion.collectAsState()
     val scope = rememberCoroutineScope()
     var syncing by remember { mutableStateOf(false) }
     var serverChecking by remember { mutableStateOf<String?>(null) }
@@ -341,6 +342,8 @@ private fun MusicPart(opened: Long) {
                 }
                 PickLabel("youtube songs you play here, in your history there")
                 Pick(listOf("tell youtube" to tellYoutube, "don't" to !tellYoutube)) { SoundPrefs.setTellYoutube(it == 0) }
+                PickLabel("auto album version (square cover + official audio over music videos)")
+                Pick(listOf("album version" to preferAlbum, "keep as listed" to !preferAlbum)) { SoundPrefs.setPreferAlbumVersion(it == 0) }
             } else {
                 Word(if (tubeSaid == "signing in") "signing in" else "sign in to youtube music >", pixel(14.sp, if (tubeSaid == "signing in") Ink.dim else Ink.ink), touch = 8.dp) {
                     if (tubeSaid == "signing in") return@Word

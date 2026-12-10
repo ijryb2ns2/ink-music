@@ -7,6 +7,7 @@ import InkMusic
 struct InkMusicApp: App {
     init() {
         AudioFilterBridge.shared.driver = SwiftAudioCrossover.shared
+        LockArtworkBridge.shared.driver = SwiftLockArtwork.shared
     }
 
     var body: some Scene {

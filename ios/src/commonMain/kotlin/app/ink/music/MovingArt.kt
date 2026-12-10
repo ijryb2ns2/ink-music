@@ -45,8 +45,15 @@ object MotionCover {
     private const val CATALOG = "https://amp-api.music.apple.com/v1/catalog"
     private const val AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
+    data class MotionPack(
+        val squareUrl: String? = null,
+        val tallUrl: String? = null,
+        val squarePreview: String? = null,
+        val tallPreview: String? = null,
+    )
+
     private val lock = Guard()
-    private val known = HashMap<String, Pair<String?, Long>>()
+    private val known = HashMap<String, Pair<MotionPack?, Long>>()
     private val records = HashMap<String, String?>()
     private var loaded = false
     private var pass: String? = null
@@ -56,38 +63,42 @@ object MotionCover {
 
     private val artistShapes = listOf("motionArtistSquare1x1", "motionArtistFullscreen16x9", "motionArtistWide16x9")
 
-    fun of(artist: String, album: String): String? {
+    fun of(artist: String, album: String): String? = pack(artist, album)?.let { it.squareUrl ?: it.tallUrl }
+
+    fun ofSong(artist: String, title: String): String? = packForSong(artist, title)?.let { it.squareUrl ?: it.tallUrl }
+
+    fun pack(artist: String, album: String): MotionPack? {
         if (artist.isBlank() || album.isBlank()) return null
         val key = Search.fold("$artist / $album")
         val cached = lock.run {
             load()
-            known[key]?.takeIf { (url, at) -> url != null || nowMs() - at < 7 * 86_400_000L }
+            known[key]?.takeIf { (p, at) -> p != null || nowMs() - at < 7 * 86_400_000L }
         }
         if (cached != null) return cached.first
-        var asked: Result<String?> = Result.failure(IllegalStateException("no pass"))
+        var asked: Result<MotionPack?> = Result.failure(IllegalStateException("no pass"))
         for (n in 0 until 4) {
             val bearer = lock.run { pass() } ?: return null
-            asked = runCatching { ask(artist, album, bearer) }
+            asked = runCatching { askPack(artist, album, bearer) }
             if (lock.run { bearer !in refused }) break
         }
         if (asked.isFailure) return null
-        val url = asked.getOrNull()
+        val found = asked.getOrNull()
         lock.run {
-            known[key] = url to nowMs()
+            known[key] = found to nowMs()
             save()
         }
-        return url
+        return found
     }
 
-    fun ofSong(artist: String, title: String): String? {
+    fun packForSong(artist: String, title: String): MotionPack? {
         if (artist.isBlank() || title.isBlank()) return null
         val key = Search.fold("$artist / $title")
         val cachedAlbum = lock.run { if (records.containsKey(key)) true to records[key] else false to null }
-        if (cachedAlbum.first) return cachedAlbum.second?.let { of(artist, it) }
+        if (cachedAlbum.first) return cachedAlbum.second?.let { pack(artist, it) }
         val bearer = lock.run { pass() } ?: return null
         val found = runCatching { record(artist, title, bearer) }.getOrElse { return null }
         lock.run { records[key] = found }
-        return found?.let { of(artist, it) }
+        return found?.let { pack(artist, it) }
     }
 
     fun ofArtist(artist: String): String? {
@@ -95,9 +106,9 @@ object MotionCover {
         val key = "artist:" + Search.fold(artist)
         val cached = lock.run {
             load()
-            known[key]?.takeIf { (url, at) -> url != null || nowMs() - at < 7 * 86_400_000L }
+            known[key]?.takeIf { (p, at) -> p != null || nowMs() - at < 7 * 86_400_000L }
         }
-        if (cached != null) return cached.first
+        if (cached != null) return cached.first?.squareUrl
         var asked: Result<String?> = Result.failure(IllegalStateException("no pass"))
         for (n in 0 until 4) {
             val bearer = lock.run { pass() } ?: return null
@@ -107,7 +118,7 @@ object MotionCover {
         if (asked.isFailure) return null
         val url = asked.getOrNull()
         lock.run {
-            known[key] = url to nowMs()
+            known[key] = url?.let { MotionPack(squareUrl = it) } to nowMs()
             save()
         }
         return url
@@ -143,7 +154,22 @@ object MotionCover {
         return null
     }
 
-    private fun ask(artist: String, album: String, bearer: String): String? {
+    private fun previewUrl(entry: JSONObject?, tw: Int, th: Int): String? {
+        val pf = entry?.optJSONObject("previewFrame") ?: return null
+        val tmpl = pf.optString("url").takeIf { it.startsWith("http") } ?: return null
+        val sw = pf.optInt("width", 0)
+        val sh = pf.optInt("height", 0)
+        val scale = if (sw > 0 && sh > 0) minOf(sw.toDouble() / tw, sh.toDouble() / th).coerceAtMost(1.0) else 1.0
+        val w = (tw * scale).toInt().coerceAtLeast(1)
+        val h = (th * scale).toInt().coerceAtLeast(1)
+        return tmpl
+            .replace("{w}", w.toString())
+            .replace("{h}", h.toString())
+            .replace("{c}", "bb")
+            .replace("{f}", "jpg")
+    }
+
+    private fun askPack(artist: String, album: String, bearer: String): MotionPack? {
         val term = urlEncode("$artist $album")
         val text = get("$CATALOG/us/search?term=$term&types=albums&limit=10&extend=editorialVideo", bearer)
         val hits = JSONObject(text).optJSONObject("results")?.optJSONObject("albums")?.optJSONArray("data") ?: return null
@@ -154,7 +180,21 @@ object MotionCover {
             if (!(theirArtist == a || theirArtist.startsWith("$a ") || a.startsWith("$theirArtist "))) continue
             if (Search.fold(cut(at.optString("name"))) != r) continue
             val v = at.optJSONObject("editorialVideo") ?: continue
-            return listOf("motionDetailSquare", "motionSquareVideo1x1").firstNotNullOfOrNull { v.optJSONObject(it)?.optString("video")?.takeIf { u -> u.startsWith("http") } }
+            val squareEntry = listOf("motionDetailSquare", "motionSquareVideo1x1").firstNotNullOfOrNull {
+                v.optJSONObject(it)?.takeIf { o -> o.optString("video").startsWith("http") }
+            }
+            val tallEntry = listOf("motionTallVideo3x4", "motionDetailTall").firstNotNullOfOrNull {
+                v.optJSONObject(it)?.takeIf { o -> o.optString("video").startsWith("http") }
+            }
+            val squareUrl = squareEntry?.optString("video")?.takeIf { it.startsWith("http") }
+            val tallUrl = tallEntry?.optString("video")?.takeIf { it.startsWith("http") }
+            if (squareUrl == null && tallUrl == null) continue
+            return MotionPack(
+                squareUrl = squareUrl,
+                tallUrl = tallUrl,
+                squarePreview = previewUrl(squareEntry, 768, 768),
+                tallPreview = previewUrl(tallEntry, 768, 1024),
+            )
         }
         return null
     }
@@ -212,7 +252,21 @@ object MotionCover {
         val f = File(Here.dir, "motion-covers.json")
         runCatching {
             val o = JSONObject(f.readText())
-            o.keys().forEach { k -> val e = o.getJSONObject(k); known[k] = e.optString("url").ifEmpty { null } to e.optLong("at") }
+            o.keys().forEach { k ->
+                val e = o.getJSONObject(k)
+                val at = e.optLong("at")
+                val sq = e.optString("url").ifEmpty { null }
+                val tl = e.optString("tallUrl").ifEmpty { null }
+                val sqP = e.optString("squarePreview").ifEmpty { null }
+                val tlP = e.optString("tallPreview").ifEmpty { null }
+                val v = e.optInt("v", 1)
+                if (k.startsWith("artist:") || v >= 2) {
+                    val pack = if (sq != null || tl != null) MotionPack(sq, tl, sqP, tlP) else null
+                    known[k] = pack to at
+                } else if (sq == null) {
+                    known[k] = null to at
+                }
+            }
         }
     }
 
@@ -220,7 +274,14 @@ object MotionCover {
         val f = File(Here.dir, "motion-covers.json")
         runCatching {
             val o = JSONObject()
-            known.forEach { (k, v) -> o.put(k, JSONObject().put("url", v.first ?: "").put("at", v.second)) }
+            known.forEach { (k, v) ->
+                val p = v.first
+                val item = JSONObject().put("v", 2).put("url", p?.squareUrl ?: "").put("at", v.second)
+                p?.tallUrl?.let { item.put("tallUrl", it) }
+                p?.squarePreview?.let { item.put("squarePreview", it) }
+                p?.tallPreview?.let { item.put("tallPreview", it) }
+                o.put(k, item)
+            }
             Keep.write(f, o.toString())
         }
     }

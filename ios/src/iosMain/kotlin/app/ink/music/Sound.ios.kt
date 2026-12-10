@@ -84,7 +84,11 @@ actual object Sound {
     private var rideJob: Job? = null
     private var softJob: Job? = null
     private var art: MPMediaItemArtwork? = null
+    private var artImg: UIImage? = null
     private var artFor: String? = null
+    private var animEntries: Map<Any?, Any>? = null
+    private var animKey: String? = null
+    private var animSongKey: String? = null
     private var resumed = 0L
     actual val resumedAt: Long get() = resumed
     // the listen being counted: which, when it began, how long it's been heard so far
@@ -801,6 +805,14 @@ actual object Sound {
         val needMix = Automix.mode.value != Automix.OFF
         val needBeats = Automix.mode.value == Automix.AUTOMIX
         if (needBeats) ensureVocals(n)
+        if (Moving.on.value && LockArtworkBridge.driver?.isSupported() == true) {
+            Here.work.launch {
+                val pack = (if (n.album.isNotBlank()) MotionCover.pack(n.artist, n.album) else null)
+                    ?: MotionCover.packForSong(n.artist, n.title)
+                pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
+                pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
+            }
+        }
         if (n.kind == "youtube") {
             Here.work.launch {
                 val resolved = Tube.preferAlbum(n)
@@ -894,20 +906,74 @@ actual object Sound {
             MPNowPlayingInfoPropertyPlaybackRate to if (moving) 1.0 else 0.0,
         )
         if (artFor == s.cover) art?.let { info[MPMediaItemPropertyArtwork] = it }
+        if (Moving.on.value && s.kind != "station" && s.kind != "episode" && animSongKey == songKey(s)) {
+            animEntries?.forEach { (k, v) -> if (k != null) info[k] = v }
+        }
         MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo = info
     }
 
-    /** The song's cover on the lock screen, read once a record. */
+    private fun songKey(s: Song) = "${s.artist}\u0000${s.album}\u0000${s.title}"
+
+    /** The song's cover (plus iOS 26+ animated Lock Screen artwork) read once per track/album. */
     private fun cover(s: Song) {
-        if (s.kind == "station") { art = null; artFor = null; return }
-        val id = s.cover ?: return
-        if (artFor == id) return
-        scope.launch {
-            val bytes = Images.bytes(id, 600) ?: return@launch
-            val img = UIImage.imageWithData(bytes.toNSData()) ?: return@launch
-            art = MPMediaItemArtwork(boundsSize = img.size) { _ -> img }
-            artFor = id
-            tell()
+        if (s.kind == "station") {
+            art = null; artImg = null; artFor = null
+            animKey = null; animSongKey = null; animEntries = null
+            return
+        }
+        val id = s.cover
+        if (id != null && artFor != id) {
+            scope.launch {
+                val bytes = Images.bytes(id, 600) ?: return@launch
+                val img = UIImage.imageWithData(bytes.toNSData()) ?: return@launch
+                artImg = img
+                art = MPMediaItemArtwork(boundsSize = img.size) { _ -> img }
+                artFor = id
+                tell()
+            }
+        }
+        if (s.kind == "episode" || !Moving.on.value || LockArtworkBridge.driver?.isSupported() != true) {
+            animKey = null; animSongKey = null; animEntries = null
+            return
+        }
+        val key = songKey(s)
+        if (animSongKey == key && animEntries != null) return
+        Here.work.launch {
+            val pack = (if (s.album.isNotBlank()) MotionCover.pack(s.artist, s.album) else null)
+                ?: MotionCover.packForSong(s.artist, s.title)
+            if (pack == null || (pack.squareUrl == null && pack.tallUrl == null)) {
+                scope.launch {
+                    if (queue.getOrNull(index)?.let(::songKey) == key) {
+                        animKey = null; animSongKey = null; animEntries = null
+                        tell()
+                    }
+                }
+                return@launch
+            }
+            val packKey = "${pack.squareUrl.orEmpty()}|${pack.tallUrl.orEmpty()}"
+            MotionFileCache.pin(listOfNotNull(pack.squareUrl, pack.tallUrl))
+            pack.tallUrl?.let { MotionFileCache.prefetch(it) }
+            pack.squareUrl?.let { MotionFileCache.prefetch(it) }
+            scope.launch {
+                if (queue.getOrNull(index)?.let(::songKey) != key) return@launch
+                if (animKey != packKey || animEntries == null) {
+                    val sqId = pack.squareUrl?.let { md5(it) }
+                    val tlId = pack.tallUrl?.let { md5(it) }
+                    val created = LockArtworkBridge.driver?.createEntries(
+                        squareArtworkId = sqId,
+                        squareVideoUrl = pack.squareUrl,
+                        squarePreviewUrl = pack.squarePreview,
+                        tallArtworkId = tlId,
+                        tallVideoUrl = pack.tallUrl,
+                        tallPreviewUrl = pack.tallPreview,
+                        fallbackImage = artImg,
+                    ).orEmpty().mapNotNull { (k, v) -> if (k != null && v != null) k to v else null }.toMap()
+                    animKey = packKey
+                    animEntries = created.takeIf { it.isNotEmpty() }
+                }
+                animSongKey = key
+                tell()
+            }
         }
     }
 }

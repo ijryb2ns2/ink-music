@@ -125,7 +125,14 @@ object Server {
         else songs.firstOrNull { same(it.title, it.artist) }?.let { s -> runCatching { record(s.albumId) }.getOrNull() }
     }
 
-    fun stream(s: Song): String? = s.url ?: account.value?.let { url(it, "stream", "id" to s.id, "format" to "raw") }
+    fun stream(s: Song): String? = s.url ?: account.value?.let {
+        when (SoundPrefs.quality.value) {
+            1 -> url(it, "stream", "id" to s.id, "maxBitRate" to 320, "format" to "mp3")
+            2 -> url(it, "stream", "id" to s.id, "maxBitRate" to 128, "format" to "mp3")
+            else -> url(it, "stream", "id" to s.id, "format" to "raw")
+        }
+    }
+    suspend fun ping(): Boolean = runCatching { call("ping"); true }.getOrDefault(false)
     fun cover(id: String, size: Int): String? = if (id.startsWith("http")) id else account.value?.let { url(it, "getCoverArt", "id" to id, "size" to size) }
 
     /** Told the server it was heard (its play counts, its "recent"; a ListenBrainz link there too). */

@@ -93,21 +93,26 @@ private val HEAD = 64.dp
 @Composable
 fun Places() {
     val now by Sound.now.collectAsState()
+    val hidden by PlaceFilter.hidden.collectAsState()
+    val shownPlaces = remember(hidden) { PlaceFilter.visiblePlaces() }
+    LaunchedEffect(shownPlaces) { if (Pages.place !in shownPlaces) Pages.place = shownPlaces.first() }
     var menu by remember { mutableStateOf(false) }
     val foot = if (now != null) 120.dp else 30.dp
-    val pager = rememberPagerState(PLACES.indexOf(Pages.place).coerceAtLeast(0)) { PLACES.size }
+    val pager = rememberPagerState(shownPlaces.indexOf(Pages.place).coerceAtLeast(0)) { shownPlaces.size }
     val scope = rememberCoroutineScope()
-    LaunchedEffect(pager) { snapshotFlow { pager.currentPage }.collect { Pages.place = PLACES[it]; menu = false } }
-    LaunchedEffect(Pages.place) {
-        val i = PLACES.indexOf(Pages.place)
+    LaunchedEffect(pager, shownPlaces) {
+        snapshotFlow { pager.currentPage }.collect { idx -> shownPlaces.getOrNull(idx)?.let { Pages.place = it }; menu = false }
+    }
+    LaunchedEffect(Pages.place, shownPlaces) {
+        val i = shownPlaces.indexOf(Pages.place)
         if (i >= 0 && i != pager.currentPage) pager.animateScrollToPage(i, animationSpec = tween(Motion.ENTER, easing = Motion.expo))
     }
     val frost = rememberHazeState()
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().hazeSource(frost).windowInsetsPadding(WindowInsets.safeDrawing)) {
-            HorizontalPager(pager, Modifier.fillMaxSize(), key = { PLACES[it] },
+            HorizontalPager(pager, Modifier.fillMaxSize(), key = { shownPlaces[it] },
                 flingBehavior = PagerDefaults.flingBehavior(pager, snapAnimationSpec = tween(Motion.ENTER, easing = Motion.expo))) { i ->
-                when (PLACES[i]) {
+                when (shownPlaces[i]) {
                     "listen" -> ListenPlace(HEAD, foot)
                     "albums" -> RecordsPlace(HEAD, foot)
                     "ink" -> InkPlace(HEAD, foot)
@@ -141,15 +146,15 @@ fun Places() {
             exit = shrinkVertically(tween(Motion.EXIT, easing = Motion.expo), shrinkTowards = Alignment.Top) + fadeOut(tween(Motion.EXIT, easing = Motion.expo))) {
             Column(Modifier.fillMaxSize().background(Ink.black).clickable(remember { MutableInteractionSource() }, indication = null) { menu = false }
                 .padding(start = 20.dp, end = 20.dp, top = 10.dp)) {
-                PLACES.forEachIndexed { i, p ->
+                shownPlaces.forEachIndexed { i, p ->
                     Word(p.uppercase(), headline(48.sp, if (p == Pages.place) Ink.ink else Ink.mid), Modifier.arrive(i, menu), touch = 4.dp) {
                         menu = false
                         scope.launch { pager.animateScrollToPage(i, animationSpec = tween(Motion.ENTER, easing = Motion.expo)) }
                     }
                 }
                 Spacer(Modifier.height(24.dp))
-                Word("settings", pixel(14.sp, Ink.mid), Modifier.arrive(PLACES.size, menu), touch = 8.dp) { menu = false; Pages.open(Page.Settings) }
-                Row(Modifier.arrive(PLACES.size + 1, menu).padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Word("settings", pixel(14.sp, Ink.mid), Modifier.arrive(shownPlaces.size, menu), touch = 8.dp) { menu = false; Pages.open(Page.Settings) }
+                Row(Modifier.arrive(shownPlaces.size + 1, menu).padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
                     BasicText("made by ", style = pixel(12.sp, Ink.dim))
                     Word("ink", pixel(12.sp, Ink.mid), touch = 8.dp) { openLink("https://inkhome.app") }
                 }

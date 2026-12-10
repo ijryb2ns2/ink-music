@@ -75,8 +75,13 @@ object Tube {
     /** A playlist or a mix as a record-shaped thing: its id, its name, whose, its picture. */
     fun list(i: InnerTube.Item): Album = Album(i.id, i.title, i.subtitle.substringAfter(" • ", "").ifEmpty { i.subtitle }, i.art, 0, youtube = true)
 
-    /** Heard here: told to YouTube's history (so its mixes know), as the phone does. */
-    fun played(id: String) { if (who.value != null) runCatching { api.played(id) } }
+    /** Heard here: told to YouTube's history (so its mixes know), respecting Private Listening and history setting. */
+    fun played(id: String) { if (who.value != null && SoundPrefs.tellYoutube.value && !ListeningPrefs.privateOn.value) runCatching { api.played(id) } }
+
+    fun refreshLibrary(): Library? {
+        library.value = null
+        return readLibrary()
+    }
     private val found = HashMap<String, Pair<String, Long>>()
     private val guard = Guard()
 

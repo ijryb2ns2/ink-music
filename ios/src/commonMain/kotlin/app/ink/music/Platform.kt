@@ -26,3 +26,5 @@ expect fun openLink(url: String)
 expect suspend fun youtubeSignIn(): String?
 /** The app's version, as its bundle says. */
 expect fun appVersion(): String
+/** Copy plain text to the system pasteboard. */
+expect fun copyText(text: String)

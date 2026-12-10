@@ -71,6 +71,7 @@ actual object Sound {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val endObservers = arrayOfNulls<Any>(2)
     private var fadeJob: Job? = null
+    private var softJob: Job? = null
     private var art: MPMediaItemArtwork? = null
     private var artFor: String? = null
     private var resumed = 0L
@@ -86,11 +87,16 @@ actual object Sound {
     private var planNextId: String? = null
     private var planMode: String = ""
     private var planRecords: Boolean = false
+    private var planLengthSec: Int = 0
+    private var planV1: Boolean = false
     private var planRepeat: Int = -1
     private var planDuration: Long = -1L
     private var currentPlan: Automix.MixPoint? = null
     private val cachedLyrics = HashMap<String, List<Line>?>()
     private val fetchingLyrics = HashSet<String>()
+    private val notMusic = HashMap<String, List<LongRange>>()
+    private val fetchingSkips = HashSet<String>()
+    private var skipLoggedFor: String? = null
 
     actual fun queue(): List<Song> = queue
     private var shuffled = false
@@ -169,7 +175,7 @@ actual object Sound {
      * your server's), the ones already queued left out. Not for stations or episodes.
      */
     private fun topUp() {
-        if (!_radio.value || toppingUp || queue.isEmpty() || queue.size - index > 3) return
+        if (!_radio.value || toppingUp || queue.isEmpty() || queue.size - index > 3 || PlaceFilter.justYours.value) return
         val seed = queue.last().takeIf { it.kind != "station" && it.kind != "episode" } ?: return
         toppingUp = true
         scope.launch {
@@ -182,7 +188,7 @@ actual object Sound {
             toppingUp = false
             if (!_radio.value || queue.isEmpty()) return@launch
             val have = queue.mapTo(HashSet()) { it.id }
-            val fresh = more.filter { it.id !in have }
+            val fresh = more.filter { it.id !in have && !Blocked.isBlocked(it) }
             if (fresh.isNotEmpty()) { queue = queue + fresh; ordered = ordered?.let { it + fresh }; invalidatePlan(); tell(); ahead() }
         }
     }
@@ -192,6 +198,7 @@ actual object Sound {
     actual fun repeat() { repeating = (repeating + 1) % 3; invalidatePlan(); tell() }
 
     actual fun stop() {
+        softJob?.cancel(); softJob = null
         cancelFade()
         player.pause()
         done()
@@ -201,8 +208,50 @@ actual object Sound {
         _now.value = null
         MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo = null
     }
-    actual fun pause() { player.pause(); if (fadeJob != null) outgoing.pause(); tell() }
-    actual fun quiet() { muted = true; players.forEach { it.volume = 0f } }
+    actual fun pause() { softPause() }
+    actual fun quiet() { muted = true; softJob?.cancel(); softJob = null; players.forEach { it.volume = 0f } }
+
+    private fun softPause() {
+        softJob?.cancel(); softJob = null
+        if (muted || fadeJob != null || !SoundPrefs.softPause.value || player.rate <= 0f) {
+            player.pause()
+            if (fadeJob != null) outgoing.pause()
+            tell()
+            return
+        }
+        softJob = scope.launch {
+            for (i in 7 downTo 0) {
+                if (!muted) player.volume = i / 8f
+                delay(20)
+            }
+            player.pause()
+            player.volume = if (muted) 0f else 1f
+            softJob = null
+            tell()
+        }
+    }
+
+    private fun softPlay() {
+        softJob?.cancel(); softJob = null
+        resumed = nowMs()
+        if (muted || fadeJob != null || !SoundPrefs.softPause.value) {
+            player.play()
+            if (fadeJob != null) outgoing.play()
+            tell()
+            return
+        }
+        player.volume = 0f
+        player.play()
+        tell()
+        softJob = scope.launch {
+            for (i in 1..8) {
+                if (!muted && player.rate > 0f) player.volume = i / 8f
+                delay(20)
+            }
+            player.volume = if (muted) 0f else 1f
+            softJob = null
+        }
+    }
 
     private fun start() {
         if (started) return
@@ -218,7 +267,7 @@ actual object Sound {
             }
         }
         val c = MPRemoteCommandCenter.sharedCommandCenter()
-        c.playCommand.addTargetWithHandler { _ -> player.play(); if (fadeJob != null) outgoing.play(); resumed = nowMs(); tell(); MPRemoteCommandHandlerStatusSuccess }
+        c.playCommand.addTargetWithHandler { _ -> softPlay(); MPRemoteCommandHandlerStatusSuccess }
         c.pauseCommand.addTargetWithHandler { _ -> pause(); MPRemoteCommandHandlerStatusSuccess }
         c.togglePlayPauseCommand.addTargetWithHandler { _ -> toggle(); MPRemoteCommandHandlerStatusSuccess }
         c.nextTrackCommand.addTargetWithHandler { _ -> next(); MPRemoteCommandHandlerStatusSuccess }
@@ -303,6 +352,7 @@ actual object Sound {
     }
 
     private fun start(s: Song, url: NSURL) {
+        softJob?.cancel(); softJob = null
         val item = AVPlayerItem(uRL = url)
         attachEndObserver(active, item, s)
         player.volume = if (muted) 0f else 1f
@@ -311,22 +361,43 @@ actual object Sound {
         if (s.kind == "episode") Podcasts.place(s.id).takeIf { it > 0 }?.let { player.seekToTime(CMTimeMakeWithSeconds(it / 1000.0, 600)) }
         player.play()
         tell()
-        if (s.kind != "station" && s.kind != "episode") Here.work.launch { runCatching { ListenBrainz.playingNow(Here.dir, said(s)) } }
+        if (!ListeningPrefs.privateOn.value && s.kind != "station" && s.kind != "episode") {
+            Here.work.launch { runCatching { ListenBrainz.playingNow(Here.dir, said(s)) } }
+        }
+        fetchSkipTalking(s)
         cover(s)
         ahead()
         topUp()
         checkMix()
     }
 
-    /** Ensure automix plan is up to date and trigger equal-power dual-AVPlayer crossfade at the planned mix point. */
+    private fun fetchSkipTalking(s: Song) {
+        if (s.kind != "youtube" || !ListeningPrefs.skipTalking.value || PlaceFilter.justYours.value) return
+        if (s.id in notMusic || s.id in fetchingSkips) return
+        fetchingSkips += s.id
+        scope.launch {
+            val segs = Here.off { SponsorBlock.notMusic(s.id) }
+            fetchingSkips -= s.id
+            notMusic[s.id] = segs
+        }
+    }
+
+    /** Ensure automix plan is up to date, skip SponsorBlock talking segments, and trigger equal-power crossfade. */
     private fun checkMix() {
         val s = queue.getOrNull(index) ?: return
+        val len = length(s)
+        val pos = position()
+        if (ListeningPrefs.skipTalking.value && s.kind == "youtube" && player.rate > 0f && len > 0L) {
+            val seg = notMusic[s.id]?.firstOrNull { pos in it && it.last + 200L < len }
+            if (seg != null) { seek(seg.last + 150L); return }
+        }
         val nextIdx = nextIndex()
         val nextSong = queue.getOrNull(nextIdx)
-        val len = length(s)
         val mode = Automix.mode.value
         val recs = Automix.records.value
-        if (mode == Automix.AUTOMIX && s.kind != "station" && s.kind != "episode" && s.id !in cachedLyrics && s.id !in fetchingLyrics) {
+        val lenSec = Automix.lengthSec.value
+        val v1 = Automix.v1.value
+        if (mode == Automix.AUTOMIX && !v1 && s.kind != "station" && s.kind != "episode" && s.id !in cachedLyrics && s.id !in fetchingLyrics) {
             fetchingLyrics += s.id
             scope.launch {
                 val found = Here.off { runCatching { Lyrics.of(s) }.getOrNull() }
@@ -335,26 +406,35 @@ actual object Sound {
                 invalidatePlan()
             }
         }
-        if (planSongId != s.id || planNextId != nextSong?.id || planMode != mode || planRecords != recs || planRepeat != repeating || (len > 0 && planDuration != len)) {
+        if (planSongId != s.id || planNextId != nextSong?.id || planMode != mode || planRecords != recs || planLengthSec != lenSec || planV1 != v1 || planRepeat != repeating || (len > 0 && planDuration != len)) {
             planSongId = s.id
             planNextId = nextSong?.id
             planMode = mode
             planRecords = recs
+            planLengthSec = lenSec
+            planV1 = v1
             planRepeat = repeating
             planDuration = len
             currentPlan = Automix.plan(s, nextSong, len, shuffled, repeating, cachedLyrics[s.id])
         }
         val plan = currentPlan ?: return
         if (fadeJob != null || player.rate <= 0f || nextIdx < 0 || nextSong == null) return
-        val pos = position()
         if (pos < plan.cutMs || pos >= len - 200L) return
         val link = if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
-        if (link == null) { ahead(); return }
+        if (link == null) {
+            if (skipLoggedFor != s.id) {
+                skipLoggedFor = s.id
+                Automix.record("waiting on stream for ${nextSong.title.lowercase()}")
+            }
+            ahead()
+            return
+        }
         val nextUrl = NSURL.URLWithString(link) ?: return
         crossfadeTo(s, nextIdx, nextSong, nextUrl, plan.fadeMs)
     }
 
     private fun crossfadeTo(oldSong: Song, nextIdx: Int, nextSong: Song, nextUrl: NSURL, fadeMs: Long) {
+        softJob?.cancel(); softJob = null
         val nextSlot = 1 - active
         val incoming = players[nextSlot]
         val item = AVPlayerItem(uRL = nextUrl)
@@ -370,7 +450,10 @@ actual object Sound {
         heardOf = nextSong; heardAt = nowMs(); heardMs = 0; tickAt = 0
         resumed = nowMs()
         tell()
-        if (nextSong.kind != "station" && nextSong.kind != "episode") Here.work.launch { runCatching { ListenBrainz.playingNow(Here.dir, said(nextSong)) } }
+        if (!ListeningPrefs.privateOn.value && nextSong.kind != "station" && nextSong.kind != "episode") {
+            Here.work.launch { runCatching { ListenBrainz.playingNow(Here.dir, said(nextSong)) } }
+        }
+        fetchSkipTalking(nextSong)
         cover(nextSong)
         ahead()
         topUp()
@@ -406,9 +489,7 @@ actual object Sound {
     }
 
     actual fun toggle() {
-        if (player.rate > 0f) { player.pause(); if (fadeJob != null) outgoing.pause() }
-        else { player.play(); if (fadeJob != null) outgoing.play(); resumed = nowMs() }
-        tell()
+        if (player.rate > 0f) softPause() else softPlay()
     }
     actual fun next() { if (index + 1 < queue.size) { index++; load() } else if (repeating == Now.REPEAT_ALL && queue.isNotEmpty()) { index = 0; load() } }
     actual fun previous() {
@@ -437,13 +518,14 @@ actual object Sound {
     private fun done() {
         val s = heardOf ?: return
         heardOf = null
-        if (heardMs >= Heard.ENOUGH) {
+        val priv = ListeningPrefs.privateOn.value
+        if (!priv && heardMs >= Heard.ENOUGH) {
             Heard.add(s, heardAt, heardMs)
             if (s.kind == "server") scope.launch { Server.scrobble(s.id) }
             if (s.kind == "youtube") Here.work.launch { Tube.played(s.id) }
         }
-        // ListenBrainz (its sign-in comes across from your computer): a listen at half the song, or four minutes
-        if (s.kind != "station" && s.kind != "episode" && heardMs >= minOf(length(s) / 2, 240_000L).coerceAtLeast(Heard.ENOUGH)) {
+        // ListenBrainz: a listen at half the song, or four minutes (skipped in Private Listening)
+        if (!priv && s.kind != "station" && s.kind != "episode" && heardMs >= minOf(length(s) / 2, 240_000L).coerceAtLeast(Heard.ENOUGH)) {
             val at = heardAt
             Here.work.launch { runCatching { ListenBrainz.listened(Here.dir, said(s), at) } }
         }

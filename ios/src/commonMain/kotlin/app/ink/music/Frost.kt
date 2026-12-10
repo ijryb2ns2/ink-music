@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Easing
 import androidx.compose.foundation.background
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +36,7 @@ private val FEATHER = Easing { it * it * it }
  */
 @Composable
 fun Modifier.softEdge(state: HazeState, towardBottom: Boolean): Modifier {
+    if (Moves.less.collectAsState().value) return this.background(Ink.black)
     var height by remember { mutableIntStateOf(0) }
     val style = remember(height, towardBottom) {
         val h = height.toFloat().coerceAtLeast(1f)

@@ -263,3 +263,7 @@ private const val SIGN_IN_URL = "https://accounts.google.com/ServiceLogin?ltmpl=
 
 actual fun appVersion(): String =
     (platform.Foundation.NSBundle.mainBundle.infoDictionary?.get("CFBundleShortVersionString") as? String) ?: "1.0"
+
+actual fun copyText(text: String) {
+    platform.UIKit.UIPasteboard.generalPasteboard.string = text
+}

@@ -92,16 +92,32 @@ fun ListenPlace(top: Dp, foot: Dp) {
     val changed by Together.changed.collectAsState()
     val now by Sound.now.collectAsState()
     val who by Tube.who.collectAsState()
-    val tube by produceState<Tube.Library?>(Tube.library.value, who, changed) { value = Here.off { Tube.readLibrary() } }
-    val heard by produceState<Listening.Shelves?>(null, changed, tube) { value = Here.off { Listening.shelves() } }
+    val justYours by PlaceFilter.justYours.collectAsState()
+    val blocked by Blocked.kept.collectAsState()
+    val tube by produceState<Tube.Library?>(Tube.library.value, who, changed, justYours) {
+        value = if (justYours) null else Here.off { Tube.readLibrary() }
+    }
+    val heard by produceState<Listening.Shelves?>(null, changed, tube, blocked) {
+        value = Here.off {
+            Listening.shelves().let { s ->
+                Listening.Shelves(
+                    s.recent.filterNot(Blocked::isBlocked),
+                    s.repeat.filterNot(Blocked::isBlocked),
+                    s.forgotten.filterNot(Blocked::isBlocked),
+                )
+            }
+        }
+    }
     val server by produceState<List<Pair<String, List<Album>>>>(emptyList(), changed) {
         val seen = HashSet<String>()
         value = listOf("new on your server" to "newest", "from your records" to "random")
             .map { (name, type) -> name to runCatching { Server.shelf(type, 24) }.getOrDefault(emptyList()).filter { seen.add(it.id) } }
             .filter { it.second.isNotEmpty() }
     }
-    val episodes by produceState<List<Pair<Podcasts.Show, Podcasts.Episode>>>(emptyList(), changed) { value = Here.off { Podcasts.fresh(n = 10) } }
-    val stations = remember { Radio.stations().filter { it.star } }
+    val episodes by produceState<List<Pair<Podcasts.Show, Podcasts.Episode>>>(emptyList(), changed, justYours) {
+        value = if (justYours) emptyList() else Here.off { Podcasts.fresh(n = 10) }
+    }
+    val stations = remember(justYours) { if (justYours) emptyList() else Radio.stations().filter { it.star } }
     val opened = remember { nowMs() }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = top - 14.dp, bottom = foot)) {
         item {

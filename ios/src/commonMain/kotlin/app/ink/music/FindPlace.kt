@@ -38,18 +38,25 @@ import kotlinx.coroutines.delay
 @Composable
 fun FindPlace(top: Dp, foot: Dp) {
     val now by Sound.now.collectAsState()
+    val justYours by PlaceFilter.justYours.collectAsState()
+    val blocked by Blocked.kept.collectAsState()
     var q by rememberSaveable { mutableStateOf("") }
     var mine by remember { mutableStateOf<Pair<List<Album>, List<Song>>?>(null) }
     var tube by remember { mutableStateOf<Pair<List<Album>, List<Song>>?>(null) }
-    LaunchedEffect(q) {
+    LaunchedEffect(q, justYours, blocked) {
         if (q.trim().length < 2) { mine = null; tube = null; return@LaunchedEffect }
         delay(350)
         coroutineScope {
-            val a = async { runCatching { Server.search(q.trim(), 12, 20) }.getOrNull() }
+            val a = async {
+                runCatching { Server.search(q.trim(), 12, 20) }.getOrNull()
+                    ?.let { (r, s) -> r to s.filterNot(Blocked::isBlocked) }
+            }
             val b = async {
-                Here.off {
+                if (justYours) null else Here.off {
                     runCatching {
-                        Tube.api.searchItems(q.trim(), InnerTube.Kind.RECORD, 12).map(Tube::record) to Tube.api.searchSongs(q.trim(), 20).map { Tube.song(it) }
+                        val recs = Tube.api.searchItems(q.trim(), InnerTube.Kind.RECORD, 12).map(Tube::record)
+                        val songs = Tube.api.searchSongs(q.trim(), 20).map { Tube.song(it) }.filterNot(Blocked::isBlocked)
+                        recs to songs
                     }.getOrNull()
                 }
             }

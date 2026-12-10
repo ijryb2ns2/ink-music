@@ -112,6 +112,7 @@ fun felt(
 }
 
 fun Modifier.arrive(order: Int, key: Any?, again: androidx.compose.runtime.State<Int>? = null): Modifier = composed {
+    if (Moves.less.value) return@composed this
     val shift = with(LocalDensity.current) { Motion.drift.toPx() }
     val t = remember { Animatable(0f) }
     LaunchedEffect(key, again) {
@@ -152,9 +153,9 @@ fun FadeText(
     val fading = (words.size - kept).coerceAtLeast(0)
     val gap = if (fading > 1) minOf(Motion.STAGGER.toFloat(), (700f - WORD) / (fading - 1)) else 0f
     val total = WORD + gap * (fading - 1).coerceAtLeast(0)
-    val t = remember(text) { Animatable(0f) }
+    val t = remember(text) { Animatable(if (Moves.less.value) total else 0f) }
     LaunchedEffect(text) {
-        t.animateTo(total, tween(total.toInt(), easing = LinearEasing))
+        if (Moves.less.value) t.snapTo(total) else t.animateTo(total, tween(total.toInt(), easing = LinearEasing))
         last[0] = text
     }
     // Laid out once; while it fades only the drawing changes: each word drawn in its own colour

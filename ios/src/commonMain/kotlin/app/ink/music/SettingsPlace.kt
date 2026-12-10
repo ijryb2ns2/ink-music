@@ -1,5 +1,11 @@
 package app.ink.music
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -7,10 +13,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,6 +22,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
@@ -25,6 +30,9 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -37,22 +45,73 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
-/** A settings section, as the phone's: its headline, a dim line, then what's chosen there. */
+/** Collapsible setting rows (as Android's SettingRows): one row per setting, its current value lit at the right. */
+private class Opened(initial: String? = null) {
+    var name by mutableStateOf(initial)
+}
+
 @Composable
-private fun Section(name: String, line: String, order: Int, opened: Long, content: @Composable () -> Unit) {
-    Column(Modifier.fillMaxWidth().cascade(order, opened).padding(bottom = 40.dp)) {
-        BasicText(name.uppercase(), style = headline(24.sp))
-        Spacer(Modifier.height(6.dp))
-        BasicText(line, style = pixel(12.sp, Ink.mid))
-        Spacer(Modifier.height(10.dp))
-        content()
+private fun rememberOpened(initial: String? = null) = remember { Opened(initial) }
+
+@Composable
+private fun SettingRow(name: String, said: String, opened: Opened, why: String? = null, content: @Composable () -> Unit) {
+    val open = opened.name == name
+    Column(Modifier.fillMaxWidth()) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { opened.name = if (open) null else name })
+                .padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BasicText(name, style = headline(18.sp), modifier = Modifier.padding(end = 16.dp))
+            BasicText(
+                said,
+                style = pixel(13.sp, if (open) Ink.dim else Ink.ink).copy(textAlign = TextAlign.End),
+                maxLines = 2,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        AnimatedVisibility(
+            open,
+            enter = expandVertically(tween(Motion.ENTER, easing = Motion.expo)) + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+            exit = shrinkVertically(tween(Motion.EXIT, easing = Motion.expo)) + fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
+        ) {
+            Column(Modifier.fillMaxWidth().padding(bottom = 18.dp)) {
+                why?.let { BasicText(it, style = pixel(12.sp, Ink.mid)); Spacer(Modifier.height(10.dp)) }
+                content()
+            }
+        }
     }
+}
+
+@Composable
+private fun RowsEnd() = Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+
+@Composable
+private fun Pick(words: List<Pair<String, Boolean>>, pick: (Int) -> Unit) {
+    FlowRow {
+        words.forEachIndexed { i, (w, lit) ->
+            Word(w, pixel(14.sp, if (lit) Ink.ink else Ink.dim), Modifier.padding(end = 22.dp, bottom = 4.dp), touch = 8.dp) { pick(i) }
+        }
+    }
+}
+
+@Composable
+private fun PickLabel(text: String) {
+    Spacer(Modifier.height(10.dp))
+    BasicText(text, style = pixel(12.sp, Ink.mid))
+    Spacer(Modifier.height(4.dp))
 }
 
 /**
@@ -65,16 +124,19 @@ fun SettingsPage(part: String?, onClose: () -> Unit) {
     val title = when (part) { "music" -> "YOUR MUSIC"; "look" -> "THE LOOK"; "sound" -> "SOUND"; "listening" -> "LISTENING"; "about" -> "ABOUT"; else -> "INK MUSIC" }
     val now by Sound.now.collectAsState()
     PageOver(onClose) { top ->
-        LazyColumn(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top, bottom = (if (now != null) 120.dp else 30.dp) + 40.dp)) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top, bottom = (if (now != null) 120.dp else 30.dp) + 40.dp),
+        ) {
             item {
-                Column(Modifier.widthIn(max = 680.dp).fillMaxWidth()) {
+                Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
                     BasicText(title, style = headline(52.sp), modifier = Modifier.cascade(0, opened))
                     if (part == null) {
                         BasicText("version ${appVersion()}", style = pixel(12.sp, Ink.mid))
                         Spacer(Modifier.height(34.dp))
                         SettingsIndex(opened)
-                    } else Spacer(Modifier.height(30.dp))
+                    } else Spacer(Modifier.height(26.dp))
                     when (part) {
                         "music" -> MusicPart(opened)
                         "look" -> LookPart(opened)
@@ -92,206 +154,498 @@ fun SettingsPage(part: String?, onClose: () -> Unit) {
 private fun SettingsIndex(opened: Long) {
     val account by Server.account.collectAsState()
     val who by Tube.who.collectAsState()
+    val justYours by PlaceFilter.justYours.collectAsState()
     val peers by Together.peers.collectAsState()
     val look by Looks.on.collectAsState()
+    val coverLook by PlayerLook.cover.collectAsState()
     val movingOn by Moving.on.collectAsState()
     val canvasOn by Moving.canvasOn.collectAsState()
+    val lessMotion by Moves.less.collectAsState()
+    val quality by SoundPrefs.quality.collectAsState()
+    val softPause by SoundPrefs.softPause.collectAsState()
     val mixMode by Automix.mode.collectAsState()
     val radio by Sound.radio.collectAsState()
     val lyrics by Lyrics.on.collectAsState()
+    val privateOn by ListeningPrefs.privateOn.collectAsState()
+    val skipTalking by ListeningPrefs.skipTalking.collectAsState()
     val lb by ListenBrainz.account.collectAsState()
     @Composable
     fun Entry(word: String, said: String, part: String, order: Int) {
-        Column(Modifier.fillMaxWidth().cascade(order, opened)
-            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Pages.open(Page.SettingsPart(part)) }).padding(vertical = 12.dp)) {
+        Column(
+            Modifier.fillMaxWidth().cascade(order, opened)
+                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Pages.open(Page.SettingsPart(part)) })
+                .padding(vertical = 12.dp),
+        ) {
             BasicText(word, style = headline(40.sp))
             Spacer(Modifier.height(4.dp))
             BasicText(said, style = pixel(12.sp, Ink.mid), maxLines = 2)
         }
     }
-    Entry("YOUR MUSIC", listOfNotNull(
-        account?.let { it.base.substringAfter("://").substringBefore('/').lowercase() },
-        if (who != null) "youtube music, signed in" else "youtube music",
-        peers.firstOrNull()?.let { "paired with " + it.name.removePrefix("ink music on ").lowercase() },
-    ).joinToString(" · "), "music", 1)
-    Entry("THE LOOK", listOfNotNull(look.word, if (movingOn && canvasOn) "canvas" else if (movingOn) "motion" else null).joinToString(" · "), "look", 2)
-    Entry("SOUND", listOfNotNull("youtube music's best aac", mixMode.takeIf { it != Automix.OFF }, if (radio) "radio after the queue" else null).joinToString(" · "), "sound", 3)
-    Entry("LISTENING", listOfNotNull(if (lyrics) "lyrics on" else "lyrics off", if (lb != null) "listenbrainz on" else null).joinToString(" · "), "listening", 4)
-    Entry("ABOUT", "version ${appVersion()} · what leaves the iphone · free and open", "about", 5)
+    Entry(
+        "YOUR MUSIC",
+        listOfNotNull(
+            account?.let { it.base.substringAfter("://").substringBefore('/').lowercase() },
+            if (justYours) "just your music" else if (who != null) "youtube music, signed in" else "youtube music",
+            peers.firstOrNull()?.let { "paired with " + it.name.removePrefix("ink music on ").lowercase() },
+        ).joinToString(" · "),
+        "music",
+        1,
+    )
+    Entry(
+        "THE LOOK",
+        listOfNotNull(
+            look.word,
+            coverLook?.let { "cover ${it.word}" },
+            if (movingOn && canvasOn) "canvas" else if (movingOn) "moving art" else "still covers",
+            if (lessMotion) "moving less" else null,
+        ).joinToString(" · "),
+        "look",
+        2,
+    )
+    Entry(
+        "SOUND",
+        listOfNotNull(
+            SoundPrefs.QUALITY_WORDS.getOrNull(quality),
+            if (softPause) "soft pause" else null,
+            mixMode.takeIf { it != Automix.OFF },
+            if (radio) "radio" else null,
+        ).joinToString(" · "),
+        "sound",
+        3,
+    )
+    Entry(
+        "LISTENING",
+        listOfNotNull(
+            if (lyrics) "lyrics on" else "lyrics off",
+            if (privateOn) "private" else null,
+            if (skipTalking) "skip talking" else null,
+            if (lb != null) "listenbrainz on" else null,
+        ).joinToString(" · "),
+        "listening",
+        4,
+    )
+    Entry("ABOUT", "version ${appVersion()} · what leaves this device · free and open", "about", 5)
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MusicPart(opened: Long) {
     val account by Server.account.collectAsState()
     val peers by Together.peers.collectAsState()
     val said by Together.said.collectAsState()
     val who by Tube.who.collectAsState()
+    val tubeLib by Tube.library.collectAsState()
+    val justYours by PlaceFilter.justYours.collectAsState()
+    val hidden by PlaceFilter.hidden.collectAsState()
+    val tellYoutube by SoundPrefs.tellYoutube.collectAsState()
     val scope = rememberCoroutineScope()
     var syncing by remember { mutableStateOf(false) }
+    var serverChecking by remember { mutableStateOf<String?>(null) }
+    var tubeReading by remember { mutableStateOf(false) }
     var address by remember { mutableStateOf("") }
     var user by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var serverSaid by remember { mutableStateOf<String?>(null) }
     var tubeSaid by remember { mutableStateOf<String?>(null) }
     val haptic = LocalHapticFeedback.current
-    Section("your server", if (account == null) "navidrome, or any subsonic server: your whole library, streamed from home. sign in here, or it comes across from your computer"
-        else "your whole library, streamed from home", 1, opened) {
+    val rowOpen = rememberOpened()
+
+    Column(Modifier.cascade(1, opened)) {
         val a = account
-        if (a != null) {
-            // signed in: where and who; a hold signs out
-            Column(Modifier.combinedClickable(remember { MutableInteractionSource() }, indication = null,
-                onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); Server.signOut() }, onClick = {})) {
-                BasicText(a.base.substringAfter("://"), style = pixel(13.sp))
-                BasicText(a.user, style = pixel(12.sp, Ink.mid))
-                Spacer(Modifier.height(4.dp))
-                BasicText("hold signs out", style = pixel(12.sp, Ink.mid))
+        SettingRow(
+            "YOUR SERVER",
+            a?.base?.substringAfter("://")?.substringBefore('/')?.lowercase() ?: "sign in",
+            rowOpen,
+            if (a == null) "navidrome, or any subsonic server: your whole library, streamed from home" else null,
+        ) {
+            if (a != null) {
+                Column(
+                    Modifier.combinedClickable(
+                        remember { MutableInteractionSource() },
+                        indication = null,
+                        onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); Server.signOut() },
+                        onClick = {
+                            serverChecking = "checking"
+                            scope.launch {
+                                serverChecking = if (Server.ping()) "connected" else "couldn't reach it"
+                            }
+                        },
+                    ),
+                ) {
+                    BasicText(a.base.substringAfter("://"), style = pixel(13.sp))
+                    BasicText(a.user + (serverChecking?.let { "   $it" } ?: ""), style = pixel(12.sp, Ink.mid))
+                    Spacer(Modifier.height(4.dp))
+                    BasicText("tap checks it   hold signs out", style = pixel(12.sp, Ink.mid))
+                }
+            } else {
+                Field("address", address, { address = it }, type = KeyboardType.Uri)
+                Field("name", user, { user = it })
+                Field("password", password, { password = it }, secret = true, type = KeyboardType.Password)
+                Word(if (serverSaid == "signing in") "signing in" else "sign in >", pixel(14.sp, if (serverSaid == "signing in") Ink.dim else Ink.ink), touch = 8.dp) {
+                    if (serverSaid == "signing in") return@Word
+                    serverSaid = "signing in"
+                    scope.launch {
+                        serverSaid = runCatching { Server.signIn(address, user, password) }.exceptionOrNull()?.let { "couldn't: ${it.message.orEmpty().lowercase()}" }
+                    }
+                }
+                serverSaid?.takeIf { it != "signing in" }?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 6.dp)) }
             }
-        } else {
-            Field("address", address, { address = it }, type = KeyboardType.Uri)
-            Field("name", user, { user = it })
-            Field("password", password, { password = it }, secret = true, type = KeyboardType.Password)
-            Word(if (serverSaid == "signing in") "signing in" else "sign in >", pixel(14.sp, if (serverSaid == "signing in") Ink.dim else Ink.ink), touch = 8.dp) {
-                if (serverSaid == "signing in") return@Word
-                serverSaid = "signing in"
-                scope.launch {
-                    serverSaid = runCatching { Server.signIn(address, user, password) }.exceptionOrNull()?.let { "couldn't: ${it.message.orEmpty().lowercase()}" }
+        }
+
+        SettingRow(
+            "JUST YOUR MUSIC",
+            if (justYours) "on" else "off",
+            rowOpen,
+            "only your own server and library: no youtube music shelves, no radio, no critics' picks or podcasts",
+        ) {
+            Pick(listOf("everything" to !justYours, "just your music" to justYours)) { PlaceFilter.setJustYours(it == 1) }
+        }
+
+        val shownCount = PlaceFilter.ALL.count { it !in hidden }
+        SettingRow(
+            "PLACES",
+            if (hidden.isEmpty()) "all" else "$shownCount of ${PlaceFilter.ALL.size}",
+            rowOpen,
+            "the places in the menu and swipe pager; lit is shown, tap hides or shows one",
+        ) {
+            Pick(PlaceFilter.ALL.map { it to (it !in hidden) }) { i -> PlaceFilter.show(PlaceFilter.ALL[i], PlaceFilter.ALL[i] in hidden) }
+        }
+
+        val w = who
+        SettingRow(
+            "YOUTUBE MUSIC",
+            w?.name?.lowercase() ?: "sign in",
+            rowOpen,
+            if (w == null) "sign in here, or pair a computer signed in to youtube music, and it comes across" else null,
+        ) {
+            if (w != null) {
+                Column(
+                    Modifier.combinedClickable(
+                        remember { MutableInteractionSource() },
+                        indication = null,
+                        onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); Tube.signOut() },
+                        onClick = {
+                            if (tubeReading) return@combinedClickable
+                            tubeReading = true
+                            scope.launch { Here.off { Tube.refreshLibrary() }; tubeReading = false }
+                        },
+                    ),
+                ) {
+                    BasicText(listOf(w.name, w.handle).filter { it.isNotEmpty() }.joinToString("   ").lowercase(), style = pixel(13.sp))
+                    val summary = if (tubeReading) "reading your library"
+                    else tubeLib?.let { "${it.lists.size} playlists   ${it.liked.size} liked   ${it.mixes.size} mixes" }
+                        ?: "your mixes, liked songs and playlists on listen; premium's 256k"
+                    BasicText(summary, style = pixel(12.sp, Ink.mid))
+                    Spacer(Modifier.height(4.dp))
+                    BasicText("tap reads it again   hold signs out", style = pixel(12.sp, Ink.mid))
+                }
+                PickLabel("youtube songs you play here, in your history there")
+                Pick(listOf("tell youtube" to tellYoutube, "don't" to !tellYoutube)) { SoundPrefs.setTellYoutube(it == 0) }
+            } else {
+                Word(if (tubeSaid == "signing in") "signing in" else "sign in to youtube music >", pixel(14.sp, if (tubeSaid == "signing in") Ink.dim else Ink.ink), touch = 8.dp) {
+                    if (tubeSaid == "signing in") return@Word
+                    tubeSaid = "signing in"
+                    scope.launch {
+                        val auth = runCatching { youtubeSignIn() }.getOrNull()
+                        if (auth != null) {
+                            Here.off { Tube.take(auth) }
+                            tubeSaid = if (Tube.who.value == null) "youtube music didn't take it. try again" else null
+                        } else tubeSaid = "not signed in. try again"
+                    }
+                }
+                tubeSaid?.takeIf { it != "signing in" }?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 6.dp)) }
+            }
+        }
+
+        SettingRow(
+            "YOUR COMPUTER",
+            if (peers.isEmpty()) "pair one" else peers.joinToString(", ") { it.name.removePrefix("ink music on ").lowercase() },
+            rowOpen,
+            if (peers.isEmpty()) "paired, the two keep in step on your wifi: what you've heard, your podcasts, your sign-ins, spotify canvas, what's playing"
+            else said ?: "in step on this wifi",
+        ) {
+            peers.forEach { p ->
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        BasicText(p.name.removePrefix("ink music on ").lowercase(), style = pixel(13.sp))
+                        if (p.seen > 0) BasicText("last in step " + Moment.since(p.seen), style = pixel(12.sp, Ink.mid))
+                    }
+                    Word("forget", pixel(13.sp, Ink.mid), touch = 8.dp) { Together.forget(p.id) }
                 }
             }
-            serverSaid?.takeIf { it != "signing in" }?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 6.dp)) }
-        }
-    }
-    Section("youtube music", who?.let { listOf(it.name, it.handle).filter { s -> s.isNotEmpty() }.joinToString("   ").lowercase() }
-        ?: "sign in here, or pair a computer signed in to youtube music, and it comes across", 2, opened) {
-        if (who != null) Column(Modifier.combinedClickable(remember { MutableInteractionSource() }, indication = null,
-            onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); Tube.signOut() }, onClick = {})) {
-            BasicText("your mixes, liked songs and playlists on listen; premium's 256k", style = pixel(12.sp, Ink.mid))
-            Spacer(Modifier.height(4.dp))
-            BasicText("hold signs out here", style = pixel(12.sp, Ink.mid))
-        } else {
-            Word(if (tubeSaid == "signing in") "signing in" else "sign in to youtube music >", pixel(14.sp, if (tubeSaid == "signing in") Ink.dim else Ink.ink), touch = 8.dp) {
-                if (tubeSaid == "signing in") return@Word
-                tubeSaid = "signing in"
-                scope.launch {
-                    val auth = runCatching { youtubeSignIn() }.getOrNull()
-                    if (auth != null) {
-                        Here.off { Tube.take(auth) }
-                        if (Tube.who.value == null) tubeSaid = "youtube music didn't take it. try again" else tubeSaid = null
-                    } else tubeSaid = "not signed in. try again"
+            Row(horizontalArrangement = Arrangement.spacedBy(26.dp)) {
+                if (peers.isNotEmpty()) Word(if (syncing) "keeping in step" else "in step now", pixel(14.sp, if (syncing) Ink.mid else Ink.ink), touch = 8.dp) {
+                    if (syncing) return@Word
+                    syncing = true
+                    scope.launch { Together.now(); syncing = false }
                 }
-            }
-            tubeSaid?.takeIf { it != "signing in" }?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 6.dp)) }
-        }
-    }
-    Section("your computer", if (peers.isEmpty()) "paired, the two keep in step on your wifi: what you've heard, your podcasts, your sign-ins, what's playing"
-        else said ?: "in step on this wifi", 3, opened) {
-        peers.forEach { p ->
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
-                Column(Modifier.weight(1f)) {
-                    BasicText(p.name.removePrefix("ink music on ").lowercase(), style = pixel(13.sp))
-                    if (p.seen > 0) BasicText("last in step " + Moment.since(p.seen), style = pixel(12.sp, Ink.mid))
-                }
-                Word("forget", pixel(13.sp, Ink.mid), touch = 8.dp) { Together.forget(p.id) }
+                Word("pair a computer >", pixel(14.sp, if (peers.isEmpty()) Ink.ink else Ink.mid), touch = 8.dp) { Pages.pairing = true }
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(26.dp)) {
-            if (peers.isNotEmpty()) Word(if (syncing) "keeping in step" else "in step now", pixel(14.sp, if (syncing) Ink.mid else Ink.ink), touch = 8.dp) {
-                if (syncing) return@Word
-                syncing = true
-                scope.launch { Together.now(); syncing = false }
-            }
-            Word("pair a computer >", pixel(14.sp, if (peers.isEmpty()) Ink.ink else Ink.mid), touch = 8.dp) { Pages.pairing = true }
-        }
+        RowsEnd()
     }
 }
 
 @Composable
 private fun LookPart(opened: Long) {
     val look by Looks.on.collectAsState()
+    val coverLook by PlayerLook.cover.collectAsState()
+    val marquee by PlayerLook.marquee.collectAsState()
+    val nameSize by PlayerLook.nameSize.collectAsState()
+    val fullScreen by PlayerLook.fullScreen.collectAsState()
+    val lyricsSize by PlayerLook.lyricsSize.collectAsState()
     val movingOn by Moving.on.collectAsState()
     val canvasOn by Moving.canvasOn.collectAsState()
     val artistVideo by Moving.artistVideo.collectAsState()
-    Section("behind the player", "the cover in an effect, across the whole player", 1, opened) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(22.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (l in Look.entries) Word(l.word, pixel(14.sp, if (l == look) Ink.ink else Ink.dim), touch = 8.dp) { Looks.set(l) }
+    val motionChoice by Moves.chosen.collectAsState()
+    val rowOpen = rememberOpened("BEHIND THE PLAYER")
+
+    Column(Modifier.cascade(1, opened)) {
+        SettingRow("BEHIND THE PLAYER", look.word, rowOpen, "the cover in an effect, across the whole player") {
+            Pick(Look.entries.map { it.word to (it == look) }) { i -> Looks.set(Look.entries[i]) }
         }
-    }
-    Section("moving art", "animated album sleeves on the player (from apple music motion artwork, no account needed)", 2, opened) {
-        Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-            Word("on", pixel(14.sp, if (movingOn) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(on = true) }
-            Word("off", pixel(14.sp, if (!movingOn) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(on = false) }
+        val covers = listOf<Look?>(null) + PlayerLook.coverLooks
+        SettingRow("THE COVER", coverLook?.word ?: "clear", rowOpen, "the album cover on the player") {
+            Pick(covers.map { (it?.word ?: "clear") to (it == coverLook) }) { i -> PlayerLook.setCover(covers[i]) }
         }
-    }
-    if (movingOn) {
-        Section("canvas behind player", "looping video behind the player (spotify canvas when paired, else apple music motion artwork)", 3, opened) {
-            Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                Word("on", pixel(14.sp, if (canvasOn) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(canvasOn = true) }
-                Word("off", pixel(14.sp, if (!canvasOn) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(canvasOn = false) }
-            }
+        SettingRow("MOVING COVERS", if (movingOn) "on" else "off", rowOpen, "animated album sleeves on the player and record pages (apple music motion artwork, silent)") {
+            Pick(listOf("on" to movingOn, "off" to !movingOn)) { Moving.set(on = it == 0) }
         }
-        Section("artist motion clips", "moving artist headers on artist pages", 4, opened) {
-            Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                Word("on", pixel(14.sp, if (artistVideo) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(artistVideo = true) }
-                Word("off", pixel(14.sp, if (!artistVideo) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(artistVideo = false) }
-            }
+        SettingRow("CANVAS BEHIND PLAYER", if (!movingOn) "moving art off" else if (canvasOn) "on" else "off", rowOpen,
+            "looping video behind the player (spotify canvas when paired, else apple music motion artwork)") {
+            Pick(listOf("on" to canvasOn, "off" to !canvasOn)) { Moving.set(canvasOn = it == 0, on = if (it == 0) true else movingOn) }
         }
+        SettingRow("ARTIST PAGES", if (artistVideo && movingOn) "video" else "photo", rowOpen, "their photo, or their moving clip where apple music has one") {
+            Pick(listOf("video" to artistVideo, "photo" to !artistVideo)) { Moving.set(artistVideo = it == 0, on = if (it == 0) true else movingOn) }
+        }
+        SettingRow("THE NAME", "${if (marquee) "moving" else "still"} · $nameSize", rowOpen, "the artist's name along the player's foot") {
+            Pick(listOf("moving" to marquee, "still" to !marquee)) { PlayerLook.setMarquee(it == 0) }
+            PickLabel("its size")
+            Pick(PlayerLook.SIZES.map { it to (it == nameSize) }) { PlayerLook.setNameSize(PlayerLook.SIZES[it]) }
+        }
+        SettingRow("FULL SCREEN", if (fullScreen) "on" else "off", rowOpen, "the player edge-to-edge over status and home indicator space") {
+            Pick(listOf("on" to fullScreen, "off" to !fullScreen)) { PlayerLook.setFullScreen(it == 0) }
+        }
+        SettingRow("LYRICS SIZE", lyricsSize, rowOpen, "how big the sung lines are on the player") {
+            Pick(PlayerLook.SIZES.map { it to (it == lyricsSize) }) { PlayerLook.setLyricsSize(PlayerLook.SIZES[it]) }
+        }
+        SettingRow("MOTION", motionChoice, rowOpen, "pages rising word by word, cascades, and soft blur bars") {
+            Pick(listOf(Moves.FULL, Moves.LESS).map { it to (motionChoice == it) }) { Moves.set(if (it == 0) Moves.FULL else Moves.LESS) }
+        }
+        RowsEnd()
     }
 }
 
 @Composable
 private fun SoundPart(opened: Long) {
+    val quality by SoundPrefs.quality.collectAsState()
+    val softPause by SoundPrefs.softPause.collectAsState()
     val radio by Sound.radio.collectAsState()
     val mixMode by Automix.mode.collectAsState()
     val mixRecords by Automix.records.collectAsState()
-    Section("quality", "youtube music's best aac (256k with premium, signed in); your server's songs as they are, untouched", 1, opened) {}
-    Section("transitions", "automix picks a clean mix point (avoiding vocals in timed lyrics); crossfade blends the last few seconds", 2, opened) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(22.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(Automix.OFF, Automix.CROSSFADE, Automix.AUTOMIX).forEach { m ->
-                Word(m, pixel(14.sp, if (mixMode == m) Ink.ink else Ink.dim), touch = 8.dp) { Automix.setMode(m) }
+    val mixLength by Automix.lengthSec.collectAsState()
+    val mixV1 by Automix.v1.collectAsState()
+    val mixHistory by Automix.history.collectAsState()
+    val rowOpen = rememberOpened("TRANSITIONS")
+
+    Column(Modifier.cascade(1, opened)) {
+        SettingRow(
+            "QUALITY",
+            SoundPrefs.QUALITY_WORDS.getOrElse(quality) { "original" },
+            rowOpen,
+            "your server's stream (original stays lossless/raw; high is mp3 320; data saver is mp3 128). youtube music uses its best aac (256k with premium)",
+        ) {
+            Pick(SoundPrefs.QUALITY_WORDS.mapIndexed { i, w -> w to (quality == i) }) { SoundPrefs.setQuality(it) }
+        }
+
+        SettingRow("SOFT PAUSE", if (softPause) "on" else "off", rowOpen, "a gentle fade out at pause, and fade back in at play") {
+            Pick(listOf("on" to softPause, "off" to !softPause)) { SoundPrefs.setSoftPause(it == 0) }
+        }
+
+        SettingRow("TRANSITIONS", mixMode, rowOpen, "how one song turns into the next everywhere ink music plays") {
+            Pick(listOf(Automix.OFF, Automix.CROSSFADE, Automix.AUTOMIX).map { it to (mixMode == it) }) { i ->
+                Automix.setMode(listOf(Automix.OFF, Automix.CROSSFADE, Automix.AUTOMIX)[i])
+            }
+            BasicText(
+                when (mixMode) {
+                    Automix.OFF -> "each song plays to its very end, then the next starts: records as they were made"
+                    Automix.CROSSFADE -> "the end of each song fades out under the start of the next with an equal-power curve"
+                    else -> "picks a clean mix point, protecting vocals from timed lyrics and skipping consecutive album tracks unless shuffled"
+                },
+                style = pixel(12.sp, Ink.mid),
+                modifier = Modifier.padding(top = 8.dp),
+            )
+            if (mixMode != Automix.OFF) {
+                PickLabel("a record played in order")
+                Pick(listOf("as made" to !mixRecords, "mixed too" to mixRecords)) { Automix.setRecords(it == 1) }
+
+                PickLabel("how long each blend")
+                Pick(Automix.LENGTHS.map { (if (it == 0) "as they fit" else "$it s") to (mixLength == it) }) { Automix.setLength(Automix.LENGTHS[it]) }
+
+                if (mixMode == Automix.AUTOMIX) {
+                    PickLabel("which automix")
+                    Pick(listOf("automix v1" to mixV1, "automix v2" to !mixV1)) { Automix.setV1(it == 0) }
+                    BasicText(
+                        if (mixV1) "longer blends, the two songs overlapping further, endings faded smoothly"
+                        else "vocal-protected cuts from timed lyrics, tighter endings kept clear",
+                        style = pixel(12.sp, Ink.mid),
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+
+                val lastSaid = mixHistory.lastOrNull()
+                Spacer(Modifier.height(10.dp))
+                BasicText("last: ${lastSaid ?: "nothing yet. play a few songs, then look here again"}", style = pixel(12.sp, Ink.mid))
+                var copied by remember { mutableStateOf(false) }
+                Spacer(Modifier.height(6.dp))
+                Word(if (copied) "copied" else "copy what happened", pixel(13.sp, Ink.mid), touch = 8.dp) {
+                    val text = (listOf("${deviceName()}, ink music ${appVersion()}, $mixMode, len=$mixLength, v1=$mixV1") +
+                        mixHistory.ifEmpty { listOf("nothing recorded yet") }).joinToString("\n")
+                    copyText(text)
+                    copied = true
+                }
             }
         }
-    }
-    if (mixMode == Automix.AUTOMIX) {
-        Section("within albums", "normally automix leaves consecutive songs from the same album untouched so records play as written", 3, opened) {
-            Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                Word("on", pixel(14.sp, if (mixRecords) Ink.ink else Ink.dim), touch = 8.dp) { Automix.setRecords(true) }
-                Word("off", pixel(14.sp, if (!mixRecords) Ink.ink else Ink.dim), touch = 8.dp) { Automix.setRecords(false) }
-            }
+
+        SettingRow("RADIO", if (radio) "on" else "off", rowOpen, "when the queue runs out, more like it: youtube music's radio from the last song") {
+            Pick(listOf("on" to radio, "off" to !radio)) { Sound.radio(it == 0) }
         }
-    }
-    Section("radio", "when the queue runs out, more like it: youtube music's radio from the last song", if (mixMode == Automix.AUTOMIX) 4 else 3, opened) {
-        Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-            Word("on", pixel(14.sp, if (radio) Ink.ink else Ink.dim), touch = 8.dp) { Sound.radio(true) }
-            Word("off", pixel(14.sp, if (!radio) Ink.ink else Ink.dim), touch = 8.dp) { Sound.radio(false) }
-        }
+        RowsEnd()
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ListeningPart(opened: Long) {
     val lyrics by Lyrics.on.collectAsState()
+    val privateOn by ListeningPrefs.privateOn.collectAsState()
+    val skipTalking by ListeningPrefs.skipTalking.collectAsState()
+    val blocked by Blocked.kept.collectAsState()
     val lb by ListenBrainz.account.collectAsState()
-    Section("lyrics", "the words over the player, line by line as they're sung: lrclib's, else youtube music's", 1, opened) {
-        Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-            Word("on", pixel(14.sp, if (lyrics) Ink.ink else Ink.dim), touch = 8.dp) { if (!lyrics) Lyrics.toggle() }
-            Word("off", pixel(14.sp, if (!lyrics) Ink.ink else Ink.dim), touch = 8.dp) { if (lyrics) Lyrics.toggle() }
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val rowOpen = rememberOpened()
+
+    Column(Modifier.cascade(1, opened)) {
+        SettingRow("LYRICS", if (lyrics) "on" else "off", rowOpen, "the words over the player, line by line as they're sung: better lyrics, lrclib, else youtube music") {
+            Pick(listOf("on" to lyrics, "off" to !lyrics)) { if ((it == 0) != lyrics) Lyrics.toggle() }
         }
-    }
-    Section("listenbrainz", lb?.let { "what you play goes to listenbrainz, as ${it.user.lowercase()}" }
-        ?: "connect it on your computer and it comes across: what you play here is told there too", 2, opened) {
-        if (lb != null) Word("disconnect here", pixel(14.sp, Ink.mid), touch = 8.dp) { ListenBrainz.disconnect(Here.dir) }
+
+        SettingRow(
+            "PRIVATE LISTENING",
+            if (privateOn) "on" else "off",
+            rowOpen,
+            if (privateOn) "nothing kept or told while on" else "while on, nothing you play is saved to history or sent to scrobblers",
+        ) {
+            Pick(listOf("on" to privateOn, "off" to !privateOn)) { ListeningPrefs.setPrivate(it == 0) }
+        }
+
+        SettingRow("SKIP THE TALKING", if (skipTalking) "on" else "off", rowOpen, "past the talking in music videos, where sponsorblock has it marked") {
+            Pick(listOf("on" to skipTalking, "off" to !skipTalking)) { ListeningPrefs.setSkipTalking(it == 0) }
+        }
+
+        val nb = blocked.artists.size + blocked.songs.size
+        SettingRow(
+            "BLOCKED",
+            if (nb == 0) "none" else listOfNotNull(
+                blocked.artists.size.takeIf { it > 0 }?.let { "$it ${if (it == 1) "artist" else "artists"}" },
+                blocked.songs.size.takeIf { it > 0 }?.let { "$it ${if (it == 1) "song" else "songs"}" },
+            ).joinToString(" · "),
+            rowOpen,
+            "left out of radio and search results",
+        ) {
+            var who by remember { mutableStateOf("") }
+            fun block() { if (who.isNotBlank()) { Blocked.blockArtist(who.trim()); who = "" } }
+            Row(Modifier.padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                BasicText("block an artist > ", style = pixel(13.sp, Ink.mid))
+                Box(Modifier.weight(1f)) {
+                    if (who.isEmpty()) BasicText("their name", style = pixel(13.sp, Ink.dim))
+                    BasicTextField(
+                        who,
+                        { who = it },
+                        singleLine = true,
+                        textStyle = pixel(13.sp),
+                        cursorBrush = SolidColor(Ink.ink),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { block() }),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (who.isNotBlank()) Word("block", pixel(13.sp), touch = 8.dp) { block() }
+            }
+            if (nb == 0) BasicText("nothing blocked", style = pixel(13.sp, Ink.dim))
+            blocked.artists.forEach { a ->
+                Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    BasicText(a.lowercase(), style = pixel(13.sp), modifier = Modifier.weight(1f, fill = false).padding(end = 20.dp))
+                    Word("unblock", pixel(12.sp, Ink.mid), touch = 8.dp) { Blocked.unblockArtist(a) }
+                }
+            }
+            blocked.songs.forEach { b ->
+                Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    BasicText("${b.title.lowercase()} · ${b.artist.lowercase()}", style = pixel(13.sp), modifier = Modifier.weight(1f, fill = false).padding(end = 20.dp))
+                    Word("unblock", pixel(12.sp, Ink.mid), touch = 8.dp) { Blocked.unblockSong(b) }
+                }
+            }
+        }
+
+        val lbAcc = lb
+        SettingRow(
+            "LISTENBRAINZ",
+            lbAcc?.user?.lowercase() ?: "connect",
+            rowOpen,
+            if (lbAcc == null) "what you play, kept as your listening history on listenbrainz.org; or synced from your computer" else null,
+        ) {
+            if (lbAcc == null) {
+                var token by remember { mutableStateOf("") }
+                var trying by remember { mutableStateOf(false) }
+                var said by remember { mutableStateOf<String?>(null) }
+                Word("listenbrainz.org/settings", pixel(13.sp, Ink.mid), touch = 8.dp) { openLink("https://listenbrainz.org/settings/") }
+                Spacer(Modifier.height(12.dp))
+                Field("user token", token, { token = it }, secret = true)
+                said?.let { BasicText(it, style = pixel(12.sp, Ink.ink), modifier = Modifier.padding(bottom = 8.dp)) }
+                Word(if (trying) "connecting" else "connect >", pixel(14.sp, if (trying || token.isBlank()) Ink.mid else Ink.ink), touch = 8.dp) {
+                    if (trying || token.isBlank()) return@Word
+                    trying = true; said = null
+                    scope.launch {
+                        said = when (ListenBrainz.connect(Here.dir, token)) {
+                            ListenBrainz.Connect.OK -> { token = ""; null }
+                            ListenBrainz.Connect.WRONG -> "listenbrainz didn't know that token"
+                            ListenBrainz.Connect.UNREACHABLE -> "couldn't reach listenbrainz. try again in a moment"
+                        }
+                        trying = false
+                    }
+                }
+            } else {
+                Column(
+                    Modifier.combinedClickable(
+                        remember { MutableInteractionSource() },
+                        indication = null,
+                        onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); ListenBrainz.disconnect(Here.dir) },
+                        onClick = {},
+                    ),
+                ) {
+                    BasicText(lbAcc.user.lowercase(), style = pixel(13.sp))
+                    BasicText("every song you play, but radio", style = pixel(12.sp, Ink.mid))
+                    Spacer(Modifier.height(6.dp))
+                    Word("disconnect here", pixel(13.sp, Ink.mid), touch = 8.dp) { ListenBrainz.disconnect(Here.dir) }
+                }
+            }
+        }
+        RowsEnd()
     }
 }
 
 @Composable
 private fun AboutPart(opened: Long) {
     Column(Modifier.cascade(1, opened)) {
-        BasicText("WHAT LEAVES THE IPHONE", style = headline(20.sp))
+        BasicText("WHAT LEAVES THIS DEVICE", style = headline(20.sp))
         Spacer(Modifier.height(6.dp))
         BasicText(
-            "nothing of yours, to anyone but your own server and your computer. a song's artist and title go to lrclib for its lyrics " +
-                "(and to youtube music when lrclib has none); what you search for goes to youtube music (and, signed in there, your sign-in, " +
-                "to read your library, and the youtube songs you play, for your history there); with listenbrainz connected, what you play goes there. " +
-                "the critics' picks come from their own feeds, podcasts from theirs. no accounts of ours, no tracking, no ads.",
+            "nothing of yours, to anyone but your own server and your computer. a song's artist and title go to lrclib and better lyrics for its words " +
+                "(and to youtube music when none are found); what you search for goes to youtube music (and, signed in there, your sign-in, " +
+                "to read your library, and the youtube songs you play, for your history there); with moving art on, the record or artist playing goes to apple music " +
+                "for its motion clip (or to spotify when paired for canvas); with skip the talking on, the first four characters of a scrambled youtube video id go to sponsorblock; " +
+                "with listenbrainz connected, what you play goes there. the critics' picks come from their own feeds, podcasts from theirs. no accounts of ours, no tracking, no ads.",
             style = pixel(12.sp, Ink.mid),
         )
         Spacer(Modifier.height(26.dp))
@@ -326,38 +680,43 @@ fun Pairing(onClose: () -> Unit) {
         val stop = browse(Handover.SERVICE) { n, at -> if (found.none { it.first == n }) found += n to at }
         onDispose { stop() }
     }
-    Box(Modifier.fillMaxSize().background(Ink.black).windowInsetsPadding(WindowInsets.safeDrawing).verticalScroll(rememberScrollState()),
-        contentAlignment = Alignment.TopCenter) {
-    Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 40.dp)) {
-        Word("back", pixel(14.sp, Ink.mid)) { onClose() }
-        BasicText("PAIR A COMPUTER", style = headline(40.sp), modifier = Modifier.padding(top = 10.dp))
-        BasicText("on the computer: ink music, settings, your phone, pair your phone. it shows a code, and on the same wifi it's listed here",
-            style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 8.dp, bottom = 20.dp))
-        val p = picked
-        if (p == null) {
-            if (found.isEmpty()) BasicText("looking on this wifi", style = pixel(13.sp, Ink.mid))
-            found.forEach { c -> Word(c.first.removePrefix("ink music on ").uppercase(), headline(28.sp)) { picked = c; said = null } }
-            Spacer(Modifier.height(28.dp))
-            Field("or its address, under the code", typed, { typed = it.trim() }, type = KeyboardType.Uri)
-            Word("NEXT", headline(28.sp, if (':' in typed) Ink.ink else Ink.mid)) {
-                if (':' in typed) { picked = typed.substringBeforeLast(':') to typed; said = null }
-            }
-        } else {
-            BasicText(p.first.removePrefix("ink music on ").uppercase(), style = headline(28.sp))
-            Spacer(Modifier.height(14.dp))
-            Field("the code on its screen", code, { code = it.filter(Char::isDigit).take(6) }, type = KeyboardType.Number)
-            Word(if (sending) "PAIRING" else "PAIR", headline(40.sp, if (sending || code.length < 6) Ink.mid else Ink.ink)) {
-                if (sending || code.length < 6) return@Word
-                sending = true; said = null
-                scope.launch {
-                    val r = Together.pair(p.first, p.second, code)
-                    said = r; sending = false
-                    if (r.startsWith("paired")) onClose()
+    Box(
+        Modifier.fillMaxSize().background(Ink.black).windowInsetsPadding(WindowInsets.safeDrawing).verticalScroll(rememberScrollState()),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 40.dp)) {
+            Word("back", pixel(14.sp, Ink.mid)) { onClose() }
+            BasicText("PAIR A COMPUTER", style = headline(40.sp), modifier = Modifier.padding(top = 10.dp))
+            BasicText(
+                "on the computer: ink music, settings, your phone, pair your phone. it shows a code, and on the same wifi it's listed here",
+                style = pixel(12.sp, Ink.mid),
+                modifier = Modifier.padding(top = 8.dp, bottom = 20.dp),
+            )
+            val p = picked
+            if (p == null) {
+                if (found.isEmpty()) BasicText("looking on this wifi", style = pixel(13.sp, Ink.mid))
+                found.forEach { c -> Word(c.first.removePrefix("ink music on ").uppercase(), headline(28.sp)) { picked = c; said = null } }
+                Spacer(Modifier.height(28.dp))
+                Field("or its address, under the code", typed, { typed = it.trim() }, type = KeyboardType.Uri)
+                Word("NEXT", headline(28.sp, if (':' in typed) Ink.ink else Ink.mid)) {
+                    if (':' in typed) { picked = typed.substringBeforeLast(':') to typed; said = null }
                 }
+            } else {
+                BasicText(p.first.removePrefix("ink music on ").uppercase(), style = headline(28.sp))
+                Spacer(Modifier.height(14.dp))
+                Field("the code on its screen", code, { code = it.filter(Char::isDigit).take(6) }, type = KeyboardType.Number)
+                Word(if (sending) "PAIRING" else "PAIR", headline(40.sp, if (sending || code.length < 6) Ink.mid else Ink.ink)) {
+                    if (sending || code.length < 6) return@Word
+                    sending = true; said = null
+                    scope.launch {
+                        val r = Together.pair(p.first, p.second, code)
+                        said = r; sending = false
+                        if (r.startsWith("paired")) onClose()
+                    }
+                }
+                Word("another computer", pixel(13.sp, Ink.mid)) { picked = null; code = ""; said = null }
             }
-            Word("another computer", pixel(13.sp, Ink.mid)) { picked = null; code = ""; said = null }
+            said?.let { BasicText(it, style = pixel(13.sp), modifier = Modifier.padding(top = 14.dp)) }
         }
-        said?.let { BasicText(it, style = pixel(13.sp), modifier = Modifier.padding(top = 14.dp)) }
-    }
     }
 }

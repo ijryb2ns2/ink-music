@@ -146,12 +146,19 @@ fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
                             style = pixel(12.sp, Ink.mid),
                         )
                         Spacer(Modifier.height(16.dp))
-                        if (playable.isNotEmpty()) Row {
-                            Word("play", pixel(14.sp), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(playable, 0) }
-                            Word("shuffle", pixel(14.sp, Ink.mid), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(playable.shuffled(), 0) }
-                            // radio: the first, then more like it as it plays
-                            Word("radio", pixel(14.sp, Ink.mid), Modifier.padding(end = 26.dp), touch = 8.dp) {
-                                Sound.radio(true); Sound.play(listOf(playable.first()), 0)
+                        val blockedState by Blocked.kept.collectAsState()
+                        val isBlocked = remember(blockedState, artistName) { blockedState.artists.any { Search.fold(it) == Search.fold(artistName) } }
+                        if (playable.isNotEmpty() || isBlocked) Row {
+                            if (playable.isNotEmpty()) {
+                                Word("play", pixel(14.sp), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(playable, 0) }
+                                Word("shuffle", pixel(14.sp, Ink.mid), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(playable.shuffled(), 0) }
+                                // radio: the first, then more like it as it plays
+                                Word("radio", pixel(14.sp, Ink.mid), Modifier.padding(end = 26.dp), touch = 8.dp) {
+                                    Sound.radio(true); Sound.play(listOf(playable.first()), 0)
+                                }
+                            }
+                            Word(if (isBlocked) "blocked" else "block", pixel(14.sp, if (isBlocked) Ink.ink else Ink.dim), touch = 8.dp) {
+                                if (isBlocked) Blocked.unblockArtist(artistName) else Blocked.blockArtist(artistName)
                             }
                         }
                         Spacer(Modifier.height(10.dp))

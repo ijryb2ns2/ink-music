@@ -151,6 +151,9 @@ fun Player(n: Now, onClose: () -> Unit) {
         val sing by Lyrics.on.collectAsState()
         val lines = rememberLines(n.song, sing)
         val lyric = rememberLyric(n, lines)
+        val fullScreen by PlayerLook.fullScreen.collectAsState()
+        val marqueeOn by PlayerLook.marquee.collectAsState()
+        val nameSize by PlayerLook.nameSize.collectAsState()
         val mixing by Automix.mixing.collectAsState()
         val mixMode by Automix.mode.collectAsState()
         val mixThrough by produceState<Float?>(null, mixing, n.playing) {
@@ -163,7 +166,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                 delay(33)
             }
         }
-        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars)) {
+        Column(Modifier.fillMaxSize().then(if (fullScreen) Modifier.padding(top = 10.dp) else Modifier.windowInsetsPadding(WindowInsets.statusBars))) {
             Fit(least = 12f / 13) {
                 Centred(
                     start = { Word(if (n.count > 1) "${n.index + 1} of ${n.count}" else "queue", pixel(SMALL, SAID), touch = 10.dp) { queueUp = true } },
@@ -266,7 +269,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                 if (m != null && through != null) MixBar(m, n.song, through, accent)
             }
             // the controls on black, so their small words read over any look
-            Column(Modifier.fillMaxWidth().background(Ink.black).windowInsetsPadding(WindowInsets.navigationBars).padding(top = 6.dp),
+            Column(Modifier.fillMaxWidth().background(Ink.black).then(if (fullScreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars)).padding(top = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Row(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically) {
@@ -291,10 +294,18 @@ fun Player(n: Now, onClose: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                // the artist's name, big
                 // the artist's name, big, a way to their page too
-                Marquee(n.song.artist, n.playing, Modifier.fillMaxWidth()
-                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(n.song) }), size = 120.sp)
+                val artistSp = when (nameSize) { "small" -> 88.sp; "large" -> 152.sp; else -> 120.sp }
+                if (marqueeOn) Marquee(n.song.artist, n.playing, Modifier.fillMaxWidth()
+                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(n.song) }), size = artistSp)
+                else BasicText(
+                    n.song.artist.uppercase(),
+                    style = headline(artistSp * 0.45f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(n.song) }),
+                )
             }
         }
         AnimatedVisibility(
@@ -490,6 +501,14 @@ private fun SongWords(t: Now) {
 @Composable
 private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing? = null, mixThrough: Float? = null) {
     val c = rememberCover(t.song.cover, 1200)
+    val coverLook by PlayerLook.cover.collectAsState()
+    val density = LocalDensity.current.density
+    val pxSide = side.value * density
+    val styledCover by produceState<Pair<androidx.compose.ui.graphics.ImageBitmap, Boolean>?>(null, c, coverLook, pxSide) {
+        val art = c ?: return@produceState
+        val lk = coverLook ?: run { value = null; return@produceState }
+        value = Here.off { Looks.draw(art.image, lk, art.accent, pxSide, density) }?.let { it to lk.crisp }
+    }
     val late by produceState(false, t.song.albumId) { delay(1_500); value = true }
     val activeMix = mixing?.takeIf { it.intoId == t.song.id }
     val through = if (activeMix != null) mixThrough else null
@@ -507,6 +526,10 @@ private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing?
         }
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = inAlpha; scaleX = inScale; scaleY = inScale }) {
             if (t.song.kind == "station" && t.song.cover == null) StationCover(t.song, Modifier.fillMaxSize(), moving = t.playing)
+            else if (styledCover != null) {
+                val (img, crisp) = styledCover!!
+                Image(img, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = if (crisp) FilterQuality.None else FilterQuality.Low)
+            }
             else if (c != null) Image(c.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = FilterQuality.Low)
             else if (late || t.song.cover == null) NameCover(t.song.album.ifEmpty { t.song.title }, side)
             if (t.song.kind != "station") MovingCover(t.song.artist, t.song.album, t.song.title, t.playing, Modifier.fillMaxSize())
@@ -739,6 +762,8 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier) {
         if (!scroll.isScrollInProgress) touched = 0L
     }
     val drag = androidx.compose.foundation.gestures.rememberDraggableState { d -> touched = nowMs(); scroll.dispatchRawDelta(-d) }
+    val lyricsSize by PlayerLook.lyricsSize.collectAsState()
+    val sizeMul = when (lyricsSize) { "small" -> 0.82f; "large" -> 1.18f; else -> 1.0f }
     BoxWithConstraints(
         modifier.clipToBounds().feather({ if (touched != 0L || (untimed && scroll.value > 0)) 1f else 0f }, { 1f })
             .draggable(drag, androidx.compose.foundation.gestures.Orientation.Vertical, onDragStopped = { v ->
@@ -746,7 +771,7 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier) {
                 scope.launch { scroll.animateScrollBy(-v * .25f, tween(Motion.ENTER * 3, easing = Motion.expo)) }
             }),
     ) {
-        val k = minOf(maxHeight / 330.dp, maxWidth / 380.dp).coerceIn(.6f, 1.15f)
+        val k = minOf(maxHeight / 330.dp, maxWidth / 380.dp).coerceIn(.6f, 1.15f) * sizeMul
         val lines = l.lines
         androidx.compose.animation.Crossfade(untimed || touched != 0L, animationSpec = tween(Motion.ENTER, easing = Motion.expo), label = "all") { all ->
             if (all) {

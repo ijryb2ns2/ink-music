@@ -118,6 +118,7 @@ fun PageOver(onClose: () -> Unit, content: @Composable (Dp) -> Unit) {
 /** A page's rows arriving in turn as it opens (ink's [arrive]: up and in, 50 ms apart, the first eight). */
 @Composable
 fun Modifier.cascade(i: Int, opened: Long): Modifier {
+    if (Moves.less.value) return this
     val now = remember { nowMs() }
     if (now - opened > 600) return this
     return this.arrive(i.coerceAtMost(8), Unit)

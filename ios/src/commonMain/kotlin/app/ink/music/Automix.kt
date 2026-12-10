@@ -5,12 +5,13 @@ import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Transitions on the iPhone (2026-12-10): crossfade and automix (two players blending equal-power, with vocal
- * protection from timed lyrics in automix), and the blend state shown in the player and mini player.
+ * protection from timed lyrics in automix), blend duration, v1/v2 style, and transition log shown in Settings.
  */
 object Automix {
     const val OFF = "off"
     const val CROSSFADE = "crossfade"
     const val AUTOMIX = "automix"
+    val LENGTHS = listOf(0, 3, 5, 8, 12)
 
     data class Mixing(
         val fromId: String,
@@ -35,11 +36,26 @@ object Automix {
     private val _records = MutableStateFlow(Store.get("transitions.records") == "1")
     val records: StateFlow<Boolean> = _records
 
+    private val _lengthSec = MutableStateFlow(Store.get("transitions.length")?.toIntOrNull()?.takeIf { it in LENGTHS } ?: 0)
+    val lengthSec: StateFlow<Int> = _lengthSec
+
+    private val _v1 = MutableStateFlow(Store.get("transitions.v1") == "1")
+    val v1: StateFlow<Boolean> = _v1
+
     private val _mixing = MutableStateFlow<Mixing?>(null)
     val mixing: StateFlow<Mixing?> = _mixing
 
     private val _point = MutableStateFlow<MixPoint?>(null)
     val point: StateFlow<MixPoint?> = _point
+
+    private val _history = MutableStateFlow<List<String>>(emptyList())
+    val history: StateFlow<List<String>> = _history
+
+    fun said(): String? = _history.value.lastOrNull()
+
+    fun record(line: String) {
+        _history.value = (_history.value + line).takeLast(12)
+    }
 
     fun setMode(m: String) {
         if (m !in listOf(OFF, CROSSFADE, AUTOMIX)) return
@@ -61,6 +77,17 @@ object Automix {
         Store.set("transitions.records", if (on) "1" else "0")
     }
 
+    fun setLength(sec: Int) {
+        val v = if (sec in LENGTHS) sec else 0
+        _lengthSec.value = v
+        Store.set("transitions.length", v.toString())
+    }
+
+    fun setV1(on: Boolean) {
+        _v1.value = on
+        Store.set("transitions.v1", if (on) "1" else "0")
+    }
+
     fun plan(cur: Song, next: Song?, duration: Long, shuffled: Boolean, repeating: Int, lyrics: List<Line>? = null): MixPoint? {
         val m = _mode.value
         if (m == OFF || repeating == Now.REPEAT_ONE || next == null || duration < 20_000L) {
@@ -76,9 +103,16 @@ object Automix {
             _point.value = null
             return null
         }
-        var fadeMs = minOf(if (m == AUTOMIX) 7_000L else 4_500L, duration / 3)
+        val chosenSec = _lengthSec.value
+        val baseMs = when {
+            chosenSec > 0 -> chosenSec * 1000L
+            m == AUTOMIX && _v1.value -> 9_000L
+            m == AUTOMIX -> 7_000L
+            else -> 4_500L
+        }
+        var fadeMs = minOf(baseMs, duration / 3)
         var cutMs = duration - fadeMs
-        if (m == AUTOMIX && !lyrics.isNullOrEmpty() && lyrics.first().at >= 0) {
+        if (m == AUTOMIX && !_v1.value && !lyrics.isNullOrEmpty() && lyrics.first().at >= 0) {
             val lastSung = lyrics.lastOrNull { it.at in (duration - 25_000L) until (duration - 1_500L) && it.words.isNotBlank() }
             if (lastSung != null) {
                 val safeCut = (lastSung.at + 3_200L).coerceIn(duration - 12_000L, duration - 2_500L)
@@ -96,6 +130,7 @@ object Automix {
     fun beginFade(from: Song, into: Song, lengthMs: Long) {
         _point.value = null
         _mixing.value = Mixing(from.id, from.cover, from.title, from.album, into.id, nowMs(), lengthMs, _mode.value)
+        record("${from.title.lowercase()} -> ${into.title.lowercase()} · ${_mode.value} ${(lengthMs / 100) / 10.0}s")
     }
 
     fun clearFade() { _mixing.value = null }

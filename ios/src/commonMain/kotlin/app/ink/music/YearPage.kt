@@ -256,7 +256,7 @@ private fun YearSummaryView(y: YearStats, onOpenHistory: () -> Unit) {
     val d = today()
     val startOfYear = LocalDate(y.year, 1, 1).toEpochDays()
     val endOfYear = LocalDate(y.year + 1, 1, 1).toEpochDays()
-    val totalDays = (endOfYear - startOfYear).coerceAtLeast(365)
+    val totalDays = (endOfYear - startOfYear).toInt().coerceAtLeast(365)
     val dayOfYear = (d.toEpochDays() - startOfYear).toInt().coerceIn(0, totalDays)
     val gone = dayOfYear.toFloat() / totalDays.toFloat()
     val topSong = y.records.firstOrNull()?.first

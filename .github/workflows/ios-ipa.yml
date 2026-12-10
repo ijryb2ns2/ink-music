@@ -37,8 +37,8 @@ concurrency:
 jobs:
   ipa:
     name: Build the ipa (macOS, unsigned)
-    # macos-15 pinned (2026-12-02): macos-latest rides whichever image is new and scarce; the settled pool takes jobs
-    runs-on: macos-15
+    # macos-15-intel avoids the congested macOS arm64 runner pool while still cross-compiling iosArm64
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4

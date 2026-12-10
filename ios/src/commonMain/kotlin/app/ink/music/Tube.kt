@@ -54,8 +54,15 @@ object Tube {
         who.value = null; library.value = null
     }
 
-    /** Your YouTube Music, read once a run (and after a sign-in): your mixes, your playlists, your liked songs, your history, your home. */
-    data class Library(val mixes: List<Album>, val lists: List<Album>, val liked: List<Song>, val history: List<Song>, val home: List<Pair<String, List<Album>>>)
+    /** Your YouTube Music, read once a run (and after a sign-in): your mixes, your playlists, your liked songs, your history, your home, your saved albums. */
+    data class Library(
+        val mixes: List<Album>,
+        val lists: List<Album>,
+        val liked: List<Song>,
+        val history: List<Song>,
+        val home: List<Pair<String, List<Album>>>,
+        val albums: List<Album> = emptyList(),
+    )
     val library = kotlinx.coroutines.flow.MutableStateFlow<Library?>(null)
     val history = kotlinx.coroutines.flow.MutableStateFlow<List<Song>>(emptyList())
     val albumUpgrades = kotlinx.coroutines.flow.MutableStateFlow(0)
@@ -219,6 +226,8 @@ object Tube {
         Loved.liked(liked)
         val shelves = home.filter { s -> s.items.any { it.kind == InnerTube.Kind.RECORD } }
             .map { s -> s.title to s.items.filter { it.kind == InnerTube.Kind.RECORD }.map(::record) }.filter { it.second.isNotEmpty() }
+        val savedAlbums = runCatching { t.items("FEmusic_liked_albums", 200) }.getOrDefault(emptyList())
+            .filter { it.kind == InnerTube.Kind.RECORD }.map(::record)
         upgradeSongs(hist + liked)
         val vidRecords = shelves.flatMap { it.second }.filter { "i.ytimg.com" in it.cover.orEmpty() }
         if (vidRecords.isNotEmpty() && SoundPrefs.preferAlbumVersion.value) {
@@ -235,7 +244,22 @@ object Tube {
                 }
             }
         }
-        return Library(mixes, lists, liked, hist, shelves).also { library.value = it }
+        return Library(mixes, lists, liked, hist, shelves, savedAlbums).also { library.value = it }
+    }
+
+    fun isAlbumSaved(albumId: String): Boolean = library.value?.albums?.any { it.id == albumId } == true
+
+    fun saveAlbum(album: Album, on: Boolean): Boolean {
+        if (who.value == null || !album.id.startsWith("MPREb")) return false
+        val playlistId = runCatching { api.albumPlaylist(album.id) }.getOrNull() ?: return false
+        val ok = runCatching { api.save(playlistId, on) }.getOrDefault(false)
+        if (!ok) return false
+        library.value = library.value?.let { lib ->
+            val next = if (on) (listOf(album) + lib.albums.filterNot { it.id == album.id })
+            else lib.albums.filterNot { it.id == album.id }
+            lib.copy(albums = next)
+        }
+        return true
     }
 
     /** A playlist or a mix as a record-shaped thing: its id, its name, whose, its picture. */

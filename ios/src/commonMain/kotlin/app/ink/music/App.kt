@@ -162,15 +162,33 @@ fun Cover(id: String?, size: Int, name: String, modifier: Modifier) {
     }
 }
 
-/** Every record on your server, newest or a to z. */
+/** Every saved record on your server and YouTube Music, newest or a to z. */
 @Composable
 fun RecordsPlace(top: androidx.compose.ui.unit.Dp, foot: androidx.compose.ui.unit.Dp) {
     val account by Server.account.collectAsState()
+    val who by Tube.who.collectAsState()
+    val tubeLib by Tube.library.collectAsState()
+    val justYours by PlaceFilter.justYours.collectAsState()
     var order by remember { mutableStateOf("newest") }
-    val albums by produceState<List<Album>?>(null, order, account) {
+    LaunchedEffect(who, justYours) {
+        if (who != null && !justYours && Tube.library.value == null) Here.off { Tube.readLibrary() }
+    }
+    val serverAlbums by produceState<List<Album>?>(null, order, account) {
         value = if (account == null) emptyList()
         else runCatching { Server.albums(if (order == "newest") "newest" else "alphabeticalByName") }.getOrDefault(emptyList())
     }
+    val tubeAlbums = remember(tubeLib, order, who, justYours) {
+        if (who == null || justYours) emptyList()
+        else {
+            val raw = tubeLib?.albums.orEmpty()
+            if (order == "a to z") raw.sortedBy { it.title.lowercase() } else raw
+        }
+    }
+    val combined = remember(serverAlbums, tubeAlbums, order) {
+        val list = serverAlbums.orEmpty() + tubeAlbums
+        if (order == "a to z") list.sortedBy { it.title.lowercase() } else list
+    }
+    val loading = (account != null && serverAlbums == null) || (who != null && !justYours && tubeLib == null)
     LazyVerticalGrid(GridCells.Adaptive(160.dp), Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top, bottom = foot),
         horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
@@ -179,12 +197,17 @@ fun RecordsPlace(top: androidx.compose.ui.unit.Dp, foot: androidx.compose.ui.uni
                 Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
                     for (o in listOf("newest", "a to z")) Word(o, pixel(14.sp, if (order == o) Ink.ink else Ink.dim)) { order = o }
                 }
-                if (account == null) BasicText("no server signed in — add one in settings, or find on youtube music", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
-                else if (albums == null) BasicText("reading your server", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
-                else if (albums!!.isEmpty()) BasicText("nothing came back from your server", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
+                when {
+                    account == null && (who == null || justYours) ->
+                        BasicText("no server or youtube music signed in — add one in settings", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
+                    loading && combined.isEmpty() ->
+                        BasicText("reading your albums", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
+                    combined.isEmpty() ->
+                        BasicText("no saved albums yet — open any album and tap save to library", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
+                }
             }
         }
-        items(albums.orEmpty(), key = { it.id }) { a -> RecordTile(a, Modifier.fillMaxWidth()) }
+        items(combined, key = { it.id }) { a -> RecordTile(a, Modifier.fillMaxWidth()) }
     }
 }
 

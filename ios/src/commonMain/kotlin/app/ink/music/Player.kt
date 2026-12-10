@@ -86,6 +86,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Offset
@@ -841,8 +842,8 @@ private fun Song(
                 FadeText(t.song.artist.lowercase(), pixel(SMALL, SAID), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(t.song) }))
             }
-        } else Column {
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
+        } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 val side = minOf(maxWidth, 420.dp, room)
                 Sleeve(t, side, Modifier.clickwheel({ live }, scrub, onBack, onNext), mixing, mixThrough)
             }
@@ -870,7 +871,18 @@ private fun SongWords(t: Now) {
                     .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(t.song) }))
                 if (t.song.album.isNotBlank() && t.song.kind != "episode") {
                     Spacer(Modifier.width(14.dp))
-                    FadeText(t.song.album.lowercase(), pixel(SMALL, SAID), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    FadeText(
+                        t.song.album.lowercase(),
+                        pixel(SMALL, SAID),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false).then(
+                            if (t.song.albumId.isNotBlank()) Modifier.clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                                Pages.player = false
+                                Pages.open(Page.Record(Album(t.song.albumId, t.song.album, t.song.artist, t.song.cover, 0, youtube = t.song.kind == "youtube")))
+                            }) else Modifier,
+                        ),
+                    )
                 }
             }
         }
@@ -943,7 +955,8 @@ private fun Backdrop(cover: Art?, n: Now) {
         drawn?.let { (img, shape) ->
             val fade = remember(img) { Animatable(0f) }
             LaunchedEffect(img) { fade.animateTo(shape.alpha, tween(600)) }
-            Image(img, null, Modifier.fillMaxSize().graphicsLayer { alpha = fade.value * dimStatic }, contentScale = ContentScale.Crop,
+            Image(img, null, Modifier.fillMaxSize().graphicsLayer { alpha = fade.value * dimStatic },
+                alignment = BiasAlignment(0f, -0.45f), contentScale = ContentScale.Crop,
                 filterQuality = if (shape.crisp) FilterQuality.None else FilterQuality.Low)
         }
         if ((canvasOn || look != Look.PLAIN) && n.song.kind != "station") {

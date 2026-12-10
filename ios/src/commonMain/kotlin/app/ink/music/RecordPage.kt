@@ -149,6 +149,12 @@ fun Record(a: Album, onClose: () -> Unit) {
     }
     val yours = remember(mine) { mine.orEmpty().map { it.id }.toSet() }
     val now by Sound.now.collectAsState()
+    val tubeLib by Tube.library.collectAsState()
+    val who by Tube.who.collectAsState()
+    val scope = rememberCoroutineScope()
+    val canSaveAlbum = a.youtube && a.id.startsWith("MPREb") && who != null
+    val savedAlbum = remember(tubeLib, a.id) { Tube.isAlbumSaved(a.id) }
+    var savingAlbum by remember { mutableStateOf(false) }
     PageOver(onClose) { top ->
         LazyColumn(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top + 14.dp, bottom = (if (now != null) 120.dp else 30.dp) + 24.dp)) {
@@ -172,9 +178,25 @@ fun Record(a: Album, onClose: () -> Unit) {
                                 style = pixel(12.sp, Ink.mid),
                             )
                             Spacer(Modifier.height(16.dp))
-                            if (whole.isNotEmpty()) Row {
-                                Word("play", pixel(14.sp), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(whole, 0) }
-                                Word("shuffle", pixel(14.sp, Ink.mid), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(whole.shuffled(), 0) }
+                            if (whole.isNotEmpty() || canSaveAlbum) Row {
+                                if (whole.isNotEmpty()) {
+                                    Word("play", pixel(14.sp), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(whole, 0) }
+                                    Word("shuffle", pixel(14.sp, Ink.mid), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(whole.shuffled(), 0) }
+                                }
+                                if (canSaveAlbum) {
+                                    Word(
+                                        if (savingAlbum) "saving" else if (savedAlbum) "saved" else "save to library",
+                                        pixel(14.sp, if (savedAlbum) Ink.ink else Ink.mid),
+                                        touch = 8.dp,
+                                    ) {
+                                        if (savingAlbum) return@Word
+                                        savingAlbum = true
+                                        scope.launch {
+                                            Here.off { Tube.saveAlbum(a, !savedAlbum) }
+                                            savingAlbum = false
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

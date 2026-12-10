@@ -12,6 +12,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.UIKitView
+import kotlinx.cinterop.useContents
 import kotlinx.coroutines.delay
 import platform.AVFoundation.AVLayerVideoGravityResizeAspectFill
 import platform.AVFoundation.AVPlayer
@@ -23,9 +24,12 @@ import platform.AVFoundation.currentItem
 import platform.AVFoundation.muted
 import platform.AVFoundation.pause
 import platform.AVFoundation.play
+import platform.AVFoundation.presentationSize
 import platform.AVFoundation.preventsDisplaySleepDuringVideoPlayback
 import platform.AVFoundation.replaceCurrentItemWithPlayerItem
 import platform.AVFoundation.seekToTime
+import platform.CoreGraphics.CGRectGetHeight
+import platform.CoreGraphics.CGRectGetWidth
 import platform.CoreGraphics.CGRectMake
 import platform.CoreMedia.CMTimeMakeWithSeconds
 import platform.Foundation.NSNotificationCenter
@@ -35,7 +39,7 @@ import platform.QuartzCore.CATransaction
 import platform.UIKit.UIColor
 import platform.UIKit.UIView
 
-private class LoopView(val playerLayer: AVPlayerLayer) : UIView(frame = CGRectMake(0.0, 0.0, 0.0, 0.0)) {
+private class LoopView(val player: AVPlayer, val playerLayer: AVPlayerLayer) : UIView(frame = CGRectMake(0.0, 0.0, 0.0, 0.0)) {
     init {
         backgroundColor = UIColor.clearColor
         userInteractionEnabled = false
@@ -45,9 +49,23 @@ private class LoopView(val playerLayer: AVPlayerLayer) : UIView(frame = CGRectMa
 
     override fun layoutSubviews() {
         super.layoutSubviews()
+        val bw = CGRectGetWidth(bounds)
+        val bh = CGRectGetHeight(bounds)
+        val (vw, vh) = player.currentItem?.presentationSize?.useContents { width to height } ?: (0.0 to 0.0)
+        val target = if (bw > 0.0 && bh > 0.0 && vw > 0.0 && vh > 0.0) {
+            val scale = maxOf(bw / vw, bh / vh)
+            val rw = vw * scale
+            val rh = vh * scale
+            val x = (bw - rw) / 2.0
+            // Bias vertical crop upward (18% top / 82% bottom) so portraits/heads aren't sliced off
+            val y = (bh - rh) * 0.18
+            CGRectMake(x, y, rw, rh)
+        } else {
+            bounds
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        playerLayer.frame = bounds
+        playerLayer.frame = target
         CATransaction.commit()
     }
 }
@@ -85,13 +103,16 @@ actual fun VideoLoop(url: String, playing: Boolean, alpha: Float, modifier: Modi
             }
             val layer = AVPlayerLayer.playerLayerWithPlayer(player)
             layer.videoGravity = AVLayerVideoGravityResizeAspectFill
-            LoopHolder(player, layer, LoopView(layer), endObserver)
+            LoopHolder(player, layer, LoopView(player, layer), endObserver)
         } ?: return@key
 
         var fired by remember(url) { mutableStateOf(false) }
         LaunchedEffect(url) {
             while (!holder.layer.readyForDisplay) delay(50)
+            holder.view.setNeedsLayout()
             if (!fired) { fired = true; readyCallback() }
+            delay(250)
+            holder.view.setNeedsLayout()
         }
 
         UIKitView(

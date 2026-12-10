@@ -3,12 +3,16 @@ package app.ink.music
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -96,13 +100,24 @@ fun InkPlace(top: Dp, foot: Dp) {
         }
         day?.let { p ->
             item(key = "day") {
-                Column(Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null) { open(p) }) {
-                    PickCover(p, 900, Modifier.fillMaxWidth().aspectRatio(1f))
-                    BasicText("record of the day", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 12.dp))
-                    BasicText(p.title.uppercase(), style = headline(34.sp), modifier = Modifier.padding(top = 2.dp))
-                    BasicText("${p.artist}   ${Curation.namedBy(p, all).joinToString(", ")}".lowercase(), style = pixel(13.sp, Ink.mid))
-                    if (p.said.isNotEmpty()) BasicText(p.said, style = pixel(12.sp, Ink.mid), maxLines = 4, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
-                    said?.takeIf { it.first == Curation.key(p) }?.let { BasicText(it.second, style = pixel(12.sp), modifier = Modifier.padding(top = 6.dp)) }
+                BoxWithConstraints(Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null) { open(p) }) {
+                    val info = @Composable {
+                        Column {
+                            BasicText("record of the day", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = if (maxWidth >= 600.dp) 0.dp else 12.dp))
+                            BasicText(p.title.uppercase(), style = headline(34.sp), modifier = Modifier.padding(top = 2.dp))
+                            BasicText("${p.artist}   ${Curation.namedBy(p, all).joinToString(", ")}".lowercase(), style = pixel(13.sp, Ink.mid))
+                            if (p.said.isNotEmpty()) BasicText(p.said, style = pixel(12.sp, Ink.mid), maxLines = if (maxWidth >= 600.dp) 8 else 4, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
+                            said?.takeIf { it.first == Curation.key(p) }?.let { BasicText(it.second, style = pixel(12.sp), modifier = Modifier.padding(top = 6.dp)) }
+                        }
+                    }
+                    if (maxWidth >= 600.dp) Row(Modifier.fillMaxWidth()) {
+                        PickCover(p, 900, Modifier.size(280.dp))
+                        Spacer(Modifier.width(24.dp))
+                        androidx.compose.foundation.layout.Box(Modifier.weight(1f)) { info() }
+                    } else Column(Modifier.fillMaxWidth()) {
+                        PickCover(p, 900, Modifier.fillMaxWidth().aspectRatio(1f))
+                        info()
+                    }
                 }
             }
         }

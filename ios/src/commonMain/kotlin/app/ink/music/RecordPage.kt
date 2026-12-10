@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.lazy.LazyColumn
@@ -148,37 +149,51 @@ fun Record(a: Album, onClose: () -> Unit) {
     val yours = remember(mine) { mine.orEmpty().map { it.id }.toSet() }
     val now by Sound.now.collectAsState()
     PageOver(onClose) { top ->
-        LazyColumn(Modifier.fillMaxSize(),
+        LazyColumn(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top + 14.dp, bottom = (if (now != null) 120.dp else 30.dp) + 24.dp)) {
             item {
-                Column(Modifier.cascade(0, opened)) {
-                    BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Cover(a.cover, 1200, a.title, Modifier.size(minOf(maxWidth, 560.dp)))
+                BoxWithConstraints(Modifier.widthIn(max = 820.dp).fillMaxWidth().cascade(0, opened)) {
+                    val wide = maxWidth >= 600.dp
+                    val meta = @Composable {
+                        Column {
+                            BasicText(a.title.uppercase(), style = headline(36.sp), maxLines = 3, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(8.dp))
+                            // whose: their page
+                            Word(a.artist.lowercase(), pixel(13.sp, Ink.mid), Modifier.padding(vertical = 6.dp)) {
+                                Pages.open(Page.Artist(a.artist.substringBefore(", ")))
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            BasicText(
+                                if (mine == null) "reading it" else listOfNotNull(a.year.takeIf { it > 0 }?.toString(), "${whole.size} ${if (whole.size == 1) "song" else "songs"}",
+                                    "${yours.size} yours".takeIf { whole.size > yours.size && yours.isNotEmpty() && !a.youtube },
+                                    whole.sumOf { it.duration }.takeIf { it > 0 }?.let { "${(it / 60_000).coerceAtLeast(1)} min" }).joinToString("   "),
+                                style = pixel(12.sp, Ink.mid),
+                            )
+                            Spacer(Modifier.height(16.dp))
+                            if (whole.isNotEmpty()) Row {
+                                Word("play", pixel(14.sp), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(whole, 0) }
+                                Word("shuffle", pixel(14.sp, Ink.mid), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(whole.shuffled(), 0) }
+                            }
+                        }
                     }
-                    Spacer(Modifier.height(18.dp))
-                    BasicText(a.title.uppercase(), style = headline(36.sp), maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(8.dp))
-                    // whose: their page
-                    Word(a.artist.lowercase(), pixel(13.sp, Ink.mid), Modifier.padding(vertical = 6.dp)) {
-                        Pages.open(Page.Artist(a.artist.substringBefore(", ")))
+                    Column(Modifier.fillMaxWidth()) {
+                        if (wide) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                            Cover(a.cover, 1200, a.title, Modifier.size(260.dp))
+                            Spacer(Modifier.width(28.dp))
+                            Box(Modifier.weight(1f)) { meta() }
+                        } else {
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Cover(a.cover, 1200, a.title, Modifier.size(minOf(maxWidth, 560.dp)))
+                            }
+                            Spacer(Modifier.height(18.dp))
+                            meta()
+                        }
+                        Spacer(Modifier.height(14.dp))
                     }
-                    Spacer(Modifier.height(4.dp))
-                    BasicText(
-                        if (mine == null) "reading it" else listOfNotNull(a.year.takeIf { it > 0 }?.toString(), "${whole.size} ${if (whole.size == 1) "song" else "songs"}",
-                            "${yours.size} yours".takeIf { whole.size > yours.size && yours.isNotEmpty() && !a.youtube },
-                            whole.sumOf { it.duration }.takeIf { it > 0 }?.let { "${(it / 60_000).coerceAtLeast(1)} min" }).joinToString("   "),
-                        style = pixel(12.sp, Ink.mid),
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    if (whole.isNotEmpty()) Row {
-                        Word("play", pixel(14.sp), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(whole, 0) }
-                        Word("shuffle", pixel(14.sp, Ink.mid), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(whole.shuffled(), 0) }
-                    }
-                    Spacer(Modifier.height(14.dp))
                 }
             }
             itemsIndexed(whole, key = { i, s -> s.id + i }) { i, s ->
-                Box(Modifier.cascade(i + 1, opened)) {
+                Box(Modifier.widthIn(max = 820.dp).fillMaxWidth().cascade(i + 1, opened)) {
                     val number = if (whole.size > yours.size) "${i + 1}" else s.track.takeIf { it > 0 }?.toString() ?: "${i + 1}"
                     SongRow(s, number = number, yours = a.youtube || s.id in yours) { Sound.play(whole, i) }
                 }

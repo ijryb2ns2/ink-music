@@ -22,5 +22,7 @@ expect fun browse(type: String, found: (String, String) -> Unit): () -> Unit
 expect fun deviceName(): String
 /** A web page opened in the browser (ink, made by). */
 expect fun openLink(url: String)
+/** Sign in to YouTube Music on this iPhone: the auth JSON (cookies, visitor, sync, version) or null. */
+expect suspend fun youtubeSignIn(): String?
 /** The app's version, as its bundle says. */
 expect fun appVersion(): String

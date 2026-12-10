@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -106,9 +107,10 @@ fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
     val waiting = info == null && patient
     val now by Sound.now.collectAsState()
     PageOver(onClose) { top0 ->
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = top0, bottom = (if (now != null) 120.dp else 30.dp) + 24.dp)) {
+        LazyColumn(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
+            contentPadding = PaddingValues(top = top0, bottom = (if (now != null) 120.dp else 30.dp) + 24.dp)) {
             item {
-                Column(Modifier.cascade(0, opened)) {
+                Column(Modifier.widthIn(max = 900.dp).fillMaxWidth().cascade(0, opened)) {
                     val photo = i?.photo
                     if (photo != null || waiting) BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomStart) {
                         val side = minOf(maxWidth, 560.dp)
@@ -145,17 +147,17 @@ fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
             if (waiting) return@LazyColumn
             // the songs of theirs you have first, above all YouTube has: they're why you came
             if (theirs.isNotEmpty()) {
-                item { Label("yours", Modifier.padding(horizontal = 20.dp)) }
+                item { Label("yours", Modifier.widthIn(max = 900.dp).fillMaxWidth().padding(horizontal = 20.dp)) }
                 itemsIndexed(theirs, key = { _, s -> "y" + s.id }) { n, s ->
-                    Box(Modifier.cascade(n + 1, opened).padding(horizontal = 20.dp)) { SongRow(s) { Sound.play(theirs, n) } }
+                    Box(Modifier.widthIn(max = 900.dp).fillMaxWidth().cascade(n + 1, opened).padding(horizontal = 20.dp)) { SongRow(s) { Sound.play(theirs, n) } }
                 }
                 item { Spacer(Modifier.height(18.dp)) }
             }
             if (top.isNotEmpty()) {
-                item { Label("top songs", Modifier.padding(horizontal = 20.dp)) }
+                item { Label("top songs", Modifier.widthIn(max = 900.dp).fillMaxWidth().padding(horizontal = 20.dp)) }
                 // a chart: the place big beside each
                 itemsIndexed(top, key = { _, s -> "t" + s.id }) { n, s ->
-                    Row(Modifier.cascade(n + 1, opened).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.widthIn(max = 900.dp).fillMaxWidth().cascade(n + 1, opened).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                         BasicText("${n + 1}", style = headline(34.sp), modifier = Modifier.width(48.dp))
                         Box(Modifier.weight(1f)) { SongRow(s, yours = s.kind != "youtube" || theirs.isEmpty()) { Sound.play(top, n) } }
                     }
@@ -163,25 +165,30 @@ fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
                 item { Spacer(Modifier.height(10.dp)) }
             }
             if (records.isNotEmpty() || tubeAlbums.isNotEmpty()) item {
+                Column(Modifier.widthIn(max = 900.dp).fillMaxWidth()) {
                 Label("records", Modifier.padding(horizontal = 20.dp))
                 LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     items(records, key = { "r" + it.id }) { a -> RecordTile(a, Modifier.width(150.dp)) }
                     items(tubeAlbums, key = { "t" + it.id }) { r -> RecordTile(Tube.record(r), Modifier.width(150.dp)) }
                 }
                 Spacer(Modifier.height(18.dp))
+                }
             }
             i?.singles?.takeIf { it.isNotEmpty() }?.let { singles ->
                 item {
+                    Column(Modifier.widthIn(max = 900.dp).fillMaxWidth()) {
                     Label("singles and eps", Modifier.padding(horizontal = 20.dp))
                     LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         items(singles, key = { "s" + it.id }) { r -> RecordTile(Tube.record(r), Modifier.width(130.dp)) }
                     }
                     Spacer(Modifier.height(18.dp))
+                    }
                 }
             }
             // what's said of them: its first sentence pulled out big, as a lyric is; the rest small, four lines, a tap for more
             i?.about?.takeIf { it.isNotEmpty() }?.let { about ->
                 item {
+                    Column(Modifier.widthIn(max = 900.dp).fillMaxWidth()) {
                     val (said, rest) = remember(about) { pullQuote(about) }
                     Label("about", Modifier.padding(horizontal = 20.dp))
                     said?.let {
@@ -196,10 +203,12 @@ fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
                     )
                     if (!aboutOpen && rest.isNotEmpty()) Word("more", pixel(12.sp, Ink.mid), Modifier.padding(start = 20.dp, top = 6.dp), touch = 8.dp) { aboutOpen = true }
                     Spacer(Modifier.height(22.dp))
+                    }
                 }
             }
             i?.like?.takeIf { it.isNotEmpty() }?.let { like ->
                 item {
+                    Column(Modifier.widthIn(max = 900.dp).fillMaxWidth()) {
                     Label("fans also like", Modifier.padding(horizontal = 20.dp))
                     LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         items(like, key = { "a" + it.id.ifEmpty { it.title } }) { a ->
@@ -211,6 +220,7 @@ fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
                                 BasicText("artist", style = pixel(12.sp, Ink.mid), maxLines = 1)
                             }
                         }
+                    }
                     }
                 }
             }

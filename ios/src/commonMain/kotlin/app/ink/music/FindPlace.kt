@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -23,6 +24,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.unit.Dp
@@ -54,9 +56,10 @@ fun FindPlace(top: Dp, foot: Dp) {
             mine = a.await(); tube = b.await()
         }
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top, bottom = foot)) {
+    LazyColumn(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top, bottom = foot)) {
         item {
-            Column(Modifier.fillMaxWidth()) {
+            Column(Modifier.widthIn(max = 840.dp).fillMaxWidth()) {
                 BasicTextField(q, { q = it }, singleLine = true, textStyle = headline(22.sp), cursorBrush = SolidColor(Ink.ink), modifier = Modifier.fillMaxWidth(),
                     decorationBox = { inner -> Box { if (q.isEmpty()) BasicText("a song, a record, someone", style = pixel(14.sp, Ink.dim)); inner() } })
                 Spacer(Modifier.height(8.dp))
@@ -67,18 +70,22 @@ fun FindPlace(top: Dp, foot: Dp) {
             val (records, songs) = found ?: continue
             if (records.isEmpty() && songs.isEmpty()) continue
             if (records.isNotEmpty()) item(key = "$source records") {
-                Label("$source: records")
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    items(records, key = { it.id }) { a -> RecordTile(a, Modifier.width(130.dp)) }
+                Column(Modifier.widthIn(max = 840.dp).fillMaxWidth()) {
+                    Label("$source: records")
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        items(records, key = { it.id }) { a -> RecordTile(a, Modifier.width(130.dp)) }
+                    }
                 }
             }
             if (songs.isNotEmpty()) {
-                item(key = "$source songs") { Label("$source: songs") }
+                item(key = "$source songs") { Label("$source: songs", Modifier.widthIn(max = 840.dp).fillMaxWidth()) }
                 items(songs.take(12), key = { source + it.id }) { s ->
-                    Named(s.title, "${s.artist}   ${clock(s.duration)}", lit = now?.song?.id == s.id) { Sound.play(listOf(s), 0) }
+                    Box(Modifier.widthIn(max = 840.dp).fillMaxWidth()) {
+                        Named(s.title, "${s.artist}   ${clock(s.duration)}", lit = now?.song?.id == s.id) { Sound.play(listOf(s), 0) }
+                    }
                 }
             }
         }
-        if (q.trim().length >= 2 && mine == null && tube == null) item { Label("looking") }
+        if (q.trim().length >= 2 && mine == null && tube == null) item { Label("looking", Modifier.widthIn(max = 840.dp).fillMaxWidth()) }
     }
 }

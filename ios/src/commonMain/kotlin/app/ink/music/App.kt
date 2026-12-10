@@ -21,7 +21,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -55,17 +58,22 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
 /**
- * ink music on the iPhone (2026-11-07): your server (signed in here, or brought by pairing with your computer), and
- * the places the phone has: listen, records, INK, podcasts, radio, settings. YouTube Music follows later.
+ * ink music on the iPhone (2026-11-07): your server (signed in here, or brought by pairing with your computer), or
+ * YouTube Music (signed in here, or as a visitor), and the places the phone has: listen, records, INK, podcasts,
+ * radio, settings. No server needed: YouTube Music alone opens the places (2026-12-10).
  */
 @Composable
 fun App() {
     val account by Server.account.collectAsState()
+    val who by Tube.who.collectAsState()
     val peers by Together.peers.collectAsState()
+    var youtubeOnly by remember { mutableStateOf(Store.get("youtube.only") == "1") }
     LaunchedEffect(Unit) { Here.dir; Here.off { Tube.start() }; Together.open(); Here.off { Tube.warm() } }
     Box(Modifier.fillMaxSize().background(Ink.black)) {
-        if (account == null) {
-            if (Pages.pairing) Pairing { Pages.pairing = false } else SignIn(paired = peers.isNotEmpty())
+        if (account == null && who == null && !youtubeOnly) {
+            if (Pages.pairing) Pairing { Pages.pairing = false } else SignIn(paired = peers.isNotEmpty()) {
+                youtubeOnly = true; Store.set("youtube.only", "1")
+            }
         } else Places()
     }
 }
@@ -83,15 +91,17 @@ fun Field(name: String, value: String, onValue: (String) -> Unit, secret: Boolea
     }
 }
 
-/** Your server, once: its address, you, your password (kept as a token, never as it is). */
+/** Your server, once: its address, you, your password (kept as a token, never as it is); or YouTube Music, signed in or as a visitor. */
 @Composable
-private fun SignIn(paired: Boolean) {
+private fun SignIn(paired: Boolean, onYoutube: () -> Unit) {
     val scope = rememberCoroutineScope()
     var address by remember { mutableStateOf("") }
     var user by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var said by remember { mutableStateOf<String?>(null) }
-    Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 24.dp).padding(top = 40.dp)) {
+    var tube by remember { mutableStateOf<String?>(null) }
+    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
+        Column(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 24.dp).padding(top = 40.dp, bottom = 32.dp)) {
         BasicText("INK MUSIC", style = headline(52.sp))
         BasicText("your server: navidrome, or any subsonic", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 6.dp, bottom = 32.dp))
         Field("address", address, { address = it }, type = KeyboardType.Uri)
@@ -104,9 +114,26 @@ private fun SignIn(paired: Boolean) {
         }
         said?.takeIf { it != "signing in" }?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 8.dp)) }
         Spacer(Modifier.height(36.dp))
+        BasicText("or youtube music: search and play anything, no account needed", style = pixel(12.sp, Ink.mid))
+        Spacer(Modifier.height(12.dp))
+        Word(if (tube == "signing in") "SIGNING IN" else "SIGN IN TO YOUTUBE MUSIC", headline(22.sp, if (tube == "signing in") Ink.dim else Ink.ink)) {
+            if (tube == "signing in") return@Word
+            tube = "signing in"
+            scope.launch {
+                val auth = runCatching { youtubeSignIn() }.getOrNull()
+                if (auth != null) {
+                    Here.off { Tube.take(auth) }
+                    if (Tube.who.value != null) onYoutube() else tube = "youtube music didn't take it. try again"
+                } else tube = "not signed in. try again"
+            }
+        }
+        Word("USE YOUTUBE MUSIC", headline(22.sp)) { onYoutube() }
+        tube?.takeIf { it != "signing in" }?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 8.dp)) }
+        Spacer(Modifier.height(36.dp))
         BasicText(if (paired) "paired: your server comes across at the next sync" else "or bring it from ink music on your computer",
             style = pixel(12.sp, Ink.mid))
         if (!paired) Word("PAIR WITH YOUR COMPUTER", headline(22.sp)) { Pages.pairing = true }
+        }
     }
 }
 
@@ -123,17 +150,22 @@ fun Cover(id: String?, size: Int, name: String, modifier: Modifier) {
 /** Every record on your server, newest or a to z. */
 @Composable
 fun RecordsPlace(top: androidx.compose.ui.unit.Dp, foot: androidx.compose.ui.unit.Dp) {
+    val account by Server.account.collectAsState()
     var order by remember { mutableStateOf("newest") }
-    val albums by produceState<List<Album>?>(null, order) { value = runCatching { Server.albums(if (order == "newest") "newest" else "alphabeticalByName") }.getOrDefault(emptyList()) }
-    LazyVerticalGrid(GridCells.Fixed(2), Modifier.fillMaxSize(),
+    val albums by produceState<List<Album>?>(null, order, account) {
+        value = if (account == null) emptyList()
+        else runCatching { Server.albums(if (order == "newest") "newest" else "alphabeticalByName") }.getOrDefault(emptyList())
+    }
+    LazyVerticalGrid(GridCells.Adaptive(160.dp), Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top, bottom = foot),
         horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        item(span = { GridItemSpan(2) }) {
+        item(span = { GridItemSpan(maxLineSpan) }) {
             Column {
                 Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
                     for (o in listOf("newest", "a to z")) Word(o, pixel(14.sp, if (order == o) Ink.ink else Ink.dim)) { order = o }
                 }
-                if (albums == null) BasicText("reading your server", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
+                if (account == null) BasicText("no server signed in — add one in settings, or find on youtube music", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
+                else if (albums == null) BasicText("reading your server", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
                 else if (albums!!.isEmpty()) BasicText("nothing came back from your server", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
             }
         }

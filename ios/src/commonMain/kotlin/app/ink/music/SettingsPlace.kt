@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
@@ -63,20 +65,23 @@ fun SettingsPage(part: String?, onClose: () -> Unit) {
     val title = when (part) { "music" -> "YOUR MUSIC"; "look" -> "THE LOOK"; "sound" -> "SOUND"; "listening" -> "LISTENING"; "about" -> "ABOUT"; else -> "INK MUSIC" }
     val now by Sound.now.collectAsState()
     PageOver(onClose) { top ->
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top, bottom = (if (now != null) 120.dp else 30.dp) + 40.dp)) {
+        LazyColumn(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top, bottom = (if (now != null) 120.dp else 30.dp) + 40.dp)) {
             item {
-                BasicText(title, style = headline(52.sp), modifier = Modifier.cascade(0, opened))
-                if (part == null) {
-                    BasicText("version ${appVersion()}", style = pixel(12.sp, Ink.mid))
-                    Spacer(Modifier.height(34.dp))
-                    SettingsIndex(opened)
-                } else Spacer(Modifier.height(30.dp))
-                when (part) {
-                    "music" -> MusicPart(opened)
-                    "look" -> LookPart(opened)
-                    "sound" -> SoundPart(opened)
-                    "listening" -> ListeningPart(opened)
-                    "about" -> AboutPart(opened)
+                Column(Modifier.widthIn(max = 680.dp).fillMaxWidth()) {
+                    BasicText(title, style = headline(52.sp), modifier = Modifier.cascade(0, opened))
+                    if (part == null) {
+                        BasicText("version ${appVersion()}", style = pixel(12.sp, Ink.mid))
+                        Spacer(Modifier.height(34.dp))
+                        SettingsIndex(opened)
+                    } else Spacer(Modifier.height(30.dp))
+                    when (part) {
+                        "music" -> MusicPart(opened)
+                        "look" -> LookPart(opened)
+                        "sound" -> SoundPart(opened)
+                        "listening" -> ListeningPart(opened)
+                        "about" -> AboutPart(opened)
+                    }
                 }
             }
         }
@@ -120,10 +125,16 @@ private fun MusicPart(opened: Long) {
     val who by Tube.who.collectAsState()
     val scope = rememberCoroutineScope()
     var syncing by remember { mutableStateOf(false) }
+    var address by remember { mutableStateOf("") }
+    var user by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var serverSaid by remember { mutableStateOf<String?>(null) }
+    var tubeSaid by remember { mutableStateOf<String?>(null) }
     val haptic = LocalHapticFeedback.current
-    Section("your server", if (account == null) "navidrome, or any subsonic server: your whole library, streamed from home. it comes across from your computer"
+    Section("your server", if (account == null) "navidrome, or any subsonic server: your whole library, streamed from home. sign in here, or it comes across from your computer"
         else "your whole library, streamed from home", 1, opened) {
-        account?.let { a ->
+        val a = account
+        if (a != null) {
             // signed in: where and who; a hold signs out
             Column(Modifier.combinedClickable(remember { MutableInteractionSource() }, indication = null,
                 onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); Server.signOut() }, onClick = {})) {
@@ -132,15 +143,40 @@ private fun MusicPart(opened: Long) {
                 Spacer(Modifier.height(4.dp))
                 BasicText("hold signs out", style = pixel(12.sp, Ink.mid))
             }
+        } else {
+            Field("address", address, { address = it }, type = KeyboardType.Uri)
+            Field("name", user, { user = it })
+            Field("password", password, { password = it }, secret = true, type = KeyboardType.Password)
+            Word(if (serverSaid == "signing in") "signing in" else "sign in >", pixel(14.sp, if (serverSaid == "signing in") Ink.dim else Ink.ink), touch = 8.dp) {
+                if (serverSaid == "signing in") return@Word
+                serverSaid = "signing in"
+                scope.launch {
+                    serverSaid = runCatching { Server.signIn(address, user, password) }.exceptionOrNull()?.let { "couldn't: ${it.message.orEmpty().lowercase()}" }
+                }
+            }
+            serverSaid?.takeIf { it != "signing in" }?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 6.dp)) }
         }
     }
     Section("youtube music", who?.let { listOf(it.name, it.handle).filter { s -> s.isNotEmpty() }.joinToString("   ").lowercase() }
-        ?: if (peers.isEmpty()) "pair a computer signed in to youtube music, and it comes across" else "comes across from your computer at the next sync", 2, opened) {
+        ?: "sign in here, or pair a computer signed in to youtube music, and it comes across", 2, opened) {
         if (who != null) Column(Modifier.combinedClickable(remember { MutableInteractionSource() }, indication = null,
             onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); Tube.signOut() }, onClick = {})) {
             BasicText("your mixes, liked songs and playlists on listen; premium's 256k", style = pixel(12.sp, Ink.mid))
             Spacer(Modifier.height(4.dp))
             BasicText("hold signs out here", style = pixel(12.sp, Ink.mid))
+        } else {
+            Word(if (tubeSaid == "signing in") "signing in" else "sign in to youtube music >", pixel(14.sp, if (tubeSaid == "signing in") Ink.dim else Ink.ink), touch = 8.dp) {
+                if (tubeSaid == "signing in") return@Word
+                tubeSaid = "signing in"
+                scope.launch {
+                    val auth = runCatching { youtubeSignIn() }.getOrNull()
+                    if (auth != null) {
+                        Here.off { Tube.take(auth) }
+                        if (Tube.who.value == null) tubeSaid = "youtube music didn't take it. try again" else tubeSaid = null
+                    } else tubeSaid = "not signed in. try again"
+                }
+            }
+            tubeSaid?.takeIf { it != "signing in" }?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 6.dp)) }
         }
     }
     Section("your computer", if (peers.isEmpty()) "paired, the two keep in step on your wifi: what you've heard, your podcasts, your sign-ins, what's playing"
@@ -247,8 +283,9 @@ fun Pairing(onClose: () -> Unit) {
         val stop = browse(Handover.SERVICE) { n, at -> if (found.none { it.first == n }) found += n to at }
         onDispose { stop() }
     }
-    Column(Modifier.fillMaxSize().background(Ink.black).windowInsetsPadding(WindowInsets.safeDrawing).verticalScroll(rememberScrollState())
-        .padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 40.dp)) {
+    Box(Modifier.fillMaxSize().background(Ink.black).windowInsetsPadding(WindowInsets.safeDrawing).verticalScroll(rememberScrollState()),
+        contentAlignment = Alignment.TopCenter) {
+    Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 40.dp)) {
         Word("back", pixel(14.sp, Ink.mid)) { onClose() }
         BasicText("PAIR A COMPUTER", style = headline(40.sp), modifier = Modifier.padding(top = 10.dp))
         BasicText("on the computer: ink music, settings, your phone, pair your phone. it shows a code, and on the same wifi it's listed here",
@@ -278,5 +315,6 @@ fun Pairing(onClose: () -> Unit) {
             Word("another computer", pixel(13.sp, Ink.mid)) { picked = null; code = ""; said = null }
         }
         said?.let { BasicText(it, style = pixel(13.sp), modifier = Modifier.padding(top = 14.dp)) }
+    }
     }
 }

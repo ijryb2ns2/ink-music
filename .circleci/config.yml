@@ -1,0 +1,73 @@
+# ink music on an iPhone via CircleCI: builds an unsigned .ipa on a macOS runner and stores it as a job artifact.
+# Install the resulting .ipa with Sideloadly, AltStore, or SideStore (signed with your own Apple ID).
+version: 2.1
+
+jobs:
+  ios-ipa:
+    macos:
+      # Swap to a newer Xcode version listed in CircleCI's macOS images if this one is retired on your plan.
+      xcode: "16.4.0"
+    steps:
+      - checkout
+
+      - run:
+          name: Ensure Java 21
+          command: |
+            if /usr/libexec/java_home -v 21 >/dev/null 2>&1; then
+              echo "export JAVA_HOME=\"$(/usr/libexec/java_home -v 21)\"" >> "$BASH_ENV"
+            else
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install openjdk@21
+              echo "export JAVA_HOME=\"$(brew --prefix openjdk@21)/libexec/openjdk.jdk/Contents/Home\"" >> "$BASH_ENV"
+            fi
+            source "$BASH_ENV"
+            java -version
+
+      - restore_cache:
+          keys:
+            - v1-gradle-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "build.gradle.kts" }}
+            - v1-gradle-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-
+
+      - run:
+          name: Kotlin framework (ios/)
+          no_output_timeout: 30m
+          command: ./gradlew --no-daemon -q -Pios -PdesktopOnly -PphoneOnly :ios:linkReleaseFrameworkIosArm64
+
+      - save_cache:
+          key: v1-gradle-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "build.gradle.kts" }}
+          paths:
+            - ~/.gradle/caches
+            - ~/.gradle/wrapper
+
+      - run:
+          name: Install xcodegen
+          command: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+
+      - run:
+          name: Make the Xcode project and build unsigned app
+          command: |
+            cd ios/app
+            xcodegen generate --quiet
+            xcodebuild -quiet -project InkMusic.xcodeproj -scheme InkMusic -configuration Release \
+              -destination 'generic/platform=iOS' -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              build
+
+      - run:
+          name: Package the ipa
+          command: |
+            cd ios/app
+            app="build/Build/Products/Release-iphoneos/ink music.app"
+            ls -d "$app"
+            rm -rf Payload output && mkdir -p Payload output
+            cp -R "$app" Payload/
+            zip -qry "output/ink-music-ios-unsigned-${CIRCLE_SHA1:0:7}.ipa" Payload
+            ls -lh output/*.ipa
+
+      - store_artifacts:
+          path: ios/app/output
+          destination: ipa
+
+workflows:
+  build-ios-ipa:
+    jobs:
+      - ios-ipa

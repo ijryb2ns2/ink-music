@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -75,11 +76,13 @@ fun QueuePage(onClose: () -> Unit) {
         lastTarget = target
     }
 
-    Column(
+    Box(
         Modifier.fillMaxSize().background(Ink.black)
             .clickable(remember { MutableInteractionSource() }, indication = null) { options = null }
             .windowInsetsPadding(WindowInsets.statusBars).windowInsetsPadding(WindowInsets.navigationBars),
+        contentAlignment = Alignment.TopCenter,
     ) {
+    Column(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 14.dp), verticalAlignment = Alignment.Top) {
             Column(Modifier.weight(1f)) {
                 BasicText("UP NEXT", style = headline(40.sp))
@@ -157,5 +160,6 @@ fun QueuePage(onClose: () -> Unit) {
             }
             Box(Modifier.fillMaxWidth().height(BAND).softEdge(soft, towardBottom = false))
         }
+    }
     }
 }

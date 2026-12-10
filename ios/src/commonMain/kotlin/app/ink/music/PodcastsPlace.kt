@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,7 +17,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -32,6 +35,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,36 +68,39 @@ fun PodcastsPlace(top: Dp, foot: Dp) {
         delay(400)
         found = Here.off { Podcasts.search(q) }
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top, bottom = foot)) {
-        item {
-            Column(Modifier.fillMaxWidth()) {
-                BasicTextField(q, { q = it }, singleLine = true, textStyle = headline(20.sp), cursorBrush = SolidColor(Ink.ink), modifier = Modifier.fillMaxWidth(),
-                    decorationBox = { inner -> Box { if (q.isEmpty()) BasicText("find a show", style = pixel(14.sp, Ink.dim)); inner() } })
-                Spacer(Modifier.height(8.dp))
-                Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val cols = (maxWidth / 170.dp).toInt().coerceIn(2, 6)
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top, bottom = foot)) {
+            item {
+                Column(Modifier.fillMaxWidth()) {
+                    BasicTextField(q, { q = it }, singleLine = true, textStyle = headline(20.sp), cursorBrush = SolidColor(Ink.ink), modifier = Modifier.fillMaxWidth(),
+                        decorationBox = { inner -> Box { if (q.isEmpty()) BasicText("find a show", style = pixel(14.sp, Ink.dim)); inner() } })
+                    Spacer(Modifier.height(8.dp))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+                }
             }
-        }
-        found?.let { list ->
-            if (list.isEmpty()) item { Label("none by that name") }
-            items(list, key = { "f" + it.feed }) { s -> Named(s.title, s.author) { Pages.open(Page.Show(s)) } }
-            return@LazyColumn
-        }
-        if (following.isNotEmpty()) item {
-            Label("yours")
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(following, key = { it.feed }) { s -> ShowTile(s, Modifier.width(120.dp)) }
+            found?.let { list ->
+                if (list.isEmpty()) item { Label("none by that name") }
+                items(list, key = { "f" + it.feed }) { s -> Named(s.title, s.author) { Pages.open(Page.Show(s)) } }
+                return@LazyColumn
             }
-        }
-        if (fresh.isNotEmpty()) {
-            item { Label("new") }
-            items(fresh, key = { "e" + it.second.id }) { (show, e) -> EpisodeRow(show, e) }
-        }
-        if (chart.isNotEmpty()) {
-            item { Label("most listened to") }
-            items(chart.chunked(2), key = { "c" + it.first().feed }) { two ->
-                Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    two.forEach { ShowTile(it, Modifier.weight(1f)) }
-                    if (two.size == 1) Spacer(Modifier.weight(1f))
+            if (following.isNotEmpty()) item {
+                Label("yours")
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(following, key = { it.feed }) { s -> ShowTile(s, Modifier.width(120.dp)) }
+                }
+            }
+            if (fresh.isNotEmpty()) {
+                item { Label("new") }
+                items(fresh, key = { "e" + it.second.id }) { (show, e) -> EpisodeRow(show, e) }
+            }
+            if (chart.isNotEmpty()) {
+                item { Label("most listened to") }
+                items(chart.chunked(cols), key = { "c" + it.first().feed }) { row ->
+                    Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        row.forEach { ShowTile(it, Modifier.weight(1f)) }
+                        repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
                 }
             }
         }
@@ -138,21 +145,40 @@ fun ShowPage(show: Podcasts.Show, foot: Dp, onClose: () -> Unit) {
     var follows by remember { mutableStateOf(Podcasts.follows(show.feed)) }
     val s = read?.first ?: show
     LazyColumn(Modifier.fillMaxSize().background(Ink.black).windowInsetsPadding(WindowInsets.safeDrawing),
+        horizontalAlignment = Alignment.CenterHorizontally,
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = foot)) {
         item {
-            Word("back", pixel(14.sp, Ink.mid)) { onClose() }
-            Cover(s.art ?: show.art, 900, s.title, Modifier.fillMaxWidth().aspectRatio(1f).padding(top = 8.dp))
-            BasicText(s.title.uppercase(), style = headline(34.sp), modifier = Modifier.padding(top = 16.dp))
-            if (s.author.isNotEmpty()) BasicText(s.author.lowercase(), style = pixel(13.sp, Ink.mid), modifier = Modifier.padding(top = 4.dp))
-            Word(if (follows) "following" else "follow", pixel(16.sp, if (follows) Ink.ink else Ink.mid), Modifier.padding(top = 10.dp)) {
-                follows = !follows
-                val on = follows
-                scope.launch { Here.off { Podcasts.follow(s, on) }; Here.work.launch { Together.now() } }
+            BoxWithConstraints(Modifier.widthIn(max = 820.dp).fillMaxWidth()) {
+                val wide = maxWidth >= 600.dp
+                val details = @Composable {
+                    Column {
+                        BasicText(s.title.uppercase(), style = headline(34.sp), modifier = Modifier.padding(top = if (wide) 0.dp else 16.dp))
+                        if (s.author.isNotEmpty()) BasicText(s.author.lowercase(), style = pixel(13.sp, Ink.mid), modifier = Modifier.padding(top = 4.dp))
+                        Word(if (follows) "following" else "follow", pixel(16.sp, if (follows) Ink.ink else Ink.mid), Modifier.padding(top = 10.dp)) {
+                            follows = !follows
+                            val on = follows
+                            scope.launch { Here.off { Podcasts.follow(s, on) }; Here.work.launch { Together.now() } }
+                        }
+                        if (s.about.isNotEmpty()) BasicText(s.about, style = pixel(12.sp, Ink.mid), maxLines = if (wide) 8 else 6, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
+                    }
+                }
+                Column(Modifier.fillMaxWidth()) {
+                    Word("back", pixel(14.sp, Ink.mid)) { onClose() }
+                    if (wide) Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp)) {
+                        Cover(s.art ?: show.art, 900, s.title, Modifier.size(220.dp))
+                        Spacer(Modifier.width(24.dp))
+                        Box(Modifier.weight(1f)) { details() }
+                    } else {
+                        Cover(s.art ?: show.art, 900, s.title, Modifier.fillMaxWidth().aspectRatio(1f).padding(top = 8.dp))
+                        details()
+                    }
+                    if (read == null) Label("reading its feed")
+                }
             }
-            if (s.about.isNotEmpty()) BasicText(s.about, style = pixel(12.sp, Ink.mid), maxLines = 6, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
-            if (read == null) Label("reading its feed")
         }
         val eps = read?.second.orEmpty()
-        items(eps.take(200), key = { it.id }) { e -> EpisodeRow(s, e, own = true, list = eps.take(200)) }
+        items(eps.take(200), key = { it.id }) { e ->
+            Box(Modifier.widthIn(max = 820.dp).fillMaxWidth()) { EpisodeRow(s, e, own = true, list = eps.take(200)) }
+        }
     }
 }

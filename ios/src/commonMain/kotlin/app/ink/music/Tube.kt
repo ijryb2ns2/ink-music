@@ -5,9 +5,9 @@ expect fun tubeJs(): TubeJs
 
 /**
  * YouTube Music on the iPhone (2026-11-07): its search, records, playlists and mixes by InnerTube (shared with the
- * phone and the computer); its songs' audio found as each plays ([TubeStream]). Signed in by the sign-in your
- * computer hands on in sync (the phone's, handed it; the iPhone can't sign in itself: Google turns embedded browsers
- * away), kept in youtube.json. A song's id is YouTube's ("youtube" its kind), a record's or list's its browse id.
+ * phone and the computer); its songs' audio found as each plays ([TubeStream]). Signed in on this iPhone
+ * ([youtubeSignIn]), or by the sign-in your computer hands on in sync (the phone's, handed it), kept in youtube.json.
+ * A song's id is YouTube's ("youtube" its kind), a record's or list's its browse id.
  */
 object Tube {
     data class Who(val name: String, val handle: String)

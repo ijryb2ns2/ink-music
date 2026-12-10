@@ -129,5 +129,137 @@ actual fun imageOf(px: IntArray, n: Int): ImageBitmap {
 
 actual fun openLink(url: String) { platform.Foundation.NSURL.URLWithString(url)?.let { platform.UIKit.UIApplication.sharedApplication.openURL(it, emptyMap<Any?, Any>(), null) } }
 
+/** Kept till the sign-in ends: delegates must outlive the sheet (UIKit/WebKit hold them weakly). */
+private var signInHolders: Pair<Any, Any>? = null
+
+/**
+ * Sign in to YouTube Music on this iPhone (2026-12-10): a clean modal WKWebView disguised as Mobile Safari
+ * ([BotGuard.ua], just as the phone strips `; wv)`), with its own fresh cookie store. Once login lands on
+ * YouTube Music with a session cookie, its cookies and page ids (`VISITOR_DATA`, `DATASYNC_ID`, version)
+ * are read, the sheet closes, and the auth JSON is returned for [Tube.take].
+ */
+actual suspend fun youtubeSignIn(): String? = suspendCancellableCoroutine { cont ->
+    val url = NSURL.URLWithString(SIGN_IN_URL) ?: run { cont.resume(null); return@suspendCancellableCoroutine }
+    var settled = false
+    var vcRef: platform.UIKit.UIViewController? = null
+    var webRef: platform.WebKit.WKWebView? = null
+    fun finish(result: String?) {
+        if (settled) return
+        settled = true
+        signInHolders = null
+        webRef?.navigationDelegate = null
+        webRef?.stopLoading()
+        webRef = null
+        val v = vcRef
+        vcRef = null
+        if (v != null && v.presentingViewController != null) v.dismissViewControllerAnimated(true) { cont.resume(result) }
+        else cont.resume(result)
+    }
+    cont.invokeOnCancellation {
+        platform.darwin.dispatch_async(platform.darwin.dispatch_get_main_queue()) {
+            settled = true
+            signInHolders = null
+            webRef?.navigationDelegate = null
+            webRef?.stopLoading()
+            webRef = null
+            vcRef?.takeIf { it.presentingViewController != null }?.dismissViewControllerAnimated(false, null)
+            vcRef = null
+        }
+    }
+    platform.darwin.dispatch_async(platform.darwin.dispatch_get_main_queue()) {
+        if (settled) return@dispatch_async
+        val app = platform.UIKit.UIApplication.sharedApplication
+        val window = app.keyWindow ?: (app.windows.firstOrNull() as? platform.UIKit.UIWindow)
+        var top = window?.rootViewController
+        while (top?.presentedViewController != null) top = top.presentedViewController
+        if (top == null) { finish(null); return@dispatch_async }
+
+        val vc = platform.UIKit.UIViewController()
+        vc.view.backgroundColor = platform.UIKit.UIColor.blackColor
+        vc.overrideUserInterfaceStyle = platform.UIKit.UIUserInterfaceStyle.UIUserInterfaceStyleDark
+
+        val bar = platform.UIKit.UIView()
+        bar.backgroundColor = platform.UIKit.UIColor.blackColor
+        bar.translatesAutoresizingMaskIntoConstraints = false
+
+        val title = platform.UIKit.UILabel()
+        title.text = "youtube music"
+        title.textColor = platform.UIKit.UIColor.lightGrayColor
+        title.font = platform.UIKit.UIFont.systemFontOfSize(14.0)
+        title.translatesAutoresizingMaskIntoConstraints = false
+
+        val close = platform.UIKit.UIButton.buttonWithType(platform.UIKit.UIButtonTypeSystem)
+        close.setTitle("close", platform.UIKit.UIControlStateNormal)
+        close.setTitleColor(platform.UIKit.UIColor.lightGrayColor, platform.UIKit.UIControlStateNormal)
+        close.translatesAutoresizingMaskIntoConstraints = false
+        close.addAction(platform.UIKit.UIAction.actionWithTitle("close", null, null) { _ -> finish(null) }, platform.UIKit.UIControlEventTouchUpInside)
+
+        val config = platform.WebKit.WKWebViewConfiguration()
+        config.websiteDataStore = platform.WebKit.WKWebsiteDataStore.nonPersistentDataStore()
+        val web = platform.WebKit.WKWebView(frame = platform.CoreGraphics.CGRectMake(0.0, 0.0, 0.0, 0.0), configuration = config)
+        web.customUserAgent = BotGuard.ua
+        web.backgroundColor = platform.UIKit.UIColor.blackColor
+        web.scrollView.backgroundColor = platform.UIKit.UIColor.blackColor
+        web.translatesAutoresizingMaskIntoConstraints = false
+
+        var taking = false
+        val nav = object : platform.darwin.NSObject(), platform.WebKit.WKNavigationDelegateProtocol {
+            override fun webView(webView: platform.WebKit.WKWebView, didFinishNavigation: platform.WebKit.WKNavigation?) {
+                if (settled || taking) return
+                val current = webView.URL?.absoluteString ?: return
+                if (!current.startsWith(InnerTube.BASE)) return
+                webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { list ->
+                    if (settled || taking) return@getAllCookies
+                    val mine = list.orEmpty().filterIsInstance<platform.Foundation.NSHTTPCookie>().filter { "youtube.com" in it.domain }
+                    val cookie = mine.joinToString("; ") { "${it.name}=${it.value}" }
+                    if ("SAPISID=" !in cookie && "__Secure-3PAPISID=" !in cookie) return@getAllCookies
+                    taking = true
+                    webView.evaluateJavaScript(
+                        "(function(){try{return JSON.stringify([ytcfg.get('VISITOR_DATA'),ytcfg.get('DATASYNC_ID'),ytcfg.get('INNERTUBE_CLIENT_VERSION')])}catch(e){return '[]'}})()"
+                    ) { value, _ ->
+                        val ids = runCatching { JSONArray(value as? String ?: "[]") }.getOrDefault(JSONArray())
+                        fun id(i: Int) = ids.optString(i).takeIf { it.isNotEmpty() && it != "null" }.orEmpty()
+                        finish(JSONObject().put("cookie", cookie).put("visitor", id(0)).put("sync", id(1)).put("version", id(2)).toString())
+                    }
+                }
+            }
+        }
+        val dismiss = object : platform.darwin.NSObject(), platform.UIKit.UIAdaptivePresentationControllerDelegateProtocol {
+            override fun presentationControllerDidDismiss(presentationController: platform.UIKit.UIPresentationController) { finish(null) }
+        }
+        signInHolders = nav to dismiss
+        web.navigationDelegate = nav
+        vc.presentationController?.delegate = dismiss
+
+        bar.addSubview(title)
+        bar.addSubview(close)
+        vc.view.addSubview(bar)
+        vc.view.addSubview(web)
+        platform.UIKit.NSLayoutConstraint.activateConstraints(listOf(
+            bar.topAnchor.constraintEqualToAnchor(vc.view.safeAreaLayoutGuide.topAnchor),
+            bar.leadingAnchor.constraintEqualToAnchor(vc.view.leadingAnchor),
+            bar.trailingAnchor.constraintEqualToAnchor(vc.view.trailingAnchor),
+            bar.heightAnchor.constraintEqualToConstant(44.0),
+            web.topAnchor.constraintEqualToAnchor(bar.bottomAnchor),
+            web.leadingAnchor.constraintEqualToAnchor(vc.view.leadingAnchor),
+            web.trailingAnchor.constraintEqualToAnchor(vc.view.trailingAnchor),
+            web.bottomAnchor.constraintEqualToAnchor(vc.view.bottomAnchor),
+            title.leadingAnchor.constraintEqualToAnchor(bar.leadingAnchor, 16.0),
+            title.centerYAnchor.constraintEqualToAnchor(bar.centerYAnchor),
+            close.trailingAnchor.constraintEqualToAnchor(bar.trailingAnchor, -16.0),
+            close.centerYAnchor.constraintEqualToAnchor(bar.centerYAnchor),
+        ))
+
+        vcRef = vc
+        webRef = web
+        web.loadRequest(platform.Foundation.NSURLRequest.requestWithURL(url))
+        top.presentViewController(vc, animated = true, completion = null)
+    }
+}
+
+/** Google's sign-in, then youtube.com's own sign-in step (its cookies), then YouTube Music (as the phone's). */
+private const val SIGN_IN_URL = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&passive=true" +
+    "&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F"
+
 actual fun appVersion(): String =
     (platform.Foundation.NSBundle.mainBundle.infoDictionary?.get("CFBundleShortVersionString") as? String) ?: "1.0"

@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,6 +41,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.text.BasicText
@@ -158,7 +160,48 @@ fun Player(n: Now, onClose: () -> Unit) {
             AnimatedContent(words, Modifier.weight(1f),
                 transitionSpec = { fadeIn(tween(Motion.ENTER, easing = Motion.expo)) togetherWith fadeOut(tween(Motion.EXIT, easing = Motion.expo)) },
                 label = "lyrics") { withLyrics ->
-              Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+              BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 20.dp), contentAlignment = Alignment.Center) {
+                val wide = maxWidth >= 680.dp && maxWidth > maxHeight
+                if (wide) {
+                    val live by rememberUpdatedState(n)
+                    if (withLyrics && lyric != null) {
+                        val side = minOf(maxHeight - 150.dp, 300.dp).coerceAtLeast(140.dp)
+                        Row(Modifier.widthIn(max = 1040.dp).fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(0.42f)) {
+                                Scrubber(n, accent, scrub, line = 2.dp)
+                                Sleeve(n, side, Modifier.clickwheel({ live }, scrub, { dir = -1 }, { dir = 1 }))
+                                Spacer(Modifier.height(16.dp))
+                                SongWords(n)
+                            }
+                            Spacer(Modifier.width(32.dp))
+                            LyricsBlock(lyric, Modifier.weight(0.58f).fillMaxHeight().padding(vertical = 12.dp))
+                        }
+                    } else {
+                        val side = minOf(maxHeight - 24.dp, maxWidth * 0.44f, 420.dp).coerceAtLeast(180.dp)
+                        Row(Modifier.widthIn(max = 960.dp).fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+                            AnimatedContent(
+                                targetState = n,
+                                contentKey = { it.song.id + it.index },
+                                transitionSpec = {
+                                    ContentTransform(
+                                        slideInHorizontally(tween(Motion.ENTER, easing = Motion.expo)) { it / 3 * dir } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+                                        slideOutHorizontally(tween(Motion.EXIT, easing = Motion.expo)) { -it / 3 * dir } + fadeOut(tween(Motion.EXIT)),
+                                    )
+                                },
+                                label = "push-wide",
+                            ) { t ->
+                                val liveT by rememberUpdatedState(t)
+                                Sleeve(t, side, Modifier.clickwheel({ liveT }, scrub, { dir = -1 }, { dir = 1 }))
+                            }
+                            Spacer(Modifier.width(36.dp))
+                            Column(Modifier.weight(1f)) {
+                                SongWords(n)
+                                Spacer(Modifier.height(24.dp))
+                                Scrubber(n, accent, scrub)
+                            }
+                        }
+                    }
+                } else Column(Modifier.widthIn(max = 560.dp).fillMaxSize()) {
                 if (withLyrics && lyric != null) {
                     LyricsBlock(lyric, Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp, bottom = 20.dp))
                     // lyrics up: the line a little heavier over the small cover
@@ -188,11 +231,13 @@ fun Player(n: Now, onClose: () -> Unit) {
                     layout(c.maxWidth, c.maxHeight) { var y = top; placed.forEach { it.place(0, y); y += it.height } }
                 }
                 }
+                }
               }
             }
             // the controls on black, so their small words read over any look
-            Column(Modifier.fillMaxWidth().background(Ink.black).windowInsetsPadding(WindowInsets.navigationBars).padding(top = 6.dp)) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+            Column(Modifier.fillMaxWidth().background(Ink.black).windowInsetsPadding(WindowInsets.navigationBars).padding(top = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically) {
                     Pixel(SHUFFLE, if (n.shuffle) "shuffle, on" else "shuffle, off", if (n.shuffle) Ink.ink else OFF) { Sound.shuffle() }
                     Pixel(BACK, "back", Ink.ink, cell = 3.dp) { dir = -1; Sound.previous() }
@@ -201,13 +246,15 @@ fun Player(n: Now, onClose: () -> Unit) {
                     Pixel(if (n.repeat == Now.REPEAT_ONE) REPEAT_ONE else REPEAT, "repeat", if (n.repeat != Now.REPEAT_OFF) Ink.ink else OFF) { Sound.repeat() }
                 }
                 Spacer(Modifier.height(8.dp))
-                Fit(least = 12f / 14) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween) {
-                        Word("up next", pixel(14.sp, SAID), touch = 10.dp) { queueUp = true }
-                        // selection is brightness: lit is on; on, for a song with no lines found, it says so
-                        val none = sing && lines?.isEmpty() == true
-                        Word(if (none) "no lyrics" else "lyrics", pixel(14.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
-                        Word("stop", pixel(14.sp, if (n.playing) SAID else OFF), touch = 10.dp) { Sound.stop(); onClose() }
+                Box(Modifier.widthIn(max = 560.dp).fillMaxWidth()) {
+                    Fit(least = 12f / 14) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween) {
+                            Word("up next", pixel(14.sp, SAID), touch = 10.dp) { queueUp = true }
+                            // selection is brightness: lit is on; on, for a song with no lines found, it says so
+                            val none = sing && lines?.isEmpty() == true
+                            Word(if (none) "no lyrics" else "lyrics", pixel(14.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
+                            Word("stop", pixel(14.sp, if (n.playing) SAID else OFF), touch = 10.dp) { Sound.stop(); onClose() }
+                        }
                     }
                 }
                 Spacer(Modifier.height(12.dp))
@@ -495,9 +542,10 @@ fun MiniPlayer(n: Now, onOpen: () -> Unit) {
     Column(Modifier.fillMaxWidth()) {
     // what scrolls under it softens just above it
     LocalFrost.current?.let { Box(Modifier.fillMaxWidth().height(BAND).softEdge(it, towardBottom = true)) }
-    Column(Modifier.fillMaxWidth().background(Ink.black).windowInsetsPadding(WindowInsets.navigationBars).padding(start = 20.dp, end = 20.dp, bottom = 12.dp)) {
+    Column(Modifier.fillMaxWidth().background(Ink.black).windowInsetsPadding(WindowInsets.navigationBars).padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line)) { Box(Modifier.fillMaxWidth(frac).height(1.dp).background(cover?.accent ?: Ink.ink)) }
-        Row(Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onOpen)),
+        Row(Modifier.widthIn(max = 840.dp).fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onOpen)),
             verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(72.dp)) {
                 if (cover != null) Image(cover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)

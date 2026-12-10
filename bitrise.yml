@@ -1,0 +1,82 @@
+format_version: "13"
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+project_type: ios
+
+app:
+  envs:
+    - BITRISE_PROJECT_PATH: ios/app/InkMusic.xcodeproj
+    - BITRISE_SCHEME: InkMusic
+    - BITRISE_DISTRIBUTION_METHOD: ad-hoc
+
+workflows:
+  primary:
+    description: Build an unsigned ink music .ipa (install via Sideloadly, AltStore, or SideStore).
+    steps:
+      - git-clone@8: {}
+      - script@1:
+          title: Build Kotlin framework, generate Xcode project, and package unsigned .ipa
+          inputs:
+            - content: |-
+                #!/usr/bin/env bash
+                set -exo pipefail
+
+                if /usr/libexec/java_home -v 21 >/dev/null 2>&1; then
+                  export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
+                else
+                  brew install --cask temurin@21
+                  export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
+                fi
+
+                ./gradlew --no-daemon --console=plain -Pios -PdesktopOnly -PphoneOnly :ios:linkReleaseFrameworkIosArm64
+
+                command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+                cd ios/app
+                xcodegen generate
+
+                xcodebuild -project InkMusic.xcodeproj -scheme InkMusic -configuration Release \
+                  -destination 'generic/platform=iOS' -derivedDataPath build \
+                  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+                  build
+
+                app="build/Build/Products/Release-iphoneos/ink music.app"
+                ls -d "$app"
+                rm -rf Payload && mkdir Payload
+                cp -R "$app" Payload/
+
+                tag="${BITRISE_GIT_COMMIT:-local}"
+                out="${BITRISE_DEPLOY_DIR:-.}/ink-music-ios-unsigned-${tag:0:7}.ipa"
+                zip -qry "$out" Payload
+                ls -lh "$out"
+      - deploy-to-bitrise-io@2: {}
+
+  signed:
+    description: Build and archive a signed ink music .ipa using certificates uploaded to Bitrise.
+    steps:
+      - git-clone@8: {}
+      - certificate-and-profile-installer@1: {}
+      - script@1:
+          title: Build Kotlin framework and generate Xcode project
+          inputs:
+            - content: |-
+                #!/usr/bin/env bash
+                set -exo pipefail
+
+                if /usr/libexec/java_home -v 21 >/dev/null 2>&1; then
+                  export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
+                else
+                  brew install --cask temurin@21
+                  export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
+                fi
+
+                ./gradlew --no-daemon --console=plain -Pios -PdesktopOnly -PphoneOnly :ios:linkReleaseFrameworkIosArm64
+
+                command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+                cd ios/app
+                xcodegen generate
+      - xcode-archive@5:
+          inputs:
+            - project_path: $BITRISE_PROJECT_PATH
+            - scheme: $BITRISE_SCHEME
+            - configuration: Release
+            - distribution_method: $BITRISE_DISTRIBUTION_METHOD
+      - deploy-to-bitrise-io@2: {}

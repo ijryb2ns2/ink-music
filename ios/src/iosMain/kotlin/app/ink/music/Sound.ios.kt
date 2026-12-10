@@ -91,6 +91,9 @@ actual object Sound {
     private var animEntries: Map<Any, Any>? = null
     private var animKey: String? = null
     private var animSongKey: String? = null
+    private var lastNowPlayingPushAt = 0L
+    private var lastNowPlayingMoving: Boolean? = null
+    private var lastNowPlayingSongKey: String? = null
     private var resumed = 0L
     actual val resumedAt: Long get() = resumed
     // the listen being counted: which, when it began, how long it's been heard so far
@@ -229,7 +232,11 @@ actual object Sound {
         queue = emptyList(); index = 0; ordered = null
         invalidatePlan()
         _now.value = null
+        lastNowPlayingPushAt = 0L
+        lastNowPlayingMoving = null
+        lastNowPlayingSongKey = null
         MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo = null
+        LockArtworkBridge.driver?.setPlaybackState(playing = false, stopped = true)
     }
     actual fun pause() { softPause() }
     actual fun quiet() { muted = true; softJob?.cancel(); softJob = null; players.forEach { it.volume = 0f } }
@@ -306,7 +313,7 @@ actual object Sound {
         players.forEachIndexed { slot, p ->
             p.automaticallyWaitsToMinimizeStalling = true
             p.addPeriodicTimeObserverForInterval(CMTimeMakeWithSeconds(0.1, 600), null) { _ ->
-                if (slot == active) { count(); tell(); checkMix() }
+                if (slot == active) { count(); tell(pushNowPlaying = false); checkMix() }
             }
         }
         val c = MPRemoteCommandCenter.sharedCommandCenter()
@@ -910,7 +917,7 @@ actual object Sound {
     }
 
     /** The screens and the lock screen told where it is. */
-    private fun tell() {
+    private fun tell(pushNowPlaying: Boolean = true) {
         val s = queue.getOrNull(index) ?: return
         val status = player.timeControlStatus
         val failed = player.currentItem?.status == AVPlayerItemStatusFailed
@@ -920,16 +927,27 @@ actual object Sound {
         val pos = position()
         val len = length(s)
         _now.value = Now(s, playing, pos, len, index, queue.size, shuffled, repeating, moving = moving)
+        val nowTime = nowMs()
+        val curKey = songKey(s)
+        val shouldPush = pushNowPlaying ||
+            lastNowPlayingMoving != moving ||
+            lastNowPlayingSongKey != curKey ||
+            (nowTime - lastNowPlayingPushAt) >= 5_000L
+        if (!shouldPush) return
+        lastNowPlayingPushAt = nowTime
+        lastNowPlayingMoving = moving
+        lastNowPlayingSongKey = curKey
         val info = mutableMapOf<Any?, Any?>(
             MPMediaItemPropertyTitle to s.title, MPMediaItemPropertyArtist to s.artist, MPMediaItemPropertyAlbumTitle to s.album,
             MPMediaItemPropertyPlaybackDuration to len / 1000.0, MPNowPlayingInfoPropertyElapsedPlaybackTime to pos / 1000.0,
             MPNowPlayingInfoPropertyPlaybackRate to if (moving) 1.0 else 0.0,
         )
         if (artFor == s.cover) art?.let { info[MPMediaItemPropertyArtwork] = it }
-        if (Moving.lockScreen.value && s.kind != "station" && s.kind != "episode" && animSongKey == songKey(s)) {
+        if (Moving.lockScreen.value && s.kind != "station" && s.kind != "episode" && animSongKey == curKey) {
             animEntries?.forEach { (k, v) -> info[k] = v }
         }
         MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo = info
+        LockArtworkBridge.driver?.setPlaybackState(playing = moving, stopped = false)
     }
 
     private fun songKey(s: Song) = "${s.artist}\u0000${s.album}\u0000${s.title}"
@@ -962,9 +980,16 @@ actual object Sound {
         if (s.kind == "station") {
             art = null; artImg = null; artFor = null
             animKey = null; animSongKey = null; animEntries = null
+            tell()
             return
         }
         val id = s.cover
+        val key = songKey(s)
+        val wantLockArt = s.kind != "episode" && Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true
+        if (!wantLockArt) {
+            animKey = null; animSongKey = null; animEntries = null
+        }
+
         if (id != null && artFor != id) {
             scope.launch {
                 val hiId = hiResCoverId(id)
@@ -974,65 +999,81 @@ actual object Sound {
                 art = MPMediaItemArtwork(boundsSize = img.size) { _ -> img }
                 artFor = id
                 tell()
+                if (wantLockArt && queue.getOrNull(index)?.let(::songKey) == key && animSongKey != key) {
+                    prepareLockArt(s, key, id, img)
+                }
             }
         }
-        if (s.kind == "episode" || !Moving.lockScreen.value || LockArtworkBridge.driver?.isSupported() != true) {
-            animKey = null; animSongKey = null; animEntries = null
-            return
+        if (wantLockArt && (animSongKey != key || animEntries == null)) {
+            prepareLockArt(s, key, id, if (artFor == id) artImg else null)
         }
-        val key = songKey(s)
-        if (animSongKey == key && animEntries != null) return
+    }
+
+    private fun prepareLockArt(s: Song, key: String, coverId: String?, loadedArtImg: UIImage?) {
         Here.work.launch {
             val pack = resolveMotionPack(s)
-            if (pack == null || (pack.squareUrl == null && pack.tallUrl == null)) {
-                scope.launch {
-                    if (queue.getOrNull(index)?.let(::songKey) == key) {
-                        animKey = null; animSongKey = null; animEntries = null
-                        tell()
-                    }
+            val squareUrl = pack?.squareUrl
+            val tallUrl = pack?.tallUrl
+            if (squareUrl != null || tallUrl != null) {
+                MotionFileCache.pin(listOfNotNull(squareUrl, tallUrl))
+            }
+            val (squarePath, tallPath, sqPreview, tallPreview) = coroutineScope {
+                val sq = async { squareUrl?.let { MotionFileCache.videoPath(it) } }
+                val tl = async { tallUrl?.let { MotionFileCache.videoPath(it) } }
+                val sqP = async { pack?.squarePreview?.let { MotionFileCache.fetchPreviewImage(it) } }
+                val tlP = async { pack?.tallPreview?.let { MotionFileCache.fetchPreviewImage(it) } }
+                Quad(sq.await(), tl.await(), sqP.await(), tlP.await())
+            }
+
+            // If no Apple Music motion video exists, synthesize a 3:4 full-screen Lock Screen loop from the
+            // high-res cover image (once loaded) so LOCK SCREEN ART works on every song.
+            var fbImg = loadedArtImg ?: if (artFor == coverId) artImg else null
+            if (squarePath == null && tallPath == null && fbImg == null && coverId != null) {
+                repeat(20) {
+                    delay(150)
+                    if (artFor == coverId && artImg != null) { fbImg = artImg; return@repeat }
+                    if (queue.getOrNull(index)?.let(::songKey) != key) return@launch
                 }
+            }
+            val readyFallbackImg = fbImg
+            val readyFallbackId = if (squarePath == null && tallPath == null && readyFallbackImg != null) {
+                md5(coverId ?: key)
+            } else null
+
+            if (squarePath == null && tallPath == null && readyFallbackId == null) {
                 return@launch
             }
-            MotionFileCache.pin(listOfNotNull(pack.squareUrl, pack.tallUrl))
-            // Wait until the local .mp4 files are verified on disk before publishing MPMediaItemAnimatedArtwork,
-            // so iOS 26 mediaremoted never receives nil or a background timeout and freezes on a static frame.
-            val (squarePath, tallPath) = coroutineScope {
-                val sq = async { pack.squareUrl?.let { MotionFileCache.videoPath(it) } }
-                val tl = async { pack.tallUrl?.let { MotionFileCache.videoPath(it) } }
-                sq.await() to tl.await()
+            val packKey = if (squarePath != null || tallPath != null) {
+                "${squarePath.orEmpty()}|${tallPath.orEmpty()}"
+            } else {
+                "fb:${readyFallbackId.orEmpty()}"
             }
-            val readySquareUrl = if (squarePath != null) pack.squareUrl else null
-            val readyTallUrl = if (tallPath != null) pack.tallUrl else null
-            if (readySquareUrl == null && readyTallUrl == null) {
-                scope.launch {
-                    if (queue.getOrNull(index)?.let(::songKey) == key) {
-                        animKey = null; animSongKey = null; animEntries = null
-                        tell()
-                    }
-                }
-                return@launch
+            val created = if (animKey == packKey && animEntries != null) {
+                animEntries
+            } else {
+                val sqId = squareUrl?.let { md5(it) }
+                val tlId = tallUrl?.let { md5(it) }
+                LockArtworkBridge.driver?.createEntries(
+                    squareArtworkId = sqId,
+                    squareVideoPath = squarePath,
+                    squarePreviewImage = sqPreview,
+                    tallArtworkId = tlId,
+                    tallVideoPath = tallPath,
+                    tallPreviewImage = tallPreview,
+                    fallbackArtworkId = readyFallbackId,
+                    fallbackImage = readyFallbackImg,
+                ).orEmpty().mapNotNull { (k, v) -> if (k != null && v != null) k to v else null }.toMap().takeIf { it.isNotEmpty() }
             }
-            val packKey = "${readySquareUrl.orEmpty()}|${readyTallUrl.orEmpty()}"
             scope.launch {
                 if (queue.getOrNull(index)?.let(::songKey) != key) return@launch
-                if (animKey != packKey || animEntries == null) {
-                    val sqId = readySquareUrl?.let { md5(it) }
-                    val tlId = readyTallUrl?.let { md5(it) }
-                    val created = LockArtworkBridge.driver?.createEntries(
-                        squareArtworkId = sqId,
-                        squareVideoUrl = readySquareUrl,
-                        squarePreviewUrl = pack.squarePreview,
-                        tallArtworkId = tlId,
-                        tallVideoUrl = readyTallUrl,
-                        tallPreviewUrl = pack.tallPreview,
-                        fallbackImage = artImg,
-                    ).orEmpty().mapNotNull { (k, v) -> if (k != null && v != null) k to v else null }.toMap()
-                    animKey = packKey
-                    animEntries = created.takeIf { it.isNotEmpty() }
-                }
-                animSongKey = key
+                if (!Moving.lockScreen.value) return@launch
+                animKey = packKey
+                animEntries = created
+                animSongKey = if (created != null) key else null
                 tell()
             }
         }
     }
+
+    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 }

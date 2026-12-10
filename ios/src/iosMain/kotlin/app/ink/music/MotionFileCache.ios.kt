@@ -23,13 +23,15 @@ import platform.UIKit.UIImage
 
 interface LockArtworkDriver {
     fun isSupported(): Boolean
+    fun setPlaybackState(playing: Boolean, stopped: Boolean)
     fun createEntries(
         squareArtworkId: String?,
-        squareVideoUrl: String?,
-        squarePreviewUrl: String?,
+        squareVideoPath: String?,
+        squarePreviewImage: UIImage?,
         tallArtworkId: String?,
-        tallVideoUrl: String?,
-        tallPreviewUrl: String?,
+        tallVideoPath: String?,
+        tallPreviewImage: UIImage?,
+        fallbackArtworkId: String?,
         fallbackImage: UIImage?,
     ): Map<Any?, *>
 }
@@ -90,14 +92,18 @@ object MotionFileCache {
         }
     }
 
+    fun fetchPreviewImage(url: String): UIImage? {
+        if (!url.startsWith("https://")) return null
+        return runCatching {
+            val r = http(url, headers = mapOf("User-Agent" to AGENT), connectMs = 8_000, readMs = 12_000)
+            if (r.code in 200..299 && r.body.isNotEmpty()) UIImage.imageWithData(r.body.toNSData()) else null
+        }.getOrNull()
+    }
+
     @Suppress("unused")
     fun fetchPreview(url: String, completion: (UIImage?) -> Unit) {
         Here.work.launch {
-            val img = runCatching {
-                val r = http(url, headers = mapOf("User-Agent" to AGENT), connectMs = 8_000, readMs = 12_000)
-                if (r.code in 200..299 && r.body.isNotEmpty()) UIImage.imageWithData(r.body.toNSData()) else null
-            }.getOrNull()
-            completion(img)
+            completion(fetchPreviewImage(url))
         }
     }
 

@@ -272,7 +272,7 @@ object MotionCover {
         val now = nowMs()
         pass?.let { if (now < passUntil - 3_600_000L) return it }
         if (now < nextTry) return null
-        nextTry = now + 30 * 60_000L
+        nextTry = now + 60_000L
         val page = runCatching { get("https://music.apple.com/us/browse", null) }.getOrNull() ?: return null
         val scripts = Regex("/assets/index(?:-legacy)?[~-][A-Za-z0-9_-]+\\.js").findAll(page).map { it.value }.distinct()
         for (path in scripts) {

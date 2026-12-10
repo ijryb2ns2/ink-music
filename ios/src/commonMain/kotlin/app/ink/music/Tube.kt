@@ -124,12 +124,17 @@ object Tube {
     fun preferAlbum(s: Song): Song {
         if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return s
         if (isOfficialSquare(s)) return s
-        guard.run {
+        val existing: Song? = guard.run {
             loadAlbumMapLocked()
-            albumMap[s.id]?.let { return it.copy(track = s.track, disc = s.disc) }
-            if (s.id in albumTried) return s
-            albumTried += s.id
+            val cached = albumMap[s.id]
+            if (cached != null) cached
+            else if (s.id in albumTried) s
+            else {
+                albumTried += s.id
+                null
+            }
         }
+        if (existing != null) return if (existing === s) s else existing.copy(track = s.track, disc = s.disc)
         val cleanTitle = cleanYtTitle(s.title).ifEmpty { s.title }
         val foldedTitle = Search.fold(cleanTitle)
         val rawArtists = s.artist.split(", ", " & ", " feat. ", " ft. ").map { Search.fold(it) }.filter { it.isNotEmpty() }

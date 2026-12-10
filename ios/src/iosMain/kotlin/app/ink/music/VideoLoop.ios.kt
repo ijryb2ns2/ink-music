@@ -21,6 +21,7 @@ import platform.AVFoundation.AVPlayerItemDidPlayToEndTimeNotification
 import platform.AVFoundation.AVPlayerLayer
 import platform.AVFoundation.actionAtItemEnd
 import platform.AVFoundation.currentItem
+import platform.AVFoundation.currentTime
 import platform.AVFoundation.muted
 import platform.AVFoundation.pause
 import platform.AVFoundation.play
@@ -31,6 +32,7 @@ import platform.AVFoundation.seekToTime
 import platform.CoreGraphics.CGRectGetHeight
 import platform.CoreGraphics.CGRectGetWidth
 import platform.CoreGraphics.CGRectMake
+import platform.CoreMedia.CMTimeGetSeconds
 import platform.CoreMedia.CMTimeMakeWithSeconds
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSOperationQueue
@@ -42,8 +44,14 @@ import platform.UIKit.UIView
 private class LoopView(val player: AVPlayer, val playerLayer: AVPlayerLayer) : UIView(frame = CGRectMake(0.0, 0.0, 0.0, 0.0)) {
     init {
         backgroundColor = UIColor.clearColor
+        opaque = false
+        layer.opaque = false
         userInteractionEnabled = false
         clipsToBounds = true
+        hidden = true
+        alpha = 0.0
+        playerLayer.opaque = false
+        playerLayer.backgroundColor = UIColor.clearColor.CGColor
         layer.addSublayer(playerLayer)
     }
 
@@ -86,9 +94,12 @@ private class LoopHolder(val player: AVPlayer, val layer: AVPlayerLayer, val vie
 @Composable
 actual fun VideoLoop(url: String, playing: Boolean, alpha: Float, modifier: Modifier, onReady: () -> Unit) {
     val readyCallback by rememberUpdatedState(onReady)
+    val isPlaying by rememberUpdatedState(playing)
     key(url) {
         val holder = remember(url) {
-            val u = NSURL.URLWithString(url) ?: return@remember null
+            val localPath = MotionFileCache.cachedPath(url)
+            val u = if (localPath != null) NSURL.fileURLWithPath(localPath) else NSURL.URLWithString(url)
+            u ?: return@remember null
             val player = AVPlayer(uRL = u)
             player.muted = true
             player.actionAtItemEnd = AVPlayerActionAtItemEndNone
@@ -108,22 +119,31 @@ actual fun VideoLoop(url: String, playing: Boolean, alpha: Float, modifier: Modi
 
         var fired by remember(url) { mutableStateOf(false) }
         LaunchedEffect(url) {
-            while (!holder.layer.readyForDisplay) delay(50)
+            while (!holder.layer.readyForDisplay) delay(30)
+            var waited = 0
+            while (waited < 400) {
+                val (vw, vh) = holder.player.currentItem?.presentationSize?.useContents { width to height } ?: (0.0 to 0.0)
+                val pts = CMTimeGetSeconds(holder.player.currentTime())
+                if (vw > 0.0 && vh > 0.0 && (!isPlaying || pts > 0.03)) break
+                delay(25)
+                waited += 25
+            }
             holder.view.setNeedsLayout()
+            holder.view.layoutIfNeeded()
             if (!fired) { fired = true; readyCallback() }
-            delay(250)
-            holder.view.setNeedsLayout()
         }
 
         UIKitView(
             factory = {
                 holder.view.alpha = alpha.toDouble()
+                holder.view.hidden = alpha <= 0.005f
                 if (playing) holder.player.play()
                 holder.view
             },
             modifier = modifier,
             update = { view ->
                 view.alpha = alpha.toDouble()
+                view.hidden = alpha <= 0.005f
                 if (playing) holder.player.play() else holder.player.pause()
             },
             onRelease = {

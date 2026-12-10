@@ -8,10 +8,12 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -172,6 +174,7 @@ fun Player(n: Now, onClose: () -> Unit) {
         val accent by animateColorAsState(stationColor ?: cover?.accent ?: Ink.ink, tween(Motion.ENTER), label = "accent")
         Box(Modifier.fillMaxSize()) { Backdrop(cover, n) }
         val sing by Lyrics.on.collectAsState()
+        val romanOn by Lyrics.roman.collectAsState()
         val lines = rememberLines(n.song, sing)
         val lyric = rememberLyric(n, lines)
         val fullScreen by PlayerLook.fullScreen.collectAsState()
@@ -204,6 +207,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                     marqueeOn = marqueeOn,
                     nameSize = nameSize,
                     sing = sing,
+                    romanOn = romanOn,
                     lines = lines,
                     lyric = lyric,
                     scrub = scrub,
@@ -217,6 +221,9 @@ fun Player(n: Now, onClose: () -> Unit) {
                     onClose = onClose,
                 )
             } else {
+                var folded by remember { mutableStateOf(false) }
+                val fold = folded && lyric != null
+                LaunchedEffect(sing, lyric == null) { if (!sing || lyric == null) folded = false }
                 Column(Modifier.fillMaxSize().then(if (fullScreen) Modifier.padding(top = 10.dp) else Modifier.windowInsetsPadding(WindowInsets.statusBars))) {
                     Fit(least = 12f / 13) {
                         Centred(
@@ -233,9 +240,17 @@ fun Player(n: Now, onClose: () -> Unit) {
                         Box(Modifier.fillMaxSize().padding(horizontal = 20.dp), contentAlignment = Alignment.Center) {
                             Column(Modifier.widthIn(max = 560.dp).fillMaxSize()) {
                                 if (withLyrics && lyric != null) {
-                                    LyricsBlock(lyric, Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp, bottom = 20.dp))
+                                    LyricsBlock(
+                                        lyric,
+                                        Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp, bottom = if (fold) 12.dp else 20.dp),
+                                        fill = fold,
+                                        onTap = { folded = !folded },
+                                    )
                                     Scrubber(n, accent, scrub, line = 2.dp, mixing = mixing, mixThrough = mixThrough)
-                                    Song(n, dir, scrub, 96.dp, small = true, mixing = mixing, mixThrough = mixThrough, onBack = { dir = -1 }, onNext = { dir = 1 })
+                                    Box {
+                                        Song(n, dir, scrub, 96.dp, small = true, mixing = mixing, mixThrough = mixThrough, onBack = { dir = -1 }, onNext = { dir = 1 })
+                                        if (fold) Box(Modifier.matchParentSize().clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { folded = false }))
+                                    }
                                     Spacer(Modifier.height(12.dp))
                                 } else Box(Modifier.fillMaxSize()) {
                                     val body = @Composable { room: Dp ->
@@ -263,7 +278,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                     }
                     // active crossfade / automix progress banner above controls
                     AnimatedVisibility(
-                        visible = mixing != null && mixThrough != null,
+                        visible = !fold && mixing != null && mixThrough != null,
                         enter = fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
                         exit = fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
                     ) {
@@ -271,55 +286,63 @@ fun Player(n: Now, onClose: () -> Unit) {
                         val through = mixThrough
                         if (m != null && through != null) MixBar(m, n.song, through, accent)
                     }
-                    // full-bleed controls over a soft gradient scrim so album art / animated Canvas runs full screen behind
-                    Column(
-                        Modifier.fillMaxWidth()
-                            .background(
-                                Brush.verticalGradient(
-                                    0f to Color.Transparent,
-                                    0.25f to Ink.black.copy(alpha = 0.56f),
-                                    0.72f to Ink.black.copy(alpha = 0.82f),
-                                    1f to Ink.black.copy(alpha = 0.94f),
-                                ),
-                            )
-                            .then(if (fullScreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars))
-                            .padding(top = 14.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                    // full-bleed controls over a soft gradient scrim; folded away when tapping iPhone lyrics
+                    AnimatedVisibility(
+                        visible = !fold,
+                        enter = expandVertically(tween(Motion.ENTER, easing = Motion.expo), expandFrom = Alignment.Top) + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+                        exit = shrinkVertically(tween(Motion.EXIT, easing = Motion.expo), shrinkTowards = Alignment.Top) + fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
                     ) {
-                        Row(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Pixel(SHUFFLE, if (n.shuffle) "shuffle, on" else "shuffle, off", if (n.shuffle) Ink.ink else OFF) { Sound.shuffle() }
-                            Pixel(BACK, "back", Ink.ink, cell = 3.dp) { dir = -1; Sound.previous() }
-                            Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
-                            Pixel(NEXT, "next", Ink.ink, cell = 3.dp) { dir = 1; Sound.next() }
-                            Pixel(if (n.repeat == Now.REPEAT_ONE) REPEAT_ONE else REPEAT, "repeat", if (n.repeat != Now.REPEAT_OFF) Ink.ink else OFF) { Sound.repeat() }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Box(Modifier.widthIn(max = 560.dp).fillMaxWidth()) {
-                            Fit(least = 12f / 14) {
-                                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Word("up next", pixel(14.sp, SAID), touch = 10.dp) { queueUp = true }
-                                    val none = sing && lines?.isEmpty() == true
-                                    Word(if (none) "no lyrics" else "lyrics", pixel(14.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
-                                    val mixLabel = when (mixMode) { Automix.AUTOMIX -> "automix"; Automix.CROSSFADE -> "xfade"; else -> "mix off" }
-                                    Word(mixLabel, pixel(14.sp, if (mixMode != Automix.OFF) Ink.ink else OFF), touch = 10.dp) { Automix.cycleMode() }
-                                    Word("stop", pixel(14.sp, if (n.playing) SAID else OFF), touch = 10.dp) { Sound.stop(); onClose() }
+                        Column(
+                            Modifier.fillMaxWidth()
+                                .background(
+                                    Brush.verticalGradient(
+                                        0f to Color.Transparent,
+                                        0.25f to Ink.black.copy(alpha = 0.56f),
+                                        0.72f to Ink.black.copy(alpha = 0.82f),
+                                        1f to Ink.black.copy(alpha = 0.94f),
+                                    ),
+                                )
+                                .then(if (fullScreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                                .padding(top = 14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Row(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Pixel(SHUFFLE, if (n.shuffle) "shuffle, on" else "shuffle, off", if (n.shuffle) Ink.ink else OFF) { Sound.shuffle() }
+                                Pixel(BACK, "back", Ink.ink, cell = 3.dp) { dir = -1; Sound.previous() }
+                                Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
+                                Pixel(NEXT, "next", Ink.ink, cell = 3.dp) { dir = 1; Sound.next() }
+                                Pixel(if (n.repeat == Now.REPEAT_ONE) REPEAT_ONE else REPEAT, "repeat", if (n.repeat != Now.REPEAT_OFF) Ink.ink else OFF) { Sound.repeat() }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Box(Modifier.widthIn(max = 560.dp).fillMaxWidth()) {
+                                Fit(least = 12f / 14) {
+                                    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Word("up next", pixel(14.sp, SAID), touch = 10.dp) { queueUp = true }
+                                        val none = sing && lines?.isEmpty() == true
+                                        Word(if (none) "no lyrics" else "lyrics", pixel(14.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
+                                        if (sing) Word("roman", pixel(14.sp, if (romanOn) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggleRoman() }
+                                        val mixLabel = when (mixMode) { Automix.AUTOMIX -> "automix"; Automix.CROSSFADE -> "xfade"; else -> "mix off" }
+                                        Word(mixLabel, pixel(14.sp, if (mixMode != Automix.OFF) Ink.ink else OFF), touch = 10.dp) { Automix.cycleMode() }
+                                        Word("stop", pixel(14.sp, if (n.playing) SAID else OFF), touch = 10.dp) { Sound.stop(); onClose() }
+                                    }
                                 }
                             }
+                            Spacer(Modifier.height(12.dp))
+                            val artistSp = when (nameSize) { "small" -> 88.sp; "large" -> 152.sp; else -> 120.sp }
+                            if (marqueeOn) Marquee(n.song.artist, n.playing, Modifier.fillMaxWidth()
+                                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(n.song) }), size = artistSp)
+                            else BasicText(
+                                n.song.artist.uppercase(),
+                                style = headline(artistSp * 0.45f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)
+                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(n.song) }),
+                            )
                         }
-                        Spacer(Modifier.height(12.dp))
-                        val artistSp = when (nameSize) { "small" -> 88.sp; "large" -> 152.sp; else -> 120.sp }
-                        if (marqueeOn) Marquee(n.song.artist, n.playing, Modifier.fillMaxWidth()
-                            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(n.song) }), size = artistSp)
-                        else BasicText(
-                            n.song.artist.uppercase(),
-                            style = headline(artistSp * 0.45f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)
-                                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(n.song) }),
-                        )
                     }
+                    if (fold && !fullScreen) Spacer(Modifier.windowInsetsPadding(WindowInsets.navigationBars))
                 }
             }
         }
@@ -346,6 +369,7 @@ private fun WidePlayer(
     marqueeOn: Boolean,
     nameSize: String,
     sing: Boolean,
+    romanOn: Boolean,
     lines: List<Line>?,
     lyric: Lyric?,
     scrub: Scrub,
@@ -506,6 +530,11 @@ private fun WidePlayer(
                             }
                         }
                         Spacer(Modifier.weight(1f))
+                        if (panel == "lyrics" && sing) {
+                            Word("ROMAN", pixel(13.sp, if (romanOn) Ink.ink else OFF), Modifier.padding(end = 20.dp), touch = 6.dp) {
+                                Lyrics.toggleRoman()
+                            }
+                        }
                         Word("STOP", pixel(13.sp, if (n.playing) SAID else OFF), touch = 6.dp) { Sound.stop(); onClose() }
                     }
 
@@ -1555,12 +1584,14 @@ fun rememberLyric(n: Now, lines: List<Line>?): Lyric? {
  * there; let go a few seconds and they follow the song again. Words with no times: all of them, scrolled.
  */
 @Composable
-private fun LyricsBlock(l: Lyric, modifier: Modifier) {
+private fun LyricsBlock(l: Lyric, modifier: Modifier, fill: Boolean = false, onTap: (() -> Unit)? = null) {
+    val tap by rememberUpdatedState(onTap)
     val drift = with(LocalDensity.current) { Motion.drift.roundToPx() }
     val scroll = androidx.compose.foundation.rememberScrollState()
     val scope = rememberCoroutineScope()
     var touched by remember { mutableLongStateOf(0L) }
     val untimed = l.lines.firstOrNull()?.let { it.at < 0 } == true
+    Lyrics.roman.collectAsState().value
     LaunchedEffect(touched) {
         if (touched == 0L) return@LaunchedEffect
         delay(4_000)
@@ -1574,9 +1605,11 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier) {
             .draggable(drag, androidx.compose.foundation.gestures.Orientation.Vertical, onDragStopped = { v ->
                 touched = nowMs()
                 scope.launch { scroll.animateScrollBy(-v * .25f, tween(Motion.ENTER * 3, easing = Motion.expo)) }
-            }),
+            })
+            .then(if (onTap == null) Modifier else Modifier.pointerInput(Unit) { detectTapGestures(onTap = { tap?.invoke() }) }),
     ) {
-        val k = minOf(maxHeight / 330.dp, maxWidth / 380.dp).coerceIn(.6f, 1.15f) * sizeMul
+        val k = minOf(maxHeight / 330.dp, maxWidth / (if (fill) 350.dp else 380.dp)).coerceIn(.6f, if (fill) 1.3f else 1.15f) * sizeMul
+        val ahead = if (fill) ((maxHeight / (56.dp * k)).toInt() - 2).coerceIn(3, 12) else 3
         val lines = l.lines
         androidx.compose.animation.Crossfade(untimed || touched != 0L, animationSpec = tween(Motion.ENTER, easing = Motion.expo), label = "all") { all ->
             if (all) {
@@ -1590,10 +1623,16 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier) {
                 Column(Modifier.fillMaxWidth().verticalScroll(scroll, enabled = false).padding(bottom = 80.dp)) {
                     lines.forEachIndexed { i, line ->
                         if (line.words.isBlank()) { if (untimed) Spacer(Modifier.height(12.dp * k)); return@forEachIndexed }
-                        BasicText(line.words.uppercase(), style = headline((if (untimed) 20.sp else 24.sp) * k, if (untimed || i == l.index) Ink.ink else Ink.dim),
-                            modifier = Modifier.fillMaxWidth().onPlaced { tops[i] = it.positionInParent().y.toInt() }.then(
+                        val ro = Lyrics.romanOf(line)
+                        Column(
+                            Modifier.fillMaxWidth().onPlaced { tops[i] = it.positionInParent().y.toInt() }.then(
                                 if (untimed) Modifier else Modifier.clickable(remember { MutableInteractionSource() }, indication = null,
-                                    onClick = felt { Sound.seek(line.at); touched = 0L })).padding(bottom = 12.dp * k))
+                                    onClick = felt { Sound.seek(line.at); touched = 0L })
+                            ).padding(bottom = 12.dp * k),
+                        ) {
+                            BasicText(line.words.uppercase(), style = headline((if (untimed) 20.sp else 24.sp) * k, if (untimed || i == l.index) Ink.ink else Ink.dim))
+                            if (ro.isNotEmpty()) BasicText(ro.lowercase(), style = pixel(13.sp * k, Ink.mid), modifier = Modifier.padding(top = 4.dp * k))
+                        }
                     }
                 }
             } else AnimatedContent(
@@ -1608,7 +1647,7 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier) {
                 // a line leaving is drawn with its own number over the next song's lyrics (a mix changes them under it): read
                 // as far as they go (line 80 of 28 crashed the computer, 2026-11-08)
                 val before = (i - 1 downTo 0).asSequence().mapNotNull { lines.getOrNull(it) }.firstOrNull { it.words.isNotBlank() }?.takeIf { sung != null }
-                val after = (i + 1 until lines.size).asSequence().map { lines[it] }.filter { it.words.isNotBlank() }.take(3).toList()
+                val after = (i + 1 until lines.size).asSequence().map { lines[it] }.filter { it.words.isNotBlank() }.take(ahead).toList()
                 Column(Modifier.fillMaxWidth()) {
                     before?.let {
                         BasicText(it.words.uppercase(), style = headline(20.sp * k, Ink.dim))
@@ -1625,6 +1664,9 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier) {
                             style = headline(size * k),
                         )
                         else FadeText(it.words.uppercase(), headline(size * k), from = Ink.dim)
+                        Lyrics.romanOf(it).takeIf { u -> u.isNotEmpty() }?.let { u ->
+                            BasicText(u.lowercase(), style = pixel(15.sp * k, Ink.mid), modifier = Modifier.padding(top = 8.dp * k))
+                        }
                         Spacer(Modifier.height(18.dp * k))
                     }
                     after.forEach {

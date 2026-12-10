@@ -69,6 +69,19 @@ object MotionFileCache {
         Here.work.launch { videoPath(sourceUrl) }
     }
 
+    fun cachedPath(sourceUrl: String): String? {
+        if (!sourceUrl.startsWith("https://")) return null
+        val fileName = "${md5(sourceUrl)}.mp4"
+        val dest = "$dir/$fileName"
+        return lock.run {
+            val fm = NSFileManager.defaultManager
+            if (fm.fileExistsAtPath(dest) && fileSize(fm, dest) > 1024L) {
+                touchFile(fm, dest)
+                dest
+            } else null
+        }
+    }
+
     @Suppress("unused")
     fun fetchVideo(sourceUrl: String, completion: (String?) -> Unit) {
         Here.work.launch {

@@ -2,12 +2,14 @@ package app.ink.music
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.abs
 
 /**
  * One sung line: when it starts (ms into the song; -1 for words with no times) and its words; [parts], where it's
- * timed word by word (Better Lyrics), each word with when it starts (its space kept in its text).
+ * timed word by word (Better Lyrics), each word with when it starts (its space kept in its text), and [roman]
+ * when Better Lyrics provides transliteration (romanization).
  */
-data class Line(val at: Long, val words: String, val parts: List<Pair<Long, String>> = emptyList())
+data class Line(val at: Long, val words: String, val parts: List<Pair<Long, String>> = emptyList(), val roman: String = "")
 
 /**
  * A song's lyrics, as the phone finds them (its Lyrics.kt): Better Lyrics' word by word first, else lrclib's synced
@@ -21,6 +23,12 @@ object Lyrics {
     val on: StateFlow<Boolean> = _on
     fun toggle() { _on.value = !_on.value; Store.set("lyrics", if (_on.value) "on" else "off") }
 
+    private val _roman = MutableStateFlow(Store.get("lyrics.roman") == "on")
+    val roman: StateFlow<Boolean> = _roman
+    fun toggleRoman() { _roman.value = !_roman.value; Store.set("lyrics.roman", if (_roman.value) "on" else "off") }
+    fun romanOf(l: Line): String =
+        if (_roman.value && l.roman.isNotBlank() && !l.roman.equals(l.words, ignoreCase = true)) l.roman else ""
+
     private val dir get() = File(Here.dir, "lyrics")
     private val retry = HashMap<String, Long>()
 
@@ -31,19 +39,27 @@ object Lyrics {
         val base = File(dir, sha1(key.encodeToByteArray()).hex()).getPath()
         val lrc = File("$base.lrc")
         val asked = File("$base.yt")
-        val better = File("$base.bl")
-        if (!better.exists()) {
+        val better = File("$base.bl2")
+        val roFile = File("$base.ro")
+        if (!better.exists() && s.duration > 0) {
             val timed = BetterLyrics.of(s.title, artist, s.duration / 1000, AGENT)
             if (timed != null) runCatching { dir.mkdirs(); better.writeText("") }
             if (!timed.isNullOrEmpty()) {
-                val lines = timed.map { Line(it.at, it.words, it.parts) }
-                runCatching { lrc.writeText(lrcOf(lines)) }
+                val lines = timed.map { Line(it.at, it.words, it.parts, it.roman) }
+                runCatching {
+                    lrc.writeText(lrcOf(lines))
+                    if (lines.any { it.roman.isNotEmpty() }) {
+                        roFile.writeText(JSONArray().apply {
+                            lines.forEach { l -> put(JSONObject().put("at", l.at).put("ro", l.roman)) }
+                        }.toString())
+                    }
+                }
                 return lines
             }
         }
         if (lrc.exists()) runCatching { lrc.readText() }.getOrNull()?.let { text ->
             if (text.isBlank() && !asked.exists()) tube(s, lrc, asked)?.takeIf { it.isNotEmpty() }?.let { return it }
-            return parse(text).ifEmpty { plain(File("$base.txt")) }
+            return withRoman(parse(text), roFile).ifEmpty { plain(File("$base.txt")) }
         }
         if ((retry[key] ?: 0L) > nowMs()) return null
         val got = ask(artist, s.title, s.album, s.duration / 1000)
@@ -55,6 +71,21 @@ object Lyrics {
         runCatching { dir.mkdirs(); lrc.writeText(got.first); File("$base.txt").writeText(got.second) }
         if (got.first.isBlank()) tube(s, lrc, asked)?.takeIf { it.isNotEmpty() }?.let { return it }
         return parse(got.first).ifEmpty { plain(got.second) }
+    }
+
+    private fun withRoman(lines: List<Line>, f: File): List<Line> {
+        if (!f.exists() || lines.isEmpty()) return lines
+        val by = runCatching {
+            val a = JSONArray(f.readText())
+            (0 until a.length()).associate { i ->
+                val o = a.getJSONObject(i)
+                o.getLong("at") to o.optString("ro")
+            }
+        }.getOrNull() ?: return lines
+        if (by.isEmpty()) return lines
+        val times = by.keys.sorted()
+        fun near(at: Long) = times.minByOrNull { abs(it - at) }?.takeIf { abs(it - at) <= 10 }
+        return lines.map { l -> near(l.at)?.let(by::get)?.takeIf { it.isNotBlank() }?.let { ro -> l.copy(roman = ro) } ?: l }
     }
 
     private fun plain(text: String): List<Line> =

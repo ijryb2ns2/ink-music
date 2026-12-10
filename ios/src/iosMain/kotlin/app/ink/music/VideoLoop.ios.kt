@@ -24,8 +24,6 @@ import platform.AVFoundation.muted
 import platform.AVFoundation.pause
 import platform.AVFoundation.play
 import platform.AVFoundation.preventsDisplaySleepDuringVideoPlayback
-import platform.AVFoundation.readyForDisplay
-import platform.AVFoundation.removeAllItems
 import platform.CoreGraphics.CGRectMake
 import platform.Foundation.NSURL
 import platform.QuartzCore.CATransaction

@@ -59,10 +59,11 @@ object MotionCover {
     fun of(artist: String, album: String): String? {
         if (artist.isBlank() || album.isBlank()) return null
         val key = Search.fold("$artist / $album")
-        lock.run {
+        val cached = lock.run {
             load()
-            known[key]?.let { (url, at) -> if (url != null || nowMs() - at < 7 * 86_400_000L) return url }
+            known[key]?.takeIf { (url, at) -> url != null || nowMs() - at < 7 * 86_400_000L }
         }
+        if (cached != null) return cached.first
         var asked: Result<String?> = Result.failure(IllegalStateException("no pass"))
         for (n in 0 until 4) {
             val bearer = lock.run { pass() } ?: return null
@@ -92,10 +93,11 @@ object MotionCover {
     fun ofArtist(artist: String): String? {
         if (artist.isBlank()) return null
         val key = "artist:" + Search.fold(artist)
-        lock.run {
+        val cached = lock.run {
             load()
-            known[key]?.let { (url, at) -> if (url != null || nowMs() - at < 7 * 86_400_000L) return url }
+            known[key]?.takeIf { (url, at) -> url != null || nowMs() - at < 7 * 86_400_000L }
         }
+        if (cached != null) return cached.first
         var asked: Result<String?> = Result.failure(IllegalStateException("no pass"))
         for (n in 0 until 4) {
             val bearer = lock.run { pass() } ?: return null
@@ -263,10 +265,11 @@ object SpotifyHanded {
     fun canvas(title: String, artist: String): String? {
         val p = _pass.value?.takeIf { it.fresh } ?: return null
         val key = Search.fold("$artist / $title")
-        lock.run {
+        val cached = lock.run {
             load()
-            kept[key]?.let { (u, at) -> if (u != null || nowMs() - at < 7 * 86_400_000L) return u }
+            kept[key]?.takeIf { (u, at) -> u != null || nowMs() - at < 7 * 86_400_000L }
         }
+        if (cached != null) return cached.first
         val uri = runCatching { track(title, artist, p) }.getOrNull() ?: return null
         val url = runCatching { canvasOf(uri, p) }.getOrNull()
         lock.run {

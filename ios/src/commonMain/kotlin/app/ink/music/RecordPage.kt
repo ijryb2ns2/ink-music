@@ -155,6 +155,7 @@ fun Record(a: Album, onClose: () -> Unit) {
             item {
                 BoxWithConstraints(Modifier.widthIn(max = 820.dp).fillMaxWidth().cascade(0, opened)) {
                     val wide = maxWidth >= 600.dp
+                    val side = minOf(maxWidth, 560.dp)
                     val meta = @Composable {
                         Column {
                             BasicText(a.title.uppercase(), style = headline(36.sp), maxLines = 3, overflow = TextOverflow.Ellipsis)
@@ -187,7 +188,7 @@ fun Record(a: Album, onClose: () -> Unit) {
                             Box(Modifier.weight(1f)) { meta() }
                         } else {
                             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                Box(Modifier.size(minOf(maxWidth, 560.dp))) {
+                                Box(Modifier.size(side)) {
                                     Cover(a.cover, 1200, a.title, Modifier.fillMaxSize())
                                     MovingCover(a.artist, a.title, a.title, true, Modifier.fillMaxSize())
                                 }

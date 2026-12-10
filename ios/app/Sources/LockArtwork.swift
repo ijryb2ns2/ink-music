@@ -10,9 +10,11 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
     static let shared = SwiftLockArtwork()
 
     func isSupported() -> Bool {
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             return !MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys.isEmpty
         }
+        #endif
         return false
     }
 
@@ -25,6 +27,7 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         tallPreviewUrl: String?,
         fallbackImage: UIImage?
     ) -> [AnyHashable: Any] {
+        #if compiler(>=6.2)
         guard #available(iOS 26.0, *) else { return [:] }
         let supportedKeys = Set(MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys)
         var entries: [AnyHashable: Any] = [:]
@@ -54,8 +57,12 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         }
 
         return entries
+        #else
+        return [:]
+        #endif
     }
 
+    #if compiler(>=6.2)
     @available(iOS 26.0, *)
     private func makeAnimatedArtwork(
         artworkId: String,
@@ -174,6 +181,7 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
             return false
         }
     }
+    #endif
 }
 
 private final class OnceCompletion<Value>: @unchecked Sendable {

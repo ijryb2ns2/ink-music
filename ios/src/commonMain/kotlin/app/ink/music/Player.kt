@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,6 +53,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -113,6 +115,8 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.chrisbanes.haze.hazeSource
+import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
@@ -128,6 +132,7 @@ import kotlin.math.atan2
 
 /** The player's small words, a size up from the library's and brighter: they're read over the cover's look, not black. */
 private val SMALL = 13.sp
+private val TOP = 15.sp
 private val SAID = Ink.ink.copy(alpha = .75f)
 private val OFF = Ink.ink.copy(alpha = .32f)
 /** The soft strip over a black bar (the phone's BAND). */
@@ -172,12 +177,17 @@ fun Player(n: Now, onClose: () -> Unit) {
         val cover = rememberCover(n.song.cover, 1200)
         val stationColor = remember(n.song.id, n.song.kind) { if (n.song.kind == "station") Color(StationSleeve.colorOf(n.song.id)) else null }
         val accent by animateColorAsState(stationColor ?: cover?.accent ?: Ink.ink, tween(Motion.ENTER), label = "accent")
-        Box(Modifier.fillMaxSize()) { Backdrop(cover, n) }
+        val frost = rememberHazeState()
+        Box(Modifier.fillMaxSize().hazeSource(frost).background(Ink.black)) { Backdrop(cover, n) }
         val sing by Lyrics.on.collectAsState()
         val romanOn by Lyrics.roman.collectAsState()
         val lines = rememberLines(n.song, sing)
         val lyric = rememberLyric(n, lines)
         val fullScreen by PlayerLook.fullScreen.collectAsState()
+        androidx.compose.runtime.DisposableEffect(fullScreen) {
+            FullScreenBridge.set(fullScreen)
+            onDispose { FullScreenBridge.set(false) }
+        }
         val marqueeOn by PlayerLook.marquee.collectAsState()
         val nameSize by PlayerLook.nameSize.collectAsState()
         val look by Looks.on.collectAsState()
@@ -222,14 +232,35 @@ fun Player(n: Now, onClose: () -> Unit) {
                 )
             } else {
                 var folded by remember { mutableStateOf(false) }
+                var sleepUp by remember { mutableStateOf(false) }
+                val sleepAt by Sleep.at.collectAsState()
                 val fold = folded && lyric != null
                 LaunchedEffect(sing, lyric == null) { if (!sing || lyric == null) folded = false }
-                Column(Modifier.fillMaxSize().then(if (fullScreen) Modifier.padding(top = 10.dp) else Modifier.windowInsetsPadding(WindowInsets.statusBars))) {
+                val topInsets = if (fullScreen) WindowInsets.displayCutout else WindowInsets.statusBars.union(WindowInsets.displayCutout)
+                Column(Modifier.fillMaxSize().windowInsetsPadding(topInsets)) {
                     Fit(least = 12f / 13) {
                         Centred(
-                            start = { Word(if (n.count > 1) "${n.index + 1} of ${n.count}" else "queue", pixel(SMALL, SAID), touch = 10.dp) { queueUp = true } },
-                            middle = { Box(Modifier.padding(10.dp)) { Sprite(SPEAKER, SAID, 2.dp) } },
-                            end = { Pixel(CLOSE, "close", SAID, onClick = onClose) },
+                            start = {
+                                if (n.song.kind != "station" && n.song.kind != "episode") {
+                                    val fadesLabel = when (mixMode) { Automix.AUTOMIX -> "automix"; Automix.CROSSFADE -> "xfade"; else -> "no fades" }
+                                    Word(fadesLabel, pixel(TOP, if (mixMode != Automix.OFF) Ink.ink else SAID), touch = 10.dp) { Automix.cycleMode() }
+                                }
+                            },
+                            middle = { Pixel(CLOSE, "close", SAID, cell = 3.dp, onClick = onClose) },
+                            end = {
+                                val left by produceState(0L, sleepAt) {
+                                    while (sleepAt > 0L) { value = sleepAt - nowMs(); delay(15_000) }
+                                    value = 0L
+                                }
+                                val said = when {
+                                    sleepAt == Sleep.END_OF_SONG -> "sleep: song end"
+                                    sleepAt > 0L -> "sleep ${((left + 59_999L) / 60_000L).coerceAtLeast(1)}m"
+                                    else -> "sleep"
+                                }
+                                Word(said, pixel(TOP, if (sleepAt != 0L || sleepUp) Ink.ink else SAID), touch = 10.dp) {
+                                    if (sleepAt != 0L) Sleep.set(null) else sleepUp = !sleepUp
+                                }
+                            },
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
                         )
                     }
@@ -253,10 +284,11 @@ fun Player(n: Now, onClose: () -> Unit) {
                                     }
                                     Spacer(Modifier.height(12.dp))
                                 } else Box(Modifier.fillMaxSize()) {
+                                    val cap = if (maxW < 600.dp) Dp.Infinity else 420.dp
                                     val body = @Composable { room: Dp ->
                                         Column {
                                             Scrubber(n, accent, scrub, mixing = mixing, mixThrough = mixThrough)
-                                            Song(n, dir, scrub, room, mixing = mixing, mixThrough = mixThrough, onBack = { dir = -1 }, onNext = { dir = 1 })
+                                            Song(n, dir, scrub, room, cap = cap, mixing = mixing, mixThrough = mixThrough, onBack = { dir = -1 }, onNext = { dir = 1 })
                                         }
                                     }
                                     SubcomposeLayout(Modifier.fillMaxSize()) { c ->
@@ -264,13 +296,13 @@ fun Player(n: Now, onClose: () -> Unit) {
                                         val whole = subcompose("whole") { body(Dp.Infinity) }.map { it.measure(loose) }
                                         val over = whole.sumOf { it.height } - c.maxHeight
                                         val placed = if (over <= 0) whole else {
-                                            val side = minOf(c.maxWidth.toDp(), 420.dp)
+                                            val side = minOf(c.maxWidth.toDp(), cap)
                                             val room = (side - over.toDp() - 4.dp).coerceAtLeast(140.dp)
                                             subcompose("fit") { body(room) }.map { it.measure(loose) }
                                         }
                                         val h = placed.sumOf { it.height }
                                         val top = ((c.maxHeight - h).coerceAtLeast(0) / 1.4f).toInt()
-                                        layout(c.maxWidth, c.maxHeight) { var y = top; placed.forEach { it.place(0, y); y += it.height } }
+                                        layout(c.maxWidth, c.maxHeight) { var y = top; placed.forEach { it.place((c.maxWidth - it.width) / 2, y); y += it.height } }
                                     }
                                 }
                             }
@@ -286,60 +318,64 @@ fun Player(n: Now, onClose: () -> Unit) {
                         val through = mixThrough
                         if (m != null && through != null) MixBar(m, n.song, through, accent)
                     }
-                    // full-bleed controls over a soft gradient scrim; folded away when tapping iPhone lyrics
+                    // Android-style controls on Ink black with softEdge feather above; folded away when tapping iPhone lyrics
                     AnimatedVisibility(
                         visible = !fold,
                         enter = expandVertically(tween(Motion.ENTER, easing = Motion.expo), expandFrom = Alignment.Top) + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
                         exit = shrinkVertically(tween(Motion.EXIT, easing = Motion.expo), shrinkTowards = Alignment.Top) + fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
                     ) {
-                        Column(
-                            Modifier.fillMaxWidth()
-                                .background(
-                                    Brush.verticalGradient(
-                                        0f to Color.Transparent,
-                                        0.25f to Ink.black.copy(alpha = 0.56f),
-                                        0.72f to Ink.black.copy(alpha = 0.82f),
-                                        1f to Ink.black.copy(alpha = 0.94f),
-                                    ),
-                                )
-                                .then(if (fullScreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars))
-                                .padding(top = 14.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            Row(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Pixel(SHUFFLE, if (n.shuffle) "shuffle, on" else "shuffle, off", if (n.shuffle) Ink.ink else OFF) { Sound.shuffle() }
-                                Pixel(BACK, "back", Ink.ink, cell = 3.dp) { dir = -1; Sound.previous() }
-                                Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
-                                Pixel(NEXT, "next", Ink.ink, cell = 3.dp) { dir = 1; Sound.next() }
-                                Pixel(if (n.repeat == Now.REPEAT_ONE) REPEAT_ONE else REPEAT, "repeat", if (n.repeat != Now.REPEAT_OFF) Ink.ink else OFF) { Sound.repeat() }
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            Box(Modifier.widthIn(max = 560.dp).fillMaxWidth()) {
-                                Fit(least = 12f / 14) {
-                                    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Word("up next", pixel(14.sp, SAID), touch = 10.dp) { queueUp = true }
-                                        val none = sing && lines?.isEmpty() == true
-                                        Word(if (none) "no lyrics" else "lyrics", pixel(14.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
-                                        if (sing) Word("roman", pixel(14.sp, if (romanOn) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggleRoman() }
-                                        val mixLabel = when (mixMode) { Automix.AUTOMIX -> "automix"; Automix.CROSSFADE -> "xfade"; else -> "mix off" }
-                                        Word(mixLabel, pixel(14.sp, if (mixMode != Automix.OFF) Ink.ink else OFF), touch = 10.dp) { Automix.cycleMode() }
-                                        Word("stop", pixel(14.sp, if (n.playing) SAID else OFF), touch = 10.dp) { Sound.stop(); onClose() }
+                        Column(Modifier.fillMaxWidth()) {
+                            Box(Modifier.fillMaxWidth().height(BAND).softEdge(frost, towardBottom = true))
+                            Column(
+                                Modifier.fillMaxWidth()
+                                    .background(Ink.black)
+                                    .then(if (fullScreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                                    .padding(top = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Row(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Pixel(SHUFFLE, if (n.shuffle) "shuffle, on" else "shuffle, off", if (n.shuffle) Ink.ink else OFF) { Sound.shuffle() }
+                                    Pixel(BACK, "back", Ink.ink, cell = 3.dp) { dir = -1; Sound.previous() }
+                                    Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
+                                    Pixel(NEXT, "next", Ink.ink, cell = 3.dp) { dir = 1; Sound.next() }
+                                    Pixel(if (n.repeat == Now.REPEAT_ONE) REPEAT_ONE else REPEAT, "repeat", if (n.repeat != Now.REPEAT_OFF) Ink.ink else OFF) { Sound.repeat() }
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Box(Modifier.widthIn(max = 560.dp).fillMaxWidth()) {
+                                    if (sleepUp) {
+                                        Fit(least = 12f / 16) {
+                                            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                listOf(15 to "15m", 30 to "30m", 45 to "45m", 60 to "60m", 0 to "end of song").forEach { (mins, word) ->
+                                                    Word(word, pixel(14.sp, SAID), touch = 10.dp) { Sleep.set(mins); sleepUp = false }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        Fit(least = 12f / 14) {
+                                            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                Word("up next", pixel(16.sp, SAID), touch = 10.dp) { queueUp = true }
+                                                val none = sing && lines?.isEmpty() == true
+                                                Word(if (none) "no lyrics" else "lyrics", pixel(16.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
+                                                if (sing && !none) Word("roman", pixel(16.sp, if (romanOn) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggleRoman() }
+                                                Word("stop", pixel(16.sp, if (n.playing) SAID else OFF), touch = 10.dp) { Sound.stop(); onClose() }
+                                            }
+                                        }
                                     }
                                 }
+                                Spacer(Modifier.height(12.dp))
+                                val artistSp = when (nameSize) { "small" -> 88.sp; "large" -> 152.sp; else -> 120.sp }
+                                if (marqueeOn) Marquee(n.song.artist, n.playing, Modifier.fillMaxWidth()
+                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(n.song) }), size = artistSp)
+                                else BasicText(
+                                    n.song.artist.uppercase(),
+                                    style = headline(artistSp * 0.45f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)
+                                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(n.song) }),
+                                )
                             }
-                            Spacer(Modifier.height(12.dp))
-                            val artistSp = when (nameSize) { "small" -> 88.sp; "large" -> 152.sp; else -> 120.sp }
-                            if (marqueeOn) Marquee(n.song.artist, n.playing, Modifier.fillMaxWidth()
-                                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(n.song) }), size = artistSp)
-                            else BasicText(
-                                n.song.artist.uppercase(),
-                                style = headline(artistSp * 0.45f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)
-                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(n.song) }),
-                            )
                         }
                     }
                     if (fold && !fullScreen) Spacer(Modifier.windowInsetsPadding(WindowInsets.navigationBars))
@@ -894,6 +930,7 @@ private fun Song(
     scrub: Scrub,
     room: Dp,
     small: Boolean = false,
+    cap: Dp = 420.dp,
     mixing: Automix.Mixing? = null,
     mixThrough: Float? = null,
     onBack: () -> Unit,
@@ -931,7 +968,7 @@ private fun Song(
             }
         } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
             BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                val side = minOf(maxWidth, 420.dp, room)
+                val side = minOf(maxWidth, cap, room)
                 Sleeve(t, side, Modifier.clickwheel({ live }, scrub, onBack, onNext), mixing, mixThrough)
             }
             Spacer(Modifier.height(20.dp))
@@ -1338,7 +1375,11 @@ private fun MoreMenu(
         ),
         listOf(
             "mini player" to onOpenNow,
-            "full screen" to { PlayerLook.setFullScreen(!PlayerLook.fullScreen.value); onOpenPlayer() },
+            "full screen: ${if (PlayerLook.fullScreen.collectAsState().value) "on" else "off"}" to {
+                val next = !PlayerLook.fullScreen.value
+                PlayerLook.setFullScreen(next)
+                if (next) onOpenPlayer()
+            },
         ),
         if (sleepAt == 0L) {
             listOf(15, 30, 60).map { m -> "sleep in $m min" to { Sleep.set(m) } } +

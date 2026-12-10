@@ -52,20 +52,21 @@ val LocalCoverRoom = compositionLocalOf { Dp.Infinity }
 fun Centred(start: @Composable () -> Unit, middle: @Composable () -> Unit, end: @Composable () -> Unit, modifier: Modifier = Modifier) {
     androidx.compose.ui.layout.Layout(listOf(start, middle, end), modifier) { (s, m, e), c ->
         val loose = c.copy(minWidth = 0, minHeight = 0)
-        val ps = s.first().measure(loose)
-        val pe = e.first().measure(loose)
-        val pm = m.first().measure(loose)
-        val h = maxOf(ps.height, pm.height, pe.height)
+        val ps = s.firstOrNull()?.measure(loose)
+        val pe = e.firstOrNull()?.measure(loose)
+        val pm = m.firstOrNull()?.measure(loose)
+        val h = maxOf(ps?.height ?: 0, pm?.height ?: 0, pe?.height ?: 0)
         // measured unbounded (Fit asking its own width): the three with a little room between
-        val w = if (c.hasBoundedWidth) c.maxWidth else ps.width + pm.width + pe.width + 2 * 12.dp.roundToPx()
+        val w = if (c.hasBoundedWidth) c.maxWidth else (ps?.width ?: 0) + (pm?.width ?: 0) + (pe?.width ?: 0) + 2 * 12.dp.roundToPx()
         layout(w, h) {
-            val gapStart = ps.width
-            val gapEnd = w - pe.width
-            val centre = (w - pm.width) / 2
-            val x = if (centre >= gapStart && centre + pm.width <= gapEnd) centre else (gapStart + gapEnd - pm.width) / 2
-            ps.place(0, (h - ps.height) / 2)
-            pm.place(x, (h - pm.height) / 2)
-            pe.place(w - pe.width, (h - pe.height) / 2)
+            val gapStart = ps?.width ?: 0
+            val gapEnd = w - (pe?.width ?: 0)
+            val mw = pm?.width ?: 0
+            val centre = (w - mw) / 2
+            val x = if (centre >= gapStart && centre + mw <= gapEnd) centre else (gapStart + gapEnd - mw) / 2
+            ps?.place(0, (h - ps.height) / 2)
+            pm?.place(x, (h - pm.height) / 2)
+            pe?.place(w - pe.width, (h - pe.height) / 2)
         }
     }
 }

@@ -62,6 +62,21 @@ object PlayerLook {
     fun setFullScreen(on: Boolean) { _fullScreen.value = on; Store.set("look.fullScreen", if (on) "on" else "off") }
 }
 
+interface FullScreenDriver {
+    fun setFullScreen(hidden: Boolean)
+}
+
+/** Syncs full-screen player state to the SwiftUI WindowGroup so status bar & home indicator hide cleanly. */
+object FullScreenBridge {
+    var driver: FullScreenDriver? = null
+    private var current = false
+    fun set(hidden: Boolean) {
+        if (current == hidden) return
+        current = hidden
+        driver?.setFullScreen(hidden)
+    }
+}
+
 /**
  * Audio & source preferences (as Android's Sound & Music settings): server stream quality, soft pause/resume fade,
  * YouTube Music history reporting, and songs-only mode (hide music videos).

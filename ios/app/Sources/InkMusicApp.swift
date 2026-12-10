@@ -5,6 +5,10 @@ import InkMusic
 // edge (they keep clear of the notch and the home bar themselves), always dark
 @main
 struct InkMusicApp: App {
+    init() {
+        AudioFilterBridge.shared.driver = SwiftAudioCrossover.shared
+    }
+
     var body: some Scene {
         WindowGroup {
             Screens().ignoresSafeArea().preferredColorScheme(.dark).statusBarHidden(false)

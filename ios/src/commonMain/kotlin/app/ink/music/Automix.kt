@@ -2,17 +2,58 @@ package app.ink.music
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.roundToLong
+import kotlin.math.sin
 
 /**
- * Transitions on the iPhone / iPad (2026-12-10): crossfade and automix (two players pre-loaded ahead and blending
- * equal-power, with vocal protection from timed lyrics in automix v2), blend duration, v1/v2 style, and transition
- * log shown in Settings.
+ * Transitions on the iPhone / iPad (matching desktop Crossfade.kt): off, crossfade, or automix (silence/fade-out/cold
+ * trimming, beat-matching on bar boundaries, drop alignment, key harmony, bidirectional Vocals.check, equal-power /
+ * v1 / cold gain curves, bass/top crossover filtering, and loudness ride/keep).
  */
 object Automix {
     const val OFF = "off"
     const val CROSSFADE = "crossfade"
     const val AUTOMIX = "automix"
     val LENGTHS = listOf(0, 6, 12, 20)
+
+    private const val FADE = 6_000L
+    private const val COLD = 2_000L
+    private const val SURE = Beat.SURE
+    private const val LOOSE = 2.8
+
+    data class Beats(
+        val period: Double,
+        val first: Double,
+        val sure: Double,
+        val downbeat: Double = first,
+        val bars: List<Beat.Bar> = emptyList(),
+    ) {
+        val bpm get() = 60_000.0 / period
+        fun barNear(t: Double) = downbeat + kotlin.math.round((t - downbeat) / (4 * period)).toLong() * 4 * period
+    }
+
+    data class Ends(
+        val lastSound: Long,
+        val handover: Long,
+        val firstSound: Long,
+        val tail: Beats?,
+        val head: Beats?,
+        val duration: Long,
+        val tailKey: Key.Found? = null,
+        val headKey: Key.Found? = null,
+        val headLv: FloatArray = FloatArray(0),
+        val tailLv: FloatArray = FloatArray(0),
+        val tailFrom: Long = 0,
+        val fullAt: Long = 0,
+        val fading: Long? = null,
+        val cold: Boolean = false,
+        val startsCold: Boolean = false,
+        val plain: Long = 0,
+    )
 
     data class Mixing(
         val fromId: String,
@@ -27,7 +68,24 @@ object Automix {
         fun through(now: Long): Float? = if (length <= 0 || now >= start + length + 50) null else ((now - start).toFloat() / length).coerceIn(0f, 1f)
     }
 
-    data class MixPoint(val songId: String, val cutMs: Long, val duration: Long, val fadeMs: Long)
+    data class MixPoint(
+        val songId: String,
+        val cutMs: Long,
+        val duration: Long,
+        val fadeMs: Long,
+        val startMs: Long = 0L,
+        val speed: Double = 1.0,
+        val filter: Boolean = false,
+        val hold: Double = 0.0,
+        val cold: Boolean = false,
+        val v1: Boolean = false,
+        val matched: Boolean = false,
+        val bpmFrom: Double = 0.0,
+        val bpmTo: Double = 0.0,
+        val camelotFrom: String? = null,
+        val camelotTo: String? = null,
+        val note: String = "",
+    )
 
     private val _mode = MutableStateFlow(
         Store.get("transitions")?.takeIf { it == OFF || it == CROSSFADE || it == AUTOMIX } ?: AUTOMIX,
@@ -94,6 +152,27 @@ object Automix {
         Store.set("transitions.v1", if (on) "1" else "0")
     }
 
+    /** Automix v1 gains (desktop Crossfade.gainsV1). */
+    fun gainsV1(k: Double, hold: Double, matched: Boolean): Pair<Double, Double> {
+        if (k >= 1.0) return 1.0 to 0.0
+        val kOld = if (hold > 0.0) ((k - 0.8 * hold) / (1.0 - 0.8 * hold)).coerceIn(0.0, 1.0) else k
+        val kNew = if (hold > 0.0) (k / (1.0 - 0.5 * hold)).coerceIn(0.0, 1.0) else k
+        return if (matched) (sin(kNew * PI / 2.0) + kNew) / 2.0 to (cos(kOld * PI / 2.0) + 1.0 - kOld) / 2.0
+        else sin(kNew * PI / 2.0) to cos(kOld * PI / 2.0)
+    }
+
+    /** Automix v2 / Crossfade / Cold gains (desktop Crossfade.gains). */
+    fun gains(k: Double, hold: Double, matched: Boolean, cold: Boolean): Pair<Double, Double> {
+        if (k >= 1.0) return 1.0 to 0.0
+        if (cold) return sin(k * PI / 2.0) to (1.0 - k * k * k * k)
+        val kOld = if (hold > 0.0) ((k - 0.8 * hold) / (1.0 - 0.8 * hold)).coerceIn(0.0, 1.0) else k
+        val kNew = if (hold > 0.0) (k / (1.0 - 0.5 * hold)).coerceIn(0.0, 1.0) else k
+        if (matched) {
+            return sin((2.0 * kNew).coerceAtMost(1.0) * PI / 2.0) to (if (kOld < 0.5) 1.0 else cos((2.0 * kOld - 1.0) * PI / 2.0))
+        }
+        return sin(kNew * PI / 2.0) to cos(kOld * PI / 2.0)
+    }
+
     fun plan(
         cur: Song,
         next: Song?,
@@ -101,10 +180,14 @@ object Automix {
         shuffled: Boolean,
         repeating: Int,
         queueAllSameAlbum: Boolean = true,
-        lyrics: List<Line>? = null,
+        es: Ends? = null,
+        en: Ends? = null,
+        vo: List<LongRange>? = null,
+        vn: List<LongRange>? = null,
     ): MixPoint? {
         val m = _mode.value
-        if (m == OFF || repeating == Now.REPEAT_ONE || next == null || duration < 20_000L) {
+        val dur = es?.duration?.takeIf { it > 0 } ?: duration
+        if (m == OFF || repeating == Now.REPEAT_ONE || next == null || dur < FADE * 3) {
             _point.value = null
             return null
         }
@@ -118,34 +201,220 @@ object Automix {
             _point.value = null
             return null
         }
-        val chosenSec = _lengthSec.value
+
+        val v1On = m == AUTOMIX && _v1.value
+        val chosen = _lengthSec.value * 1_000L
+
+        if (es != null && en != null) {
+            if (m == AUTOMIX) {
+                matched(cur, es, en, chosen, v1On, vo, vn)?.let {
+                    _point.value = it
+                    return it
+                }
+            }
+            if (es.cold && !v1On) {
+                val fade = if (en.startsCold) 500L else COLD
+                return MixPoint(
+                    songId = cur.id,
+                    cutMs = (es.lastSound - fade).coerceAtLeast(0L),
+                    duration = dur,
+                    fadeMs = fade,
+                    startMs = en.firstSound,
+                    cold = true,
+                    note = "cold",
+                ).also { _point.value = it }
+            }
+            var cut = when {
+                chosen > 0 -> (es.lastSound - chosen).coerceAtLeast(es.tailFrom)
+                v1On && es.plain > 0 -> es.plain
+                else -> es.handover
+            }
+            val clash = Key.clash(es.tailKey, en.headKey)
+            var fade = (es.lastSound - cut).coerceIn(2_000L, maxOf(12_000L, chosen)).let {
+                if (clash && chosen == 0L) it.coerceAtMost(5_000L) else it
+            }
+            var note = if (clash) "key-clash" else "trimmed"
+            if (m == AUTOMIX && !v1On && !vo.isNullOrEmpty() && !vn.isNullOrEmpty()) {
+                val hold0 = ((en.fullAt - en.firstSound).toDouble() / fade).coerceIn(0.0, 0.7)
+                fun check(a: Long, f: Long) = Vocals.check(vo, a.toDouble(), 1.0, vn, en.firstSound.toDouble(), f) { k -> gains(k, hold0, false, false) }
+                val was = check(cut, fade)
+                if (!was.clean) {
+                    val lineEnd = vo.firstOrNull { cut in it }?.last?.plus(100)?.takeIf { it <= es.lastSound - 3_000L }
+                    val tries = listOfNotNull(cut, lineEnd).flatMap { a ->
+                        val most = (es.lastSound - a).coerceIn(2_000L, fade)
+                        generateSequence(most) { it - 1_000L }.takeWhile { it >= 2_000L }.map { a to it }.toList()
+                    }.filter { (a, _) -> a >= es.tailFrom }
+                    val best = tries.minByOrNull { (a, f) -> check(a, f).cost + (fade - f) / 4_000.0 }
+                    if (best != null) {
+                        val bc = check(best.first, best.second)
+                        cut = best.first
+                        fade = if (bc.clash > Vocals.MOST) best.second.coerceAtMost(4_000L) else best.second
+                        note += " · vocals"
+                    }
+                }
+            }
+            val hold = ((en.fullAt - en.firstSound).toDouble() / fade).coerceIn(0.0, 0.7)
+            return MixPoint(
+                songId = cur.id,
+                cutMs = cut,
+                duration = dur,
+                fadeMs = fade,
+                startMs = en.firstSound,
+                filter = m == AUTOMIX,
+                hold = hold,
+                v1 = v1On,
+                camelotFrom = es.tailKey?.camelot,
+                camelotTo = en.headKey?.camelot,
+                note = note,
+            ).also { _point.value = it }
+        }
+
+        // Fallback before PCM decode completes
         val baseMs = when {
-            chosenSec > 0 -> chosenSec * 1000L
-            m == AUTOMIX && _v1.value -> 12_000L
+            chosen > 0 -> chosen
+            v1On -> 12_000L
             m == AUTOMIX -> 8_000L
             else -> 6_000L
         }
-        var fadeMs = minOf(baseMs, (duration * 2 / 5).coerceAtLeast(4_000L))
-        var cutMs = duration - fadeMs
-        if (m == AUTOMIX && !_v1.value && chosenSec == 0 && !lyrics.isNullOrEmpty() && lyrics.first().at >= 0) {
-            val lastSung = lyrics.lastOrNull { it.at in (duration - 25_000L) until (duration - 3_500L) && it.words.isNotBlank() }
+        val fadeMs = minOf(baseMs, (dur * 2 / 5).coerceAtLeast(4_000L))
+        var cutMs = dur - fadeMs
+        if (m == AUTOMIX && !v1On && chosen == 0L && !vo.isNullOrEmpty()) {
+            val lastSung = vo.lastOrNull { it.last in (dur - 25_000L) until (dur - 3_500L) }
             if (lastSung != null) {
-                val safeCut = (lastSung.at + 2_200L).coerceIn(duration - 14_000L, duration - 4_500L)
-                if (safeCut > cutMs) {
-                    cutMs = safeCut
-                    fadeMs = (duration - cutMs).coerceIn(4_500L, 14_000L)
+                val safeCut = (lastSung.last + 200L).coerceIn(dur - 14_000L, dur - 4_500L)
+                if (safeCut > cutMs) cutMs = safeCut
+            }
+        }
+        val finalFade = (dur - cutMs).coerceIn(2_000L, maxOf(12_000L, chosen))
+        return MixPoint(
+            songId = cur.id,
+            cutMs = cutMs,
+            duration = dur,
+            fadeMs = finalFade,
+            filter = m == AUTOMIX,
+            v1 = v1On,
+            note = "duration-fallback",
+        ).also { _point.value = it }
+    }
+
+    private fun matched(
+        s: Song,
+        e: Ends,
+        next: Ends,
+        chosen: Long,
+        v1On: Boolean,
+        vo: List<LongRange>?,
+        vn: List<LongRange>?,
+    ): MixPoint? {
+        val a = e.tail ?: return null
+        val b = next.head ?: return null
+        val pa = listOf(1.0, 2.0, 0.5).map { a.period * it }.minByOrNull { abs(it / b.period - 1.0) }!!
+        val speed = pa / b.period
+        if (speed > 1.08 || speed < 0.97) return null
+        val needed = if (abs(speed - 1.0) <= 0.02) LOOSE else SURE
+        if (a.sure < needed || b.sure < needed) return null
+
+        val bar = 4.0 * b.period
+        var b0 = b.downbeat
+        while (b0 < next.firstSound - 60.0) b0 += bar
+        while (b0 - bar >= next.firstSound - 60.0) b0 -= bar
+
+        val latest = e.lastSound - 8.0 * pa
+        val outro = a.bars.withIndex().filter { (i, br) ->
+            i >= 4 && br.at in (e.lastSound - 36.0 * pa)..latest &&
+                br.loud < 0.67f * (i - 4 until i).map { a.bars[it].loud }.average()
+        }.lastOrNull()?.value?.at
+
+        val a0 = (outro ?: a.barNear(e.lastSound - 16.0 * pa).let { if (it > latest) it - 4.0 * a.period else it }).let { o ->
+            val f = e.fading?.toDouble() ?: return@let o
+            if (o <= f - 500.0) o else a.barNear(f - 500.0).let { if (it > f - 500.0) it - 4.0 * a.period else it }
+        }
+
+        var out = a0
+        var cut = (a0 - speed * b0).toLong()
+        val fit = Key.fit(e.tailKey, next.headKey)
+        var fade = (if (chosen > 0) {
+            min(chosen.toDouble(), (e.lastSound - cut) / speed).toLong().coerceIn(4_000L, maxOf(4_000L, chosen))
+        } else {
+            min((if (fit) 24 else 16) * b.period, (e.lastSound - cut) / speed).toLong().coerceIn(4_000L, if (fit) 20_000L else 14_000L)
+        }).let { f ->
+            listOf(e.duration, next.duration).filter { it > 0 }.minOrNull()?.let { d -> f.coerceAtMost((d * 2 / 5).coerceAtLeast(4_000L)) } ?: f
+        }
+
+        if (cut < e.duration - 25_000L + 500L || cut < a.first) return null
+
+        val bounds = 4_000.0..min(if (fit) 20_000.0 else 14_000.0, (e.lastSound - cut) / speed)
+        val drop = b.bars.withIndex().firstOrNull { (j, br) ->
+            j >= 2 && j + 1 < b.bars.size && br.at >= b0 + 2.0 * bar && br.at in bounds &&
+                (b.bars[j].loud + b.bars[j + 1].loud) >= 1.26f * (b.bars[j - 1].loud + b.bars[j - 2].loud)
+        }?.value?.at
+        if (drop != null && b.sure >= LOOSE && chosen == 0L && !v1On) {
+            fade = drop.toLong()
+        }
+
+        if (!vo.isNullOrEmpty() && !vn.isNullOrEmpty()) {
+            val hold0 = ((next.fullAt - b0) / fade).coerceIn(0.0, 0.7)
+            fun check(o: Double, f: Long) = Vocals.check(vo, o - speed * b0, speed, vn, 0.0, f) { k -> gains(k, hold0, true, false) }
+            val wasCheck = check(out, fade)
+            if (!wasCheck.clean) {
+                val step = (4.0 * b.period).toLong().coerceAtLeast(1_000L)
+                val tries = buildList {
+                    var f = fade - step
+                    while (f >= 4_000L) { add(out to f); f -= step }
+                    for (k in listOf(-1, 1, -2)) add(out + k * 4.0 * a.period to fade)
+                }.mapNotNull { (o, f) ->
+                    val c2 = (o - speed * b0).toLong()
+                    val f2 = min(f.toDouble(), (e.lastSound - c2) / speed).toLong()
+                    (o to f2).takeIf { o <= latest + 1.0 && c2 >= e.duration - 25_000L + 500L && c2 >= a.first && f2 >= 4_000L }
+                }
+                val safe = tries.firstOrNull { (o, f) -> check(o, f).clean }
+                    ?: tries.minByOrNull { (o, f) -> check(o, f).cost }?.takeIf { (o, f) -> check(o, f).cost < wasCheck.cost }
+                if (safe != null) {
+                    out = safe.first
+                    cut = (out - speed * b0).toLong()
+                    fade = safe.second
                 }
             }
         }
-        return MixPoint(cur.id, cutMs, duration, fadeMs).also { _point.value = it }
+
+        val clash = Key.clash(e.tailKey, next.headKey)
+        val hold = ((next.fullAt - b0) / fade).coerceIn(0.0, 0.7)
+        val speedStr = ((speed * 1000.0).roundToLong() / 1000.0).toString()
+        val bpmA = ((a.bpm * 10.0).roundToLong() / 10.0)
+        val bpmB = ((b.bpm * 10.0).roundToLong() / 10.0)
+        val keys = listOfNotNull(e.tailKey?.camelot, next.headKey?.camelot).takeIf { it.size == 2 }?.joinToString("->")
+        val note = buildString {
+            append("beat ${bpmA}->${bpmB}bpm ${speedStr}x")
+            if (keys != null) append(" · $keys")
+            if (clash) append(" · clash-filter")
+        }
+        return MixPoint(
+            songId = s.id,
+            cutMs = cut,
+            duration = e.duration,
+            fadeMs = fade,
+            startMs = 0L,
+            speed = speed,
+            filter = clash,
+            hold = hold,
+            cold = false,
+            v1 = v1On,
+            matched = true,
+            bpmFrom = a.bpm,
+            bpmTo = b.bpm,
+            camelotFrom = e.tailKey?.camelot,
+            camelotTo = next.headKey?.camelot,
+            note = note,
+        )
     }
 
     fun setPoint(p: MixPoint?) { _point.value = p }
 
-    fun beginFade(from: Song, into: Song, lengthMs: Long) {
+    fun beginFade(from: Song, into: Song, lengthMs: Long, note: String = "") {
         _point.value = null
         _mixing.value = Mixing(from.id, from.cover, from.title, from.album, into.id, nowMs(), lengthMs, _mode.value)
-        record("${from.title.lowercase()} -> ${into.title.lowercase()} · ${_mode.value} ${(lengthMs / 100) / 10.0}s")
+        val suffix = if (note.isNotBlank()) " · $note" else ""
+        record("${from.title.lowercase()} -> ${into.title.lowercase()} · ${_mode.value} ${(lengthMs / 100) / 10.0}s$suffix")
     }
 
     fun clearFade() { _mixing.value = null }

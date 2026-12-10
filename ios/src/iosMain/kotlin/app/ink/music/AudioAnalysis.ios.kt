@@ -1,0 +1,361 @@
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlinx.cinterop.BetaInteropApi::class)
+
+package app.ink.music
+
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.convert
+import kotlinx.cinterop.usePinned
+import kotlinx.coroutines.suspendCancellableCoroutine
+import platform.AVFAudio.AVFormatIDKey
+import platform.AVFAudio.AVLinearPCMBitDepthKey
+import platform.AVFAudio.AVLinearPCMIsBigEndianKey
+import platform.AVFAudio.AVLinearPCMIsFloatKey
+import platform.AVFAudio.AVLinearPCMIsNonInterleaved
+import platform.AVFAudio.AVNumberOfChannelsKey
+import platform.AVFAudio.AVSampleRateKey
+import platform.AVFoundation.AVAssetReader
+import platform.AVFoundation.AVAssetReaderStatusReading
+import platform.AVFoundation.AVAssetReaderTrackOutput
+import platform.AVFoundation.AVAssetTrack
+import platform.AVFoundation.AVMediaTypeAudio
+import platform.AVFoundation.AVPlayerItem
+import platform.AVFoundation.AVURLAsset
+import platform.AVFoundation.AVURLAssetPreferPreciseDurationAndTimingKey
+import platform.CoreAudioTypes.kAudioFormatLinearPCM
+import platform.CoreFoundation.CFRelease
+import platform.CoreMedia.CMBlockBufferCopyDataBytes
+import platform.CoreMedia.CMBlockBufferGetDataLength
+import platform.CoreMedia.CMSampleBufferGetDataBuffer
+import platform.CoreMedia.CMTimeGetSeconds
+import platform.CoreMedia.CMTimeMakeWithSeconds
+import platform.CoreMedia.CMTimeRangeMake
+import platform.Foundation.NSFileManager
+import platform.Foundation.NSHTTPURLResponse
+import platform.Foundation.NSURL
+import platform.Foundation.NSURLSession
+import platform.Foundation.downloadTaskWithURL
+import kotlin.coroutines.resume
+import kotlin.math.log10
+import kotlin.math.pow
+import kotlin.math.sqrt
+
+/** Swift-backed real-time crossover filter driver registered at app launch in InkMusicApp.swift. */
+interface AudioCrossoverDriver {
+    fun attach(item: AVPlayerItem, slot: Int)
+    fun setCutoffs(slot: Int, highPassHz: Float, lowPassHz: Float)
+}
+
+object AudioFilterBridge {
+    var driver: AudioCrossoverDriver? = null
+}
+
+/**
+ * Downloads audio files into a bounded LRU cache (`mix-cache/`) and decodes the head 20 s + tail 25 s
+ * at 22,050 Hz mono PCM via AVAssetReader, feeding Automix silence/cold/fade/beat/key analysis.
+ */
+object AudioAnalysis {
+    private const val RATE = 22_050
+    private const val MAX_FILE_BYTES = 32L * 1024L * 1024L
+    private const val MAX_CACHE_BYTES = 96L * 1024L * 1024L
+    private val EXTS = listOf("m4a", "mp3", "flac", "ogg", "wav")
+
+    private val guard = Guard()
+    private val endsMap = HashMap<String, Automix.Ends>()
+    private val inFlight = HashSet<String>()
+    private val attempts = HashMap<String, Int>()
+    private val cacheDir get() = File(Here.dir, "mix-cache")
+
+    fun endsOf(songId: String): Automix.Ends? = guard.run { endsMap[songId] }
+
+    private fun keyFor(songId: String): String = sha1(songId.encodeToByteArray()).hex().take(24)
+
+    fun cachedPath(songId: String): String? {
+        val key = keyFor(songId)
+        for (ext in EXTS) {
+            val f = File(cacheDir, "$key.$ext")
+            if (f.exists() && f.length() > 16_384L) return f.getPath()
+        }
+        return null
+    }
+
+    suspend fun prepare(
+        s: Song,
+        streamUrl: String,
+        needBeats: Boolean,
+        onReady: () -> Unit,
+    ) {
+        if (s.kind == "station" || s.kind == "episode") return
+        val shouldStart = guard.run {
+            val existing = endsMap[s.id]
+            if (existing != null && (!needBeats || (existing.tail != null && existing.head != null))) return
+            if (s.id in inFlight) return
+            if ((attempts[s.id] ?: 0) >= 3) return
+            inFlight += s.id
+            true
+        }
+        if (!shouldStart) return
+        try {
+            val path = cachedPath(s.id) ?: download(s.id, streamUrl)
+            if (path == null) {
+                guard.run { attempts[s.id] = (attempts[s.id] ?: 0) + 1 }
+                return
+            }
+            val parsed = Here.off { computeEnds(path, s.duration, needBeats) }
+            if (parsed != null) {
+                guard.run {
+                    if (endsMap.size > 40) {
+                        val drop = endsMap.keys.take(16)
+                        drop.forEach { endsMap.remove(it); attempts.remove(it) }
+                    }
+                    endsMap[s.id] = parsed
+                    attempts.remove(s.id)
+                }
+                onReady()
+            } else {
+                guard.run { attempts[s.id] = (attempts[s.id] ?: 0) + 1 }
+            }
+        } finally {
+            guard.run { inFlight -= s.id }
+        }
+    }
+
+    private suspend fun download(songId: String, url: String): String? {
+        val u = NSURL.URLWithString(url) ?: return null
+        cacheDir.mkdirs()
+        pruneCache()
+        val key = keyFor(songId)
+        return suspendCancellableCoroutine { cont ->
+            val task = NSURLSession.sharedSession.downloadTaskWithURL(u) { tmpUrl, response, error ->
+                if (error != null || tmpUrl == null) {
+                    cont.resume(null)
+                    return@downloadTaskWithURL
+                }
+                val http = response as? NSHTTPURLResponse
+                val code = http?.statusCode?.toInt() ?: 200
+                if (code >= 400) {
+                    cont.resume(null)
+                    return@downloadTaskWithURL
+                }
+                val expectedLen = http?.expectedContentLength ?: -1L
+                if (expectedLen > MAX_FILE_BYTES) {
+                    cont.resume(null)
+                    return@downloadTaskWithURL
+                }
+                val mime = http?.MIMEType?.lowercase().orEmpty()
+                val ext = when {
+                    "mpeg" in mime || "mp3" in mime -> "mp3"
+                    "flac" in mime -> "flac"
+                    "ogg" in mime -> "ogg"
+                    "wav" in mime -> "wav"
+                    else -> "m4a"
+                }
+                val destFile = File(cacheDir, "$key.$ext")
+                val destUrl = NSURL.fileURLWithPath(destFile.getPath())
+                val fm = NSFileManager.defaultManager
+                runCatching { fm.removeItemAtURL(destUrl, null) }
+                val moved = fm.moveItemAtURL(tmpUrl, destUrl, null)
+                if (moved && destFile.exists() && destFile.length() in 16_384L..MAX_FILE_BYTES) {
+                    cont.resume(destFile.getPath())
+                } else {
+                    destFile.delete()
+                    cont.resume(null)
+                }
+            }
+            cont.invokeOnCancellation { task.cancel() }
+            task.resume()
+        }
+    }
+
+    private fun pruneCache() {
+        val files = cacheDir.listFiles()?.toList().orEmpty()
+        var total = files.sumOf { it.length() }
+        if (total <= MAX_CACHE_BYTES) return
+        for (f in files.sortedBy { it.lastModified() }) {
+            if (total <= MAX_CACHE_BYTES * 3 / 4) break
+            val len = f.length()
+            if (f.delete()) total -= len
+        }
+    }
+
+    private fun computeEnds(path: String, fallbackDurationMs: Long, needBeats: Boolean): Automix.Ends? {
+        val tailDecoded = decodeSlice(path, -25.0, 25.0) ?: return null
+        val endPcm = tailDecoded.first
+        val dur = tailDecoded.second.takeIf { it > 0L } ?: fallbackDurationMs
+        if (dur < 18_000L || endPcm.size < RATE) return null
+        val start = (dur - 25_000L).coerceAtLeast(0L)
+        val headPcm = decodeSlice(path, 0.0, 20.0)?.first
+        val end = levels(endPcm)
+        val window = 50L
+        val loud = end.maxOrNull() ?: return null
+        val lastIdx = end.indexOfLast { it > -50f }.takeIf { it >= 0 } ?: return null
+        val lastSound = start + (lastIdx + 1) * window
+
+        val quietIdx = (0..lastIdx).firstOrNull { i -> (i..lastIdx).all { end[it] < loud - 15f } }
+        val quiet = quietIdx?.let { start + it * window }
+
+        val fading = run {
+            if (lastIdx < 200) return@run null
+            val pw = end.map { 10.0.pow(it / 10.0) }
+            val sec = (0..lastIdx - 20).map { i -> 10.0 * log10((i until i + 20).sumOf { pw[it] } / 20.0 + 1e-12) }
+            val body = sec.take(300).sorted().let { it[(it.size * 0.8).toInt().coerceAtMost(it.size - 1)] }
+            val from = sec.indices.firstOrNull { i -> (i until sec.size).all { sec[it] < body - 4.0 } } ?: return@run null
+            if (sec.last() > body - 10.0 || sec.size - from < 60) null else start + from * window
+        }
+
+        val cold = lastIdx >= 200 && fading == null && run {
+            val pw = end.map { 10.0.pow(it / 10.0) }
+            val sec = (0..lastIdx - 19).map { i -> 10.0 * log10((i until i + 20).sumOf { pw[it] } / 20.0 + 1e-12) }
+            val usual = sec.sorted()[(sec.size * 0.9).toInt().coerceAtMost(sec.size - 1)]
+            sec.last() >= usual - 6.0
+        }
+
+        val plain = listOfNotNull(lastSound - 6_000L, quiet?.minus(1_000L), fading?.minus(500L)).minOrNull()!!.coerceAtLeast(start)
+        val handover = if (cold) (lastSound - 2_000L).coerceAtLeast(start) else plain
+
+        val firstSound = headPcm?.let { levels(it) }?.indexOfFirst { it > -50f }?.takeIf { it > 0 }?.let { it * window }?.takeIf { it >= 400L } ?: 0L
+        val headLv = headPcm?.let { levels(it) }.orEmpty()
+        val fullAt = if (headLv.size < 40) 0L else {
+            val lv = headLv.map { 10.0.pow(it / 10.0) }
+            val sec = (0..lv.size - 20).map { i -> 10.0 * log10((i until i + 20).sumOf { lv[it] } / 20.0 + 1e-12) }
+            val usual = sec.sorted()[(sec.size * 0.9).toInt().coerceAtMost(sec.size - 1)]
+            sec.indexOfFirst { it >= usual - 6.0 }.coerceAtLeast(0) * 50L
+        }
+        val startsCold = headPcm != null && firstSound < 500L && fullAt <= firstSound + 500L
+
+        val tailBeats = if (needBeats) Beat.find(endPcm, RATE, start, model = false)?.let {
+            Automix.Beats(it.period, it.first, it.sure, it.downbeat, it.bars)
+        } else null
+        val headBeats = if (needBeats) headPcm?.let {
+            Beat.find(it, RATE, 0L, model = false)?.let { b ->
+                Automix.Beats(b.period, b.first, b.sure, b.downbeat, b.bars)
+            }
+        } else null
+
+        val tailKey = Key.find(endPcm, RATE)
+        val headKey = headPcm?.let { Key.find(it, RATE) }
+
+        return Automix.Ends(
+            lastSound = lastSound,
+            handover = handover,
+            firstSound = firstSound,
+            tail = tailBeats,
+            head = headBeats,
+            duration = dur,
+            tailKey = tailKey,
+            headKey = headKey,
+            headLv = headLv.toFloatArray(),
+            tailLv = end.toFloatArray(),
+            tailFrom = start,
+            fullAt = fullAt,
+            fading = fading,
+            cold = cold,
+            startsCold = startsCold,
+            plain = plain,
+        )
+    }
+
+    private fun levels(p: FloatArray): List<Float> {
+        val per = RATE / 20
+        return (0 until p.size / per).map { w ->
+            var sum = 0.0
+            for (k in w * per until (w + 1) * per) sum += p[k] * p[k]
+            (20.0 * log10(sqrt(sum / per).coerceAtLeast(1e-9))).toFloat()
+        }
+    }
+
+    private fun decodeSlice(path: String, fromSec: Double, lengthSec: Double): Pair<FloatArray, Long>? = runCatching {
+        val url = NSURL.fileURLWithPath(path)
+        val asset = AVURLAsset.URLAssetWithURL(url, mapOf(AVURLAssetPreferPreciseDurationAndTimingKey to true))
+        val durSec = CMTimeGetSeconds(asset.duration).takeIf { !it.isNaN() && it > 0.0 } ?: return null
+        val durMs = (durSec * 1000.0).toLong()
+        val track = asset.tracksWithMediaType(AVMediaTypeAudio).firstOrNull() as? AVAssetTrack ?: return null
+        val reader = AVAssetReader(asset = asset, error = null)
+        val startSec = if (fromSec < 0.0) (durSec + fromSec).coerceAtLeast(0.0) else fromSec.coerceIn(0.0, durSec)
+        val readLenSec = lengthSec.coerceAtMost((durSec - startSec).coerceAtLeast(0.0))
+        if (readLenSec <= 0.5) return null
+        reader.timeRange = CMTimeRangeMake(CMTimeMakeWithSeconds(startSec, 600), CMTimeMakeWithSeconds(readLenSec, 600))
+        val settings: Map<Any?, Any?> = mapOf(
+            AVFormatIDKey to kAudioFormatLinearPCM,
+            AVSampleRateKey to RATE,
+            AVNumberOfChannelsKey to 1,
+            AVLinearPCMBitDepthKey to 32,
+            AVLinearPCMIsFloatKey to true,
+            AVLinearPCMIsBigEndianKey to false,
+            AVLinearPCMIsNonInterleaved to false,
+        )
+        val output = AVAssetReaderTrackOutput(track = track, outputSettings = settings)
+        output.alwaysCopiesSampleData = false
+        if (!reader.canAddOutput(output)) return null
+        reader.addOutput(output)
+        if (!reader.startReading()) return null
+
+        val chunks = ArrayList<FloatArray>()
+        var totalFloats = 0
+        try {
+            while (reader.status == AVAssetReaderStatusReading) {
+                val sb = output.copyNextSampleBuffer() ?: break
+                try {
+                    val block = CMSampleBufferGetDataBuffer(sb)
+                    if (block != null) {
+                        val byteLen = CMBlockBufferGetDataLength(block).toInt()
+                        if (byteLen >= 4) {
+                            val n = byteLen / 4
+                            val buf = FloatArray(n)
+                            buf.usePinned { pinned ->
+                                CMBlockBufferCopyDataBytes(block, 0u, (n * 4).convert(), pinned.addressOf(0))
+                            }
+                            chunks += buf
+                            totalFloats += n
+                        }
+                    }
+                } finally {
+                    CFRelease(sb)
+                }
+            }
+        } finally {
+            reader.cancelReading()
+        }
+        if (totalFloats < RATE / 2) return null
+        val out = FloatArray(totalFloats)
+        var off = 0
+        for (c in chunks) {
+            c.copyInto(out, off)
+            off += c.size
+        }
+        out to durMs
+    }.getOrNull()
+
+    fun rideDb(fromId: String, intoId: String, cutMs: Long, startMs: Long, fadeMs: Long): Double {
+        val old = endsOf(fromId) ?: return 0.0
+        val new = endsOf(intoId) ?: return 0.0
+        fun mean(lv: FloatArray, from: Long, to: Long, at: Long): Double? {
+            val a = ((from - at) / 50L).toInt().coerceAtLeast(0)
+            val b = ((to - at) / 50L).toInt().coerceAtMost(lv.size)
+            if (b - a < 10) return null
+            return 10.0 * log10((a until b).sumOf { 10.0.pow(lv[it] / 10.0) } / (b - a))
+        }
+        val o = mean(old.tailLv, cutMs, cutMs + fadeMs, old.tailFrom) ?: return 0.0
+        val w = mean(new.headLv, startMs, startMs + fadeMs, 0L) ?: return 0.0
+        return (o - w).coerceIn(-6.0, 0.0)
+    }
+
+    fun keepFactor(
+        fromId: String,
+        intoId: String,
+        oldMs: Double,
+        newMs: Double,
+        gOld: Double,
+        gNew: Double,
+        t: Double,
+        ride: Double,
+    ): Double {
+        val eo = endsOf(fromId) ?: return 1.0
+        val en = endsOf(intoId) ?: return 1.0
+        fun at(lv: FloatArray, ms: Double) = lv.getOrNull((ms / 50.0).toInt())?.let { 10.0.pow(it / 10.0) }
+        val po = at(eo.tailLv, oldMs - eo.tailFrom) ?: return 1.0
+        val pn = at(en.headLv, newMs) ?: return 1.0
+        val sum = po * gOld * gOld + pn * gNew * gNew
+        val ref = po * (1.0 - t) + pn * ride * ride * t
+        return if (sum > ref * 1.26 && sum > 1e-9) sqrt(ref * 1.26 / sum) else 1.0
+    }
+}

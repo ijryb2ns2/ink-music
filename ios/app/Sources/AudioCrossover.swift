@@ -127,14 +127,14 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                 unprepare: tapUnprepare,
                 process: tapProcess
             )
-            var tap: MTAudioProcessingTap?
+            var tapUnmanaged: Unmanaged<MTAudioProcessingTap>?
             let status = MTAudioProcessingTapCreate(
                 kCFAllocatorDefault,
                 &callbacks,
                 kMTAudioProcessingTapCreationFlag_PostEffects,
-                &tap
+                &tapUnmanaged
             )
-            guard status == noErr, let tap else { return }
+            guard status == noErr, let tap = tapUnmanaged?.takeRetainedValue() else { return }
             let params = AVMutableAudioMixInputParameters(track: track)
             params.audioTapProcessor = tap
             let mix = AVMutableAudioMix()

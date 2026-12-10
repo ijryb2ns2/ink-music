@@ -275,14 +275,12 @@ actual fun copyText(text: String) {
 
 private val lockDateFmt by lazy {
     platform.Foundation.NSDateFormatter().apply {
-        locale = platform.Foundation.NSLocale.currentLocale
         setLocalizedDateFormatFromTemplate("EEEEMMMd")
     }
 }
 
 private val lockTimeFmt by lazy {
     platform.Foundation.NSDateFormatter().apply {
-        locale = platform.Foundation.NSLocale.currentLocale
         dateFormat = "HH:mm"
     }
 }

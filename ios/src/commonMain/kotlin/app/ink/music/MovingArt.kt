@@ -158,7 +158,8 @@ object MotionCover {
     fun resolveTrack(artist: String, title: String): TrackMatch? {
         if (title.isBlank()) return null
         val key = Search.fold("$artist / $title")
-        lock.run { if (trackMatches.containsKey(key)) return trackMatches[key] }
+        val cached = lock.run { if (trackMatches.containsKey(key)) true to trackMatches[key] else false to null }
+        if (cached.first) return cached.second
         var found: TrackMatch? = null
         var ok = false
         for (n in 0 until 3) {

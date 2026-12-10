@@ -389,26 +389,3 @@ fun CanvasBehind(title: String, artist: String, album: String, playing: Boolean,
     val come by animateFloatAsState(if (ready) 1f else 0f, if (ready) tween(700) else snap(), label = "canvas-behind")
     VideoLoop(u, playing, alpha = come * strength, modifier = modifier) { ready = true }
 }
-
-/**
- * Full-screen Lock Screen / StandBy motion artwork: prefers Apple Music editorial album motion (`.m3u8`),
- * falling back to Spotify Canvas (`.mp4`) when synced, faded in at full crispness over the breathing still cover.
- */
-@Composable
-fun LockMotionArt(title: String, artist: String, album: String, playing: Boolean, modifier: Modifier = Modifier, onShown: () -> Unit = {}) {
-    val on by Moving.on.collectAsState()
-    val pass by SpotifyHanded.pass.collectAsState()
-    if (!on) return
-    val firstArtist = remember(artist) { artist.substringBefore(", ").substringBefore(" & ").substringBefore(" feat. ").substringBefore(" ft. ").trim() }
-    val url by produceState<String?>(null, title, firstArtist, album, pass != null) {
-        value = Here.off {
-            val apple = if (album.isNotBlank()) MotionCover.of(firstArtist, album) else MotionCover.ofSong(firstArtist, title)
-            apple ?: SpotifyHanded.canvas(title, firstArtist)
-        }
-    }
-    val u = url ?: return
-    var ready by remember(u) { mutableStateOf(false) }
-    LaunchedEffect(ready) { if (ready) onShown() }
-    val come by animateFloatAsState(if (ready) 1f else 0f, if (ready) tween(600) else snap(), label = "lock-motion")
-    VideoLoop(u, playing, alpha = come, modifier = modifier) { ready = true }
-}

@@ -74,7 +74,6 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -96,7 +95,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -108,7 +106,6 @@ import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -118,8 +115,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.sin
 
 /*
  * The player, as the phone's PlayerPage (2026-11-07: the iPhone the same as the phone): over the cover in its look,
@@ -150,11 +145,9 @@ fun Player(n: Now, onClose: () -> Unit) {
     val pull = remember { Animatable(0f) }
     val pullScope = rememberCoroutineScope()
     var queueUp by Pages::queue
-    var lockScreen by remember { mutableStateOf(false) }
     Box(
         Modifier.fillMaxSize()
-            .pointerInput(lockScreen) {
-                if (lockScreen) return@pointerInput
+            .pointerInput(Unit) {
                 val speed = VelocityTracker()
                 detectVerticalDragGestures(
                     onDragStart = { speed.resetTracking() },
@@ -221,7 +214,6 @@ fun Player(n: Now, onClose: () -> Unit) {
                     mixThrough = mixThrough,
                     maxW = maxW,
                     maxH = maxH,
-                    onLock = { lockScreen = true },
                     onClose = onClose,
                 )
             } else {
@@ -230,12 +222,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                         Centred(
                             start = { Word(if (n.count > 1) "${n.index + 1} of ${n.count}" else "queue", pixel(SMALL, SAID), touch = 10.dp) { queueUp = true } },
                             middle = { Box(Modifier.padding(10.dp)) { Sprite(SPEAKER, SAID, 2.dp) } },
-                            end = {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Pixel(LOCK_ICON, "lock screen", SAID) { lockScreen = true }
-                                    Pixel(CLOSE, "close", SAID, onClick = onClose)
-                                }
-                            },
+                            end = { Pixel(CLOSE, "close", SAID, onClick = onClose) },
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
                         )
                     }
@@ -341,22 +328,6 @@ fun Player(n: Now, onClose: () -> Unit) {
             enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { (it * .06f).toInt() } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
             exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { (it * .04f).toInt() } + fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
         ) { QueuePage { queueUp = false } }
-        AnimatedVisibility(
-            lockScreen,
-            enter = fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
-            exit = fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
-        ) {
-            LockScreenOverlay(
-                n = n,
-                cover = cover,
-                accent = accent,
-                scrub = scrub,
-                lyric = lyric,
-                mixing = mixing,
-                mixThrough = mixThrough,
-                onUnlock = { lockScreen = false },
-            )
-        }
     }
 }
 
@@ -385,7 +356,6 @@ private fun WidePlayer(
     mixThrough: Float?,
     maxW: Dp,
     maxH: Dp,
-    onLock: () -> Unit,
     onClose: () -> Unit,
 ) {
     val artistSp = when (nameSize) { "small" -> 104.sp; "large" -> 164.sp; else -> 140.sp }
@@ -426,9 +396,7 @@ private fun WidePlayer(
             ) {
                 Spacer(Modifier.weight(1f))
                 Box(Modifier.padding(10.dp)) { Sprite(SPEAKER, SAID, 2.dp) }
-                Spacer(Modifier.width(4.dp))
-                Pixel(LOCK_ICON, "lock screen", SAID, onClick = onLock)
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(8.dp))
                 Pixel(CLOSE, "close", SAID, onClick = onClose)
             }
 
@@ -1163,254 +1131,6 @@ private val REPEAT = listOf("..#........", ".##########", "#.#.......#", "#.....
 private val REPEAT_ONE = listOf("..#........", ".##########", "#.#.......#", "#....#....#", "#.......#.#", "##########.", "........#..")
 /** close: the player goes down, as it's pulled. Also the menu's chevron. */
 val CLOSE = listOf("##...##", ".##.##.", "..###..", "...#...")
-private val LOCK_ICON = listOf(
-    "..###..",
-    ".#...#.",
-    ".#...#.",
-    "#######",
-    "###.###",
-    "###.###",
-    "#######",
-)
-
-/**
- * Full-screen iOS Lock Screen / StandBy album animation view: edge-to-edge animated album cover (Apple Music
- * `.m3u8` / Spotify Canvas `.mp4` or breathing high-res sleeve), large iOS Lock Screen date & clock, live synced
- * lyric / AutoMix badge, frosted dark Now Playing card, and swipe-up / tap-to-unlock.
- */
-@Composable
-private fun LockScreenOverlay(
-    n: Now,
-    cover: Art?,
-    accent: Color,
-    scrub: Scrub,
-    lyric: Lyric?,
-    mixing: Automix.Mixing?,
-    mixThrough: Float?,
-    onUnlock: () -> Unit,
-) {
-    DisposableEffect(Unit) {
-        setKeepScreenOn(true)
-        onDispose { setKeepScreenOn(false) }
-    }
-
-    val less by Moves.less.collectAsState()
-    var clockPartsNow by remember { mutableStateOf(clockParts()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            clockPartsNow = clockParts()
-            delay(1_000)
-        }
-    }
-
-    var motionPhase by remember { mutableStateOf(0f) }
-    LaunchedEffect(n.playing, n.moving, less) {
-        if (less || !n.playing || !n.moving) return@LaunchedEffect
-        var lastMs = 0L
-        while (true) {
-            androidx.compose.runtime.withFrameMillis { ms ->
-                if (lastMs > 0L) motionPhase += ((ms - lastMs).coerceIn(0L, 100L) / 1000f) * 0.35f
-                lastMs = ms
-            }
-        }
-    }
-
-    var videoShown by remember(n.song.id) { mutableStateOf(false) }
-    var chromeHidden by remember { mutableStateOf(false) }
-    val unlock by rememberUpdatedState(onUnlock)
-    val lift = remember { Animatable(0f) }
-    val liftScope = rememberCoroutineScope()
-
-    Box(
-        Modifier.fillMaxSize()
-            .background(Ink.black)
-            .pointerInput(Unit) {
-                val speed = VelocityTracker()
-                detectVerticalDragGestures(
-                    onDragStart = { speed.resetTracking() },
-                    onDragEnd = {
-                        val flungUp = speed.calculateVelocity().y < -1_500f
-                        if (lift.value < -84.dp.toPx() || (flungUp && lift.value < 0f)) unlock()
-                        else liftScope.launch { lift.animateTo(0f, tween(Motion.EXIT, easing = Motion.expo)) }
-                    },
-                    onDragCancel = { liftScope.launch { lift.animateTo(0f, tween(Motion.EXIT, easing = Motion.expo)) } },
-                ) { c, dy ->
-                    c.consume()
-                    speed.addPosition(c.uptimeMillis, c.position)
-                    liftScope.launch { lift.snapTo((lift.value + dy).coerceAtMost(0f)) }
-                }
-            }
-            .pointerInput(Unit) {
-                detectTapGestures { chromeHidden = !chromeHidden }
-            }
-            .graphicsLayer { translationY = lift.value },
-    ) {
-        // 1. Full-screen animated album artwork (breathing high-res cover / station rings + .m3u8 / .mp4 motion on top)
-        val scale = if (less) 1f else 1.06f + 0.045f * sin(motionPhase)
-        val tx = if (less) 0f else 14f * sin(motionPhase * 0.7f)
-        val ty = if (less) 0f else 14f * cos(motionPhase * 0.55f)
-        val stillAlpha by animateFloatAsState(if (videoShown) 0.35f else 1f, tween(600), label = "lock-still")
-
-        if (n.song.kind == "station") {
-            StationCover(n.song, Modifier.fillMaxSize(), moving = n.playing)
-        } else {
-            cover?.let { art ->
-                Image(
-                    art.image,
-                    null,
-                    Modifier.fillMaxSize().graphicsLayer {
-                        alpha = stillAlpha
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = tx
-                        translationY = ty
-                    },
-                    contentScale = ContentScale.Crop,
-                    filterQuality = FilterQuality.Medium,
-                )
-            }
-            LockMotionArt(
-                title = n.song.title,
-                artist = n.song.artist,
-                album = n.song.album,
-                playing = n.playing,
-                modifier = Modifier.fillMaxSize(),
-                onShown = { videoShown = true },
-            )
-        }
-
-        // Top & bottom contrast gradients so iOS clock and bottom Now Playing card stay crisp over bright artwork
-        Box(
-            Modifier.fillMaxSize().background(
-                Brush.verticalGradient(
-                    0f to Ink.black.copy(alpha = 0.52f),
-                    0.28f to Ink.black.copy(alpha = 0.14f),
-                    0.56f to Color.Transparent,
-                    0.78f to Ink.black.copy(alpha = 0.42f),
-                    1f to Ink.black.copy(alpha = 0.84f),
-                ),
-            ),
-        )
-
-        // 2. Top iOS Lock Screen date + giant clock + subtle AutoMix / synced lyric line
-        val clockShadow = remember { Shadow(color = Ink.black.copy(alpha = 0.6f), offset = Offset(0f, 4f), blurRadius = 18f) }
-        Column(
-            Modifier.align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.statusBars)
-                .padding(top = 24.dp, start = 24.dp, end = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            BasicText(
-                clockPartsNow.first.uppercase(),
-                style = pixel(13.sp, Ink.ink.copy(alpha = 0.9f)).copy(shadow = clockShadow),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(6.dp))
-            BasicText(
-                clockPartsNow.second,
-                style = headline(78.sp, Ink.ink).copy(shadow = clockShadow),
-                maxLines = 1,
-            )
-            val activeLyric = lyric?.lines?.getOrNull(lyric.index)?.words?.takeIf { it.isNotBlank() }
-            val activeMix = mixing?.takeIf { it.intoId == n.song.id }
-            val badge = when {
-                activeMix != null && mixThrough != null -> if (activeMix.bpmTo > 0.0) {
-                    "AUTOMIX  ·  ${kotlin.math.round(activeMix.bpmFrom).toInt()} -> ${kotlin.math.round(activeMix.bpmTo).toInt()} BPM"
-                } else "AUTOMIX"
-                activeLyric != null -> activeLyric
-                else -> null
-            }
-            if (badge != null) {
-                Spacer(Modifier.height(10.dp))
-                BasicText(
-                    badge,
-                    style = pixel(12.sp, Ink.ink.copy(alpha = 0.86f)).copy(textAlign = TextAlign.Center, shadow = clockShadow),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 360.dp),
-                )
-            }
-        }
-
-        // 3. Bottom frosted dark Now Playing card + unlock pill
-        Column(
-            Modifier.align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            AnimatedVisibility(
-                visible = !chromeHidden,
-                enter = fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
-                exit = fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
-            ) {
-                Column(
-                    Modifier.widthIn(max = 460.dp)
-                        .fillMaxWidth()
-                        .background(Ink.black.copy(alpha = 0.68f))
-                        .border(1.dp, Ink.ink.copy(alpha = 0.18f))
-                        .clickable(remember { MutableInteractionSource() }, indication = null) {}
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Sleeve(n, 48.dp, Modifier, mixing, mixThrough)
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            BasicText(
-                                n.song.title.uppercase(),
-                                style = headline(16.sp),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.basicMarquee(),
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            BasicText(
-                                n.song.artist.lowercase(),
-                                style = pixel(12.sp, SAID),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Heart(n.song, 2.dp, Modifier.padding(start = 6.dp))
-                    }
-                    if (n.song.kind != "station" && n.duration > 0) {
-                        Scrubber(n, accent, scrub, line = 2.dp, reach = 10.dp, mixing = mixing, mixThrough = mixThrough)
-                    } else {
-                        Spacer(Modifier.height(10.dp))
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Pixel(SHUFFLE, if (n.shuffle) "shuffle, on" else "shuffle, off", if (n.shuffle) Ink.ink else OFF) { Sound.shuffle() }
-                        Pixel(BACK, "back", Ink.ink, cell = 3.dp) { Sound.previous() }
-                        Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
-                        Pixel(NEXT, "next", Ink.ink, cell = 3.dp) { Sound.next() }
-                        Pixel(if (n.repeat == Now.REPEAT_ONE) REPEAT_ONE else REPEAT, "repeat", if (n.repeat != Now.REPEAT_OFF) Ink.ink else OFF) { Sound.repeat() }
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            Row(
-                Modifier
-                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onUnlock))
-                    .background(Ink.black.copy(alpha = 0.5f))
-                    .border(1.dp, Ink.ink.copy(alpha = 0.16f))
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Sprite(LOCK_ICON, Ink.ink.copy(alpha = 0.85f), 1.5.dp)
-                Spacer(Modifier.width(8.dp))
-                BasicText("UNLOCK", style = pixel(12.sp, Ink.ink.copy(alpha = 0.85f)))
-            }
-        }
-    }
-}
 
 /** A pixel control: dimmer while pressed (as a word is), felt, room round it to touch. */
 @Composable

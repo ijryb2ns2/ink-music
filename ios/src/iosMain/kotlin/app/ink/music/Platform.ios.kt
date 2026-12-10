@@ -272,3 +272,28 @@ actual fun appVersion(): String =
 actual fun copyText(text: String) {
     platform.UIKit.UIPasteboard.generalPasteboard.string = text
 }
+
+private val lockDateFmt by lazy {
+    platform.Foundation.NSDateFormatter().apply {
+        locale = platform.Foundation.NSLocale.currentLocale
+        setLocalizedDateFormatFromTemplate("EEEEMMMd")
+    }
+}
+
+private val lockTimeFmt by lazy {
+    platform.Foundation.NSDateFormatter().apply {
+        locale = platform.Foundation.NSLocale.currentLocale
+        dateFormat = "HH:mm"
+    }
+}
+
+actual fun clockParts(): Pair<String, String> {
+    val now = platform.Foundation.NSDate()
+    return lockDateFmt.stringFromDate(now) to lockTimeFmt.stringFromDate(now)
+}
+
+actual fun setKeepScreenOn(on: Boolean) {
+    platform.darwin.dispatch_async(platform.darwin.dispatch_get_main_queue()) {
+        platform.UIKit.UIApplication.sharedApplication.idleTimerDisabled = on
+    }
+}

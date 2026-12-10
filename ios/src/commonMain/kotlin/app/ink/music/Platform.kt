@@ -29,3 +29,7 @@ expect suspend fun youtubeSignIn(): String?
 expect fun appVersion(): String
 /** Copy plain text to the system pasteboard. */
 expect fun copyText(text: String)
+/** Formatted current device (date, time) strings for the iOS Lock Screen / StandBy view. */
+expect fun clockParts(): Pair<String, String>
+/** Keep the screen awake while Lock Screen / StandBy mode is visible. */
+expect fun setKeepScreenOn(on: Boolean)

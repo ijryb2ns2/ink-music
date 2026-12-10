@@ -261,7 +261,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                                     if (sleepAt != 0L) Sleep.set(null) else sleepUp = !sleepUp
                                 }
                             },
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
                         )
                     }
                     val words = lyric != null
@@ -285,20 +285,21 @@ fun Player(n: Now, onClose: () -> Unit) {
                                     Spacer(Modifier.height(12.dp))
                                 } else Box(Modifier.fillMaxSize()) {
                                     val cap = if (maxW < 600.dp) Dp.Infinity else 420.dp
-                                    val body = @Composable { room: Dp ->
-                                        Column {
+                                    val body = @Composable { room: Dp, maxColW: Dp ->
+                                        Column(Modifier.width(minOf(maxColW, cap, room))) {
                                             Scrubber(n, accent, scrub, mixing = mixing, mixThrough = mixThrough)
                                             Song(n, dir, scrub, room, cap = cap, mixing = mixing, mixThrough = mixThrough, onBack = { dir = -1 }, onNext = { dir = 1 })
                                         }
                                     }
                                     SubcomposeLayout(Modifier.fillMaxSize()) { c ->
+                                        val maxColW = c.maxWidth.toDp()
                                         val loose = c.copy(minHeight = 0, maxHeight = Constraints.Infinity)
-                                        val whole = subcompose("whole") { body(Dp.Infinity) }.map { it.measure(loose) }
+                                        val whole = subcompose("whole") { body(Dp.Infinity, maxColW) }.map { it.measure(loose) }
                                         val over = whole.sumOf { it.height } - c.maxHeight
                                         val placed = if (over <= 0) whole else {
-                                            val side = minOf(c.maxWidth.toDp(), cap)
+                                            val side = minOf(maxColW, cap)
                                             val room = (side - over.toDp() - 4.dp).coerceAtLeast(140.dp)
-                                            subcompose("fit") { body(room) }.map { it.measure(loose) }
+                                            subcompose("fit") { body(room, maxColW) }.map { it.measure(loose) }
                                         }
                                         val h = placed.sumOf { it.height }
                                         val top = ((c.maxHeight - h).coerceAtLeast(0) / 1.4f).toInt()
@@ -329,7 +330,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                             Column(
                                 Modifier.fillMaxWidth()
                                     .background(Ink.black)
-                                    .then(if (fullScreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                                    .then(if (fullScreen) Modifier.padding(bottom = 6.dp) else Modifier.windowInsetsPadding(WindowInsets.navigationBars))
                                     .padding(top = 6.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
@@ -971,7 +972,7 @@ private fun Song(
                 val side = minOf(maxWidth, cap, room)
                 Sleeve(t, side, Modifier.clickwheel({ live }, scrub, onBack, onNext), mixing, mixThrough)
             }
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(14.dp))
             SongWords(t)
         }
     }

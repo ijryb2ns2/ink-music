@@ -86,7 +86,7 @@ actual object Sound {
     private var art: MPMediaItemArtwork? = null
     private var artImg: UIImage? = null
     private var artFor: String? = null
-    private var animEntries: Map<Any?, Any>? = null
+    private var animEntries: Map<Any, Any>? = null
     private var animKey: String? = null
     private var animSongKey: String? = null
     private var resumed = 0L
@@ -907,7 +907,7 @@ actual object Sound {
         )
         if (artFor == s.cover) art?.let { info[MPMediaItemPropertyArtwork] = it }
         if (Moving.on.value && s.kind != "station" && s.kind != "episode" && animSongKey == songKey(s)) {
-            animEntries?.forEach { (k, v) -> if (k != null) info[k] = v }
+            animEntries?.forEach { (k, v) -> info[k] = v }
         }
         MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo = info
     }

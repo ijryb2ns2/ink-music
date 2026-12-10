@@ -12,6 +12,8 @@ workflows:
   primary:
     description: Build an unsigned ink music .ipa (install via Sideloadly, AltStore, or SideStore).
     steps:
+      - activate-ssh-key@4:
+          run_if: '{{getenv "SSH_RSA_PRIVATE_KEY" | ne ""}}'
       - git-clone@8: {}
       - script@1:
           title: Build Kotlin framework, generate Xcode project, and package unsigned .ipa

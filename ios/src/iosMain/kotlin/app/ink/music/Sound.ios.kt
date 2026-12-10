@@ -296,6 +296,7 @@ actual object Sound {
         session.setCategory(AVAudioSessionCategoryPlayback, null)
         session.setActive(true, null)
         // let AVPlayer buffer enough audio before starting so weak networks do not advance silently and reset to 0:00
+        Automix.registerEndsLookup { AudioAnalysis.endsOf(it) }
         players.forEachIndexed { slot, p ->
             p.automaticallyWaitsToMinimizeStalling = true
             p.addPeriodicTimeObserverForInterval(CMTimeMakeWithSeconds(0.1, 600), null) { _ ->
@@ -702,7 +703,16 @@ actual object Sound {
         val fadeMs = plan.fadeMs
         val rideDb = AudioAnalysis.rideDb(oldSong.id, nextSong.id, plan.cutMs, plan.startMs, fadeMs)
         val ride0 = 10.0.pow(rideDb / 20.0)
-        Automix.beginFade(oldSong, nextSong, fadeMs, plan.note)
+        Automix.beginFade(
+            from = oldSong,
+            into = nextSong,
+            lengthMs = fadeMs,
+            note = plan.note,
+            bpmFrom = if (plan.matched) plan.bpmFrom else 0.0,
+            bpmTo = if (plan.matched) plan.bpmTo else 0.0,
+            beatFirst = if (plan.matched) plan.beatFirst else 0.0,
+            beatPeriod = if (plan.matched) plan.beatPeriod else 0.0,
+        )
         fadeJob = scope.launch {
             var elapsed = 0L
             var last = nowMs()

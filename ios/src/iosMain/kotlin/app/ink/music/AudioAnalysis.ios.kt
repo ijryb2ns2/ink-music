@@ -110,6 +110,7 @@ object AudioAnalysis {
                     endsMap[s.id] = parsed
                     attempts.remove(s.id)
                 }
+                Automix.notifyEndsUpdated()
                 onReady()
             } else {
                 guard.run { attempts[s.id] = (attempts[s.id] ?: 0) + 1 }

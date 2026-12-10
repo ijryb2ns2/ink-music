@@ -703,9 +703,17 @@ private fun Scrubber(
             }
             .padding(top = reach),
     ) {
+        if (showMiddle && activeThrough == null && mixMode == Automix.AUTOMIX) {
+            BeatCounter(n, Modifier.fillMaxWidth().padding(bottom = 8.dp))
+        }
         Box(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
             if (activeMix != null && activeThrough != null) {
-                BasicText(activeMix.mode.uppercase(), style = pixel(SMALL, Ink.ink), modifier = Modifier.align(Alignment.CenterStart))
+                val mixLabel = when {
+                    activeMix.bpmTo > 0.0 -> "${kotlin.math.round(activeMix.bpmFrom).toInt()} -> ${kotlin.math.round(activeMix.bpmTo).toInt()} BPM"
+                    activeMix.mode == Automix.AUTOMIX -> "AUTOMIX · FADE"
+                    else -> "CROSSFADE"
+                }
+                BasicText(mixLabel, style = pixel(SMALL, Ink.ink), modifier = Modifier.align(Alignment.CenterStart))
                 BasicText("MIXING", style = pixel(SMALL, Ink.ink), modifier = Modifier.align(Alignment.CenterEnd))
             } else {
                 BasicText(clock(shown), style = pixel(SMALL, times), modifier = Modifier.align(Alignment.CenterStart))
@@ -724,10 +732,21 @@ private fun Scrubber(
             val linePx = thick.toPx()
             val y = size.height - linePx
             val w = size.width
-            if (activeThrough != null) {
+            if (activeThrough != null && activeMix != null) {
                 val x = w * activeThrough.coerceIn(0f, 1f)
                 drawRect(accent, Offset(0f, y), Size(x, linePx))
                 drawRect(oldAccent, Offset(x, y), Size(w - x, linePx))
+                if (activeMix.beatPeriod > 0.0) {
+                    val nowMs = activeThrough * activeMix.length
+                    var t = ((activeMix.beatFirst % activeMix.beatPeriod) + activeMix.beatPeriod) % activeMix.beatPeriod
+                    while (t < activeMix.length) {
+                        val tx = (t / activeMix.length * w).toFloat()
+                        val since = nowMs - t
+                        val lit = if (since < 0) 0.25f else (1f - (since / activeMix.beatPeriod).toFloat()).coerceIn(0.25f, 1f)
+                        drawRect(Ink.ink.copy(alpha = lit), Offset(tx - 1.dp.toPx() / 2, y - 4.dp.toPx()), Size(1.dp.toPx(), 4.dp.toPx() + linePx))
+                        t += activeMix.beatPeriod
+                    }
+                }
                 val kw = 6.dp.toPx()
                 val kh = 6.dp.toPx() + linePx
                 drawRect(Ink.ink, Offset((x - kw / 2).coerceIn(0f, (w - kw).coerceAtLeast(0f)), y + linePx / 2 - kh / 2), Size(kw, kh))
@@ -759,6 +778,44 @@ private fun Scrubber(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun BeatCounter(n: Now, modifier: Modifier = Modifier) {
+    val endsVer by Automix.endsVersion.collectAsState()
+    val ends = remember(n.song.id, endsVer) { Automix.endsOf(n.song.id) } ?: return
+    val head = ends.head?.takeIf { it.sure >= Beat.SURE }
+    val tail = ends.tail?.takeIf { it.sure >= Beat.SURE }
+    if (head == null && tail == null) return
+    val less by Moves.less.collectAsState()
+    var t by remember(n) { mutableLongStateOf(n.position) }
+    LaunchedEffect(n, less) {
+        val since = nowMs()
+        t = n.positionNow(0, since)
+        if (less || !n.playing || !n.moving) return@LaunchedEffect
+        while (true) {
+            androidx.compose.runtime.withFrameMillis { t = n.positionNow(0, since) }
+        }
+    }
+    val late = tail != null && (t >= ends.tailFrom - 20_000L || (ends.duration > 45_000L && t >= ends.duration - 45_000L))
+    val b = (if (late) tail else head) ?: tail ?: head ?: return
+    val key = ((if (late) ends.tailKey else ends.headKey) ?: ends.headKey ?: ends.tailKey)?.camelot.orEmpty()
+    val beats = (t - b.downbeat) / b.period
+    val step = (((kotlin.math.floor(beats).toLong() % 4L) + 4L) % 4L).toInt()
+    val within = (beats - kotlin.math.floor(beats)).toFloat()
+    Row(modifier, horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+        Canvas(Modifier.width(52.dp).height(7.dp)) {
+            val sq = 7.dp.toPx()
+            val gap = (size.width - 4 * sq) / 3f
+            for (i in 0 until 4) {
+                val lit = if (less || !n.moving) 0f else if (i == step) 1f - within * 0.7f else 0f
+                val base = if (i == 0) Ink.mid else Ink.dim
+                drawRect(lerp(base, Ink.ink, lit), Offset(i * (sq + gap), 0f), Size(sq, sq))
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        BasicText("${kotlin.math.round(b.bpm).toInt()} BPM" + if (key.isNotEmpty()) "  ·  $key" else "", style = pixel(12.sp, Ink.mid))
     }
 }
 

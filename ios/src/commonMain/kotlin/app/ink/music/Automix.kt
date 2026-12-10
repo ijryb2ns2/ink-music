@@ -64,6 +64,10 @@ object Automix {
         val start: Long,
         val length: Long,
         val mode: String,
+        val bpmFrom: Double = 0.0,
+        val bpmTo: Double = 0.0,
+        val beatFirst: Double = 0.0,
+        val beatPeriod: Double = 0.0,
     ) {
         fun through(now: Long): Float? = if (length <= 0 || now >= start + length + 50) null else ((now - start).toFloat() / length).coerceIn(0f, 1f)
     }
@@ -82,6 +86,8 @@ object Automix {
         val matched: Boolean = false,
         val bpmFrom: Double = 0.0,
         val bpmTo: Double = 0.0,
+        val beatFirst: Double = 0.0,
+        val beatPeriod: Double = 0.0,
         val camelotFrom: String? = null,
         val camelotTo: String? = null,
         val note: String = "",
@@ -111,6 +117,13 @@ object Automix {
 
     private val _point = MutableStateFlow<MixPoint?>(null)
     val point: StateFlow<MixPoint?> = _point
+
+    private val _endsVersion = MutableStateFlow(0)
+    val endsVersion: StateFlow<Int> = _endsVersion
+    private var endsLookup: ((String) -> Ends?)? = null
+    fun registerEndsLookup(fn: (String) -> Ends?) { endsLookup = fn }
+    fun endsOf(songId: String): Ends? = endsLookup?.invoke(songId)
+    fun notifyEndsUpdated() { _endsVersion.value += 1 }
 
     private val _history = MutableStateFlow<List<String>>(emptyList())
     val history: StateFlow<List<String>> = _history
@@ -402,6 +415,8 @@ object Automix {
             matched = true,
             bpmFrom = a.bpm,
             bpmTo = b.bpm,
+            beatFirst = b0,
+            beatPeriod = b.period,
             camelotFrom = e.tailKey?.camelot,
             camelotTo = next.headKey?.camelot,
             note = note,
@@ -410,9 +425,31 @@ object Automix {
 
     fun setPoint(p: MixPoint?) { _point.value = p }
 
-    fun beginFade(from: Song, into: Song, lengthMs: Long, note: String = "") {
+    fun beginFade(
+        from: Song,
+        into: Song,
+        lengthMs: Long,
+        note: String = "",
+        bpmFrom: Double = 0.0,
+        bpmTo: Double = 0.0,
+        beatFirst: Double = 0.0,
+        beatPeriod: Double = 0.0,
+    ) {
         _point.value = null
-        _mixing.value = Mixing(from.id, from.cover, from.title, from.album, into.id, nowMs(), lengthMs, _mode.value)
+        _mixing.value = Mixing(
+            fromId = from.id,
+            fromCover = from.cover,
+            fromTitle = from.title,
+            fromAlbum = from.album,
+            intoId = into.id,
+            start = nowMs(),
+            length = lengthMs,
+            mode = _mode.value,
+            bpmFrom = bpmFrom,
+            bpmTo = bpmTo,
+            beatFirst = beatFirst,
+            beatPeriod = beatPeriod,
+        )
         val suffix = if (note.isNotBlank()) " · $note" else ""
         record("${from.title.lowercase()} -> ${into.title.lowercase()} · ${_mode.value} ${(lengthMs / 100) / 10.0}s$suffix")
     }

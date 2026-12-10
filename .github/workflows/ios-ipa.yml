@@ -54,7 +54,9 @@ jobs:
         run: |
           set -o pipefail
           if ! ./gradlew --no-daemon --console=plain -Pios -PdesktopOnly -PphoneOnly :ios:linkReleaseFrameworkIosArm64 2>&1 | tee gradle-ios.log; then
-            grep -E "^(e: |FAILURE:|\\* What went wrong:|> |.*error:)" gradle-ios.log | head -n 40 | while IFS= read -r line; do
+            {
+              grep -E "^(e: |FAILURE:|\\* What went wrong:|.*FAILED|.*error:)" gradle-ios.log || tail -n 30 gradle-ios.log
+            } | tail -n 30 | while IFS= read -r line; do
               echo "::error::$line"
             done
             exit 1

@@ -87,7 +87,7 @@ fun pullQuote(about: String): Pair<String?, String> {
 @Composable
 fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
     val opened = remember(name, tubeId) { nowMs() }
-    val info by produceState(Artists.kept(name, tubeId), name, tubeId) { if (value == null) value = Here.off { Artists.of(name, tubeId) } }
+    val info by produceState(Artists.kept(name, tubeId), name, tubeId) { value = Artists.kept(name, tubeId) ?: Here.off { Artists.of(name, tubeId) } }
     val i = info
     // your server's songs and records by them
     val server by produceState<Pair<List<Album>, List<Song>>>(emptyList<Album>() to emptyList(), name) {
@@ -260,7 +260,7 @@ fun Dithered(url: String, modifier: Modifier, px: Int = 1080) {
     BoxWithConstraints(modifier.background(Ink.black)) {
         val side = with(density) { maxWidth.toPx() }
         val img by produceState<ImageBitmap?>(null, cover, side) {
-            val c = cover ?: return@produceState
+            val c = cover ?: run { value = null; return@produceState }
             value = Here.off { Looks.draw(square(c.image), Look.DITHER, c.accent, side, density.density) }
         }
         val shown = remember(img) { Animatable(0f) }

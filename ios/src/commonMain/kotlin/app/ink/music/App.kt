@@ -154,7 +154,10 @@ private fun SignIn(paired: Boolean, onYoutube: () -> Unit) {
 
 @Composable
 fun Cover(id: String?, size: Int, name: String, modifier: Modifier) {
-    val img by produceState<ImageBitmap?>(Images.cached(id, size), id) { if (value == null && id != null) value = Images.load(id, size) }
+    val img by produceState<ImageBitmap?>(Images.cached(id, size), id, size) {
+        value = Images.cached(id, size)
+        if (value == null && id != null) value = Images.load(id, size)
+    }
     Box(modifier.background(Ink.plate)) {
         val i = img
         if (i != null) Image(i, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)

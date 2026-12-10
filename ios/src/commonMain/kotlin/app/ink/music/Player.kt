@@ -589,6 +589,7 @@ private fun WideQueuePanel(queue: List<Song>, activeIndex: Int, radio: Boolean) 
 @Composable
 private fun WideRecordPanel(song: Song) {
     val tracks by produceState<List<Song>?>(null, song.albumId, song.kind) {
+        value = null
         if (song.albumId.isBlank()) { value = emptyList(); return@produceState }
         value = runCatching {
             if (song.kind == "youtube") Here.off { Tube.songs(Album(song.albumId, song.album, song.artist, song.cover, 0, youtube = true)) }

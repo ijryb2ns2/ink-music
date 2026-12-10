@@ -145,18 +145,18 @@ fun ListenPlace(top: Dp, foot: Dp) {
                     Spacer(Modifier.weight(1f))
                     Word("history", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Pages.open(Page.Year("history")) }
                 }
-                ShelfIndexed(r) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(r, i) } }
+                ShelfIndexed(r, key = { _, s -> s.id }) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(r, i) } }
             }
         }
         tube?.mixes?.takeIf { it.isNotEmpty() }?.let { m ->
-            shelves += "mixes" to { ShelfLabel("your mixes on youtube music"); Shelf(m) { a -> Tile(a.cover, a.title, a.artist.ifEmpty { "mix" }, dither = true) { Pages.open(Page.Record(a)) } } }
+            shelves += "mixes" to { ShelfLabel("your mixes on youtube music"); Shelf(m, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist.ifEmpty { "mix" }, dither = true) { Pages.open(Page.Record(a)) } } }
         }
         heard?.repeat?.takeIf { it.isNotEmpty() }?.let { r ->
-            shelves += "repeat" to { ShelfLabel("on repeat"); ShelfIndexed(r) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(r, i) } } }
+            shelves += "repeat" to { ShelfLabel("on repeat"); ShelfIndexed(r, key = { _, s -> s.id }) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(r, i) } } }
         }
         if (episodes.isNotEmpty()) shelves += "episodes" to {
             ShelfLabel("new episodes")
-            Shelf(episodes) { (show, e) -> Tile(show.art, e.title, show.title) { Sound.play(listOf(episodeSong(show, e)), 0) } }
+            Shelf(episodes, key = { (_, e) -> e.id }) { (show, e) -> Tile(show.art, e.title, show.title) { Sound.play(listOf(episodeSong(show, e)), 0) } }
         }
         if (stations.isNotEmpty()) shelves += "radio" to {
             Row(verticalAlignment = Alignment.Bottom) {
@@ -164,13 +164,13 @@ fun ListenPlace(top: Dp, foot: Dp) {
                 Spacer(Modifier.weight(1f))
                 Word("all", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Pages.place = "radio" }
             }
-            ShelfIndexed(stations) { i, st ->
+            ShelfIndexed(stations, key = { _, st -> st.song.id }) { i, st ->
                 val on = now?.song?.id == st.song.id
                 StationTile(st.song, on, now?.playing == true, if (on) "on now" else st.city) { Sound.play(stations.map { it.song }, i) }
             }
         }
         heard?.forgotten?.takeIf { it.isNotEmpty() }?.let { f ->
-            shelves += "forgotten" to { ShelfLabel("forgotten favorites"); ShelfIndexed(f) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(f, i) } } }
+            shelves += "forgotten" to { ShelfLabel("forgotten favorites"); ShelfIndexed(f, key = { _, s -> s.id }) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(f, i) } } }
         }
         tube?.liked?.takeIf { it.isNotEmpty() }?.let { l ->
             shelves += "liked" to {
@@ -179,17 +179,17 @@ fun ListenPlace(top: Dp, foot: Dp) {
                     Spacer(Modifier.weight(1f))
                     Word("shuffle all ${l.size}", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Sound.play(l.shuffled(), 0) }
                 }
-                ShelfIndexed(l.take(30)) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(l, i) } }
+                ShelfIndexed(l.take(30), key = { _, s -> s.id }) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(l, i) } }
             }
         }
         tube?.lists?.takeIf { it.isNotEmpty() }?.let { ls ->
-            shelves += "lists" to { ShelfLabel("your playlists"); Shelf(ls) { a -> Tile(a.cover, a.title, "playlist", dither = true) { Pages.open(Page.Record(a)) } } }
+            shelves += "lists" to { ShelfLabel("your playlists"); Shelf(ls, key = { it.id }) { a -> Tile(a.cover, a.title, "playlist", dither = true) { Pages.open(Page.Record(a)) } } }
         }
         tube?.home?.forEach { (name, records) ->
-            shelves += "home:$name" to { ShelfLabel(name.lowercase()); Shelf(records) { a -> Tile(a.cover, a.title, a.artist) { Pages.open(Page.Record(a)) } } }
+            shelves += "home:$name" to { ShelfLabel(name.lowercase()); Shelf(records, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist) { Pages.open(Page.Record(a)) } } }
         }
         server.forEach { (name, albums) ->
-            shelves += "server:$name" to { ShelfLabel(name); Shelf(albums) { a -> Tile(a.cover, a.title, a.artist) { Pages.open(Page.Record(a)) } } }
+            shelves += "server:$name" to { ShelfLabel(name); Shelf(albums, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist) { Pages.open(Page.Record(a)) } } }
         }
         shelves.forEachIndexed { i, (k, body) -> item(key = k) { Column(Modifier.cascade(2 + i, opened)) { body() } } }
     }
@@ -203,14 +203,18 @@ fun ShelfLabel(text: String) {
 
 /** A shelf: a row of tiles, sliding sideways, the page's margins at its ends. */
 @Composable
-fun <T> Shelf(items: List<T>, tile: @Composable (T) -> Unit) {
-    LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) { items(items) { tile(it) } }
+fun <T> Shelf(items: List<T>, key: ((T) -> Any)? = null, tile: @Composable (T) -> Unit) {
+    LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        if (key != null) items(items, key = key) { tile(it) } else items(items) { tile(it) }
+    }
     Spacer(Modifier.height(10.dp))
 }
 
 @Composable
-fun <T> ShelfIndexed(items: List<T>, tile: @Composable (Int, T) -> Unit) {
-    LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) { itemsIndexed(items) { i, it -> tile(i, it) } }
+fun <T> ShelfIndexed(items: List<T>, key: ((Int, T) -> Any)? = null, tile: @Composable (Int, T) -> Unit) {
+    LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        if (key != null) itemsIndexed(items, key = key) { i, it -> tile(i, it) } else itemsIndexed(items) { i, it -> tile(i, it) }
+    }
     Spacer(Modifier.height(10.dp))
 }
 

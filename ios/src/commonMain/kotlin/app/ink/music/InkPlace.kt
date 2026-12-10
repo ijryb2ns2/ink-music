@@ -68,7 +68,7 @@ object Picks {
 
 @Composable
 fun PickCover(p: Curation.Pick, size: Int, modifier: Modifier) {
-    val url by produceState(p.art, p) { if (value == null) value = Here.off { Picks.cover(p) } }
+    val url by produceState(p.art, p) { value = p.art ?: Here.off { Picks.cover(p) } }
     Cover(url, size, p.title, modifier)
 }
 

@@ -333,7 +333,16 @@ object Tube {
     /** A record's songs, in order; a playlist's; a mix's first page (a mix never ends). */
     fun songs(a: Album): List<Song> {
         val raw = when {
-            a.id.startsWith("MPREb") -> api.album(a.id).second.map { song(it, a.title) }
+            a.id.startsWith("MPREb") -> api.album(a.id).second.map { t ->
+                song(t, a.title).let { s ->
+                    s.copy(
+                        artist = s.artist.ifBlank { a.artist },
+                        album = s.album.ifBlank { a.title },
+                        albumId = s.albumId.ifBlank { a.id },
+                        cover = s.cover ?: a.cover,
+                    )
+                }
+            }
             a.id.removePrefix("VL").startsWith("RD") -> api.queue(a.id.removePrefix("VL"), 50).map { cachedAlbum(song(it)) }
             else -> api.tracks(if (a.id.startsWith("VL")) a.id else "VL" + a.id, 500).map { cachedAlbum(song(it)) }
         }.mapIndexed { i, s -> s.copy(track = i + 1) }

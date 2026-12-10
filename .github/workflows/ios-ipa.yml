@@ -51,7 +51,14 @@ jobs:
 
       # The Kotlin screens as an iosArm64 framework, as tools/build-ios.sh builds it
       - name: Kotlin framework (ios/)
-        run: ./gradlew --no-daemon --console=plain -Pios -PdesktopOnly -PphoneOnly :ios:linkReleaseFrameworkIosArm64
+        run: |
+          set -o pipefail
+          if ! ./gradlew --no-daemon --console=plain -Pios -PdesktopOnly -PphoneOnly :ios:linkReleaseFrameworkIosArm64 2>&1 | tee gradle-ios.log; then
+            grep -E "^(e: |FAILURE:|\\* What went wrong:|> |.*error:)" gradle-ios.log | head -n 40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: Install xcodegen
         run: brew install xcodegen
@@ -64,10 +71,16 @@ jobs:
       - name: Build the app (xcodebuild)
         working-directory: ios/app
         run: |
-          xcodebuild -project InkMusic.xcodeproj -scheme InkMusic -configuration Release \
+          set -o pipefail
+          if ! xcodebuild -project InkMusic.xcodeproj -scheme InkMusic -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
-            build
+            build 2>&1 | tee xcodebuild-ios.log; then
+            grep -E "(error:|fatal error:|BUILD FAILED)" xcodebuild-ios.log | head -n 40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: Package the ipa
         working-directory: ios/app

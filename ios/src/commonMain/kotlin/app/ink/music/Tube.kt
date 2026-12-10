@@ -89,6 +89,10 @@ object Tube {
     /** The first song's slow parts made as the app opens (blocking). */
     fun warm() { if (who.value != null) runCatching { streams.warm() } }
 
+    /** A cached stream link if already found and still fresh (never blocks). */
+    fun cachedStream(id: String): String? =
+        guard.run { found[id]?.takeIf { nowMs() - it.second < 4 * 3_600_000L }?.first }
+
     /** A song's stream link (blocking), kept a few hours (YouTube's links last six). */
     fun stream(id: String): String? {
         guard.run { found[id]?.takeIf { nowMs() - it.second < 4 * 3_600_000L }?.first }?.let { return it }

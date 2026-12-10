@@ -37,6 +37,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -112,13 +114,25 @@ fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
             item {
                 Column(Modifier.widthIn(max = 900.dp).fillMaxWidth().cascade(0, opened)) {
                     val photo = i?.photo
+                    val artistName = i?.name ?: name
                     if (photo != null || waiting) BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomStart) {
                         val side = minOf(maxWidth, 560.dp)
-                        if (photo != null) Dithered(photo, Modifier.size(side).align(Alignment.Center))
-                        else Box(Modifier.size(side).align(Alignment.Center))
-                        NameOn(i?.name ?: name, Modifier.fillMaxWidth().padding(bottom = 6.dp))
+                        Box(Modifier.size(side).align(Alignment.Center)) {
+                            if (photo != null) Dithered(photo, Modifier.fillMaxSize())
+                            ArtistVideo(artistName, Modifier.fillMaxSize())
+                            Box(
+                                Modifier.fillMaxSize().background(
+                                    Brush.verticalGradient(
+                                        0f to Color.Transparent,
+                                        0.62f to Color.Transparent,
+                                        1f to Ink.black.copy(alpha = 0.78f),
+                                    ),
+                                ),
+                            )
+                        }
+                        NameOn(artistName, Modifier.fillMaxWidth().padding(bottom = 6.dp))
                     } else Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
-                        BasicText((i?.name ?: name).uppercase(), style = headline(52.sp), maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        BasicText(artistName.uppercase(), style = headline(52.sp), maxLines = 3, overflow = TextOverflow.Ellipsis)
                     }
                     Column(Modifier.padding(horizontal = 20.dp)) {
                         Spacer(Modifier.height(14.dp))

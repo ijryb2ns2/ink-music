@@ -94,6 +94,9 @@ private fun SettingsIndex(opened: Long) {
     val who by Tube.who.collectAsState()
     val peers by Together.peers.collectAsState()
     val look by Looks.on.collectAsState()
+    val movingOn by Moving.on.collectAsState()
+    val canvasOn by Moving.canvasOn.collectAsState()
+    val mixMode by Automix.mode.collectAsState()
     val radio by Sound.radio.collectAsState()
     val lyrics by Lyrics.on.collectAsState()
     val lb by ListenBrainz.account.collectAsState()
@@ -111,8 +114,8 @@ private fun SettingsIndex(opened: Long) {
         if (who != null) "youtube music, signed in" else "youtube music",
         peers.firstOrNull()?.let { "paired with " + it.name.removePrefix("ink music on ").lowercase() },
     ).joinToString(" · "), "music", 1)
-    Entry("THE LOOK", look.word, "look", 2)
-    Entry("SOUND", listOfNotNull("youtube music's best aac", if (radio) "radio after the queue" else null).joinToString(" · "), "sound", 3)
+    Entry("THE LOOK", listOfNotNull(look.word, if (movingOn && canvasOn) "canvas" else if (movingOn) "motion" else null).joinToString(" · "), "look", 2)
+    Entry("SOUND", listOfNotNull("youtube music's best aac", mixMode.takeIf { it != Automix.OFF }, if (radio) "radio after the queue" else null).joinToString(" · "), "sound", 3)
     Entry("LISTENING", listOfNotNull(if (lyrics) "lyrics on" else "lyrics off", if (lb != null) "listenbrainz on" else null).joinToString(" · "), "listening", 4)
     Entry("ABOUT", "version ${appVersion()} · what leaves the iphone · free and open", "about", 5)
 }
@@ -204,9 +207,32 @@ private fun MusicPart(opened: Long) {
 @Composable
 private fun LookPart(opened: Long) {
     val look by Looks.on.collectAsState()
+    val movingOn by Moving.on.collectAsState()
+    val canvasOn by Moving.canvasOn.collectAsState()
+    val artistVideo by Moving.artistVideo.collectAsState()
     Section("behind the player", "the cover in an effect, across the whole player", 1, opened) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(22.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (l in Look.entries) Word(l.word, pixel(14.sp, if (l == look) Ink.ink else Ink.dim), touch = 8.dp) { Looks.set(l) }
+        }
+    }
+    Section("moving art", "animated album sleeves on the player (from apple music motion artwork, no account needed)", 2, opened) {
+        Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+            Word("on", pixel(14.sp, if (movingOn) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(on = true) }
+            Word("off", pixel(14.sp, if (!movingOn) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(on = false) }
+        }
+    }
+    if (movingOn) {
+        Section("canvas behind player", "looping video behind the player (spotify canvas when paired, else apple music motion artwork)", 3, opened) {
+            Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+                Word("on", pixel(14.sp, if (canvasOn) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(canvasOn = true) }
+                Word("off", pixel(14.sp, if (!canvasOn) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(canvasOn = false) }
+            }
+        }
+        Section("artist motion clips", "moving artist headers on artist pages", 4, opened) {
+            Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+                Word("on", pixel(14.sp, if (artistVideo) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(artistVideo = true) }
+                Word("off", pixel(14.sp, if (!artistVideo) Ink.ink else Ink.dim), touch = 8.dp) { Moving.set(artistVideo = false) }
+            }
         }
     }
 }
@@ -214,8 +240,25 @@ private fun LookPart(opened: Long) {
 @Composable
 private fun SoundPart(opened: Long) {
     val radio by Sound.radio.collectAsState()
+    val mixMode by Automix.mode.collectAsState()
+    val mixRecords by Automix.records.collectAsState()
     Section("quality", "youtube music's best aac (256k with premium, signed in); your server's songs as they are, untouched", 1, opened) {}
-    Section("radio", "when the queue runs out, more like it: youtube music's radio from the last song", 2, opened) {
+    Section("transitions", "automix picks a clean mix point (avoiding vocals in timed lyrics); crossfade blends the last few seconds", 2, opened) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(22.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(Automix.OFF, Automix.CROSSFADE, Automix.AUTOMIX).forEach { m ->
+                Word(m, pixel(14.sp, if (mixMode == m) Ink.ink else Ink.dim), touch = 8.dp) { Automix.setMode(m) }
+            }
+        }
+    }
+    if (mixMode == Automix.AUTOMIX) {
+        Section("within albums", "normally automix leaves consecutive songs from the same album untouched so records play as written", 3, opened) {
+            Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+                Word("on", pixel(14.sp, if (mixRecords) Ink.ink else Ink.dim), touch = 8.dp) { Automix.setRecords(true) }
+                Word("off", pixel(14.sp, if (!mixRecords) Ink.ink else Ink.dim), touch = 8.dp) { Automix.setRecords(false) }
+            }
+        }
+    }
+    Section("radio", "when the queue runs out, more like it: youtube music's radio from the last song", if (mixMode == Automix.AUTOMIX) 4 else 3, opened) {
         Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
             Word("on", pixel(14.sp, if (radio) Ink.ink else Ink.dim), touch = 8.dp) { Sound.radio(true) }
             Word("off", pixel(14.sp, if (!radio) Ink.ink else Ink.dim), touch = 8.dp) { Sound.radio(false) }

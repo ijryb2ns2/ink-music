@@ -178,12 +178,18 @@ fun Record(a: Album, onClose: () -> Unit) {
                     }
                     Column(Modifier.fillMaxWidth()) {
                         if (wide) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                            Cover(a.cover, 1200, a.title, Modifier.size(260.dp))
+                            Box(Modifier.size(260.dp)) {
+                                Cover(a.cover, 1200, a.title, Modifier.fillMaxSize())
+                                MovingCover(a.artist, a.title, a.title, true, Modifier.fillMaxSize())
+                            }
                             Spacer(Modifier.width(28.dp))
                             Box(Modifier.weight(1f)) { meta() }
                         } else {
                             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                Cover(a.cover, 1200, a.title, Modifier.size(minOf(maxWidth, 560.dp)))
+                                Box(Modifier.size(minOf(maxWidth, 560.dp))) {
+                                    Cover(a.cover, 1200, a.title, Modifier.fillMaxSize())
+                                    MovingCover(a.artist, a.title, a.title, true, Modifier.fillMaxSize())
+                                }
                             }
                             Spacer(Modifier.height(18.dp))
                             meta()

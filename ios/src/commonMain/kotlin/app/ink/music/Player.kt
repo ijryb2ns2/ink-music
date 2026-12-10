@@ -6,9 +6,12 @@ import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -68,6 +71,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
@@ -147,6 +151,18 @@ fun Player(n: Now, onClose: () -> Unit) {
         val sing by Lyrics.on.collectAsState()
         val lines = rememberLines(n.song, sing)
         val lyric = rememberLyric(n, lines)
+        val mixing by Automix.mixing.collectAsState()
+        val mixMode by Automix.mode.collectAsState()
+        val mixThrough by produceState<Float?>(null, mixing, n.playing) {
+            val m = mixing
+            if (m == null) { value = null; return@produceState }
+            while (true) {
+                val t = m.through(nowMs())
+                value = t
+                if (t == null || !n.playing) break
+                delay(33)
+            }
+        }
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars)) {
             Fit(least = 12f / 13) {
                 Centred(
@@ -169,7 +185,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                         Row(Modifier.widthIn(max = 1040.dp).fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(0.42f)) {
                                 Scrubber(n, accent, scrub, line = 2.dp)
-                                Sleeve(n, side, Modifier.clickwheel({ live }, scrub, { dir = -1 }, { dir = 1 }))
+                                Sleeve(n, side, Modifier.clickwheel({ live }, scrub, { dir = -1 }, { dir = 1 }), mixing, mixThrough)
                                 Spacer(Modifier.height(16.dp))
                                 SongWords(n)
                             }
@@ -183,7 +199,12 @@ fun Player(n: Now, onClose: () -> Unit) {
                                 targetState = n,
                                 contentKey = { it.song.id + it.index },
                                 transitionSpec = {
-                                    ContentTransform(
+                                    if (mixing?.intoId == targetState.song.id) {
+                                        ContentTransform(
+                                            fadeIn(tween(Motion.ENTER, easing = Motion.expo)) + scaleIn(tween(Motion.ENTER, easing = Motion.expo), initialScale = 0.96f),
+                                            fadeOut(tween(Motion.EXIT, easing = Motion.expo)) + scaleOut(tween(Motion.EXIT, easing = Motion.expo), targetScale = 0.96f),
+                                        )
+                                    } else ContentTransform(
                                         slideInHorizontally(tween(Motion.ENTER, easing = Motion.expo)) { it / 3 * dir } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
                                         slideOutHorizontally(tween(Motion.EXIT, easing = Motion.expo)) { -it / 3 * dir } + fadeOut(tween(Motion.EXIT)),
                                     )
@@ -191,7 +212,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                                 label = "push-wide",
                             ) { t ->
                                 val liveT by rememberUpdatedState(t)
-                                Sleeve(t, side, Modifier.clickwheel({ liveT }, scrub, { dir = -1 }, { dir = 1 }))
+                                Sleeve(t, side, Modifier.clickwheel({ liveT }, scrub, { dir = -1 }, { dir = 1 }), mixing, mixThrough)
                             }
                             Spacer(Modifier.width(36.dp))
                             Column(Modifier.weight(1f)) {
@@ -206,7 +227,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                     LyricsBlock(lyric, Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp, bottom = 20.dp))
                     // lyrics up: the line a little heavier over the small cover
                     Scrubber(n, accent, scrub, line = 2.dp)
-                    Song(n, dir, scrub, 96.dp, small = true, onBack = { dir = -1 }, onNext = { dir = 1 })
+                    Song(n, dir, scrub, 96.dp, small = true, mixing = mixing, mixThrough = mixThrough, onBack = { dir = -1 }, onNext = { dir = 1 })
                     Spacer(Modifier.height(12.dp))
                 } else Box(Modifier.fillMaxSize()) {
                 // the cover as big as the width allows, unless the song's words under it would run under the controls:
@@ -214,7 +235,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                 val body = @Composable { room: Dp ->
                     Column {
                         Scrubber(n, accent, scrub)
-                        Song(n, dir, scrub, room, onBack = { dir = -1 }, onNext = { dir = 1 })
+                        Song(n, dir, scrub, room, mixing = mixing, mixThrough = mixThrough, onBack = { dir = -1 }, onNext = { dir = 1 })
                     }
                 }
                 SubcomposeLayout(Modifier.fillMaxSize()) { c ->
@@ -233,6 +254,16 @@ fun Player(n: Now, onClose: () -> Unit) {
                 }
                 }
               }
+            }
+            // active crossfade / automix progress banner above controls
+            AnimatedVisibility(
+                visible = mixing != null && mixThrough != null,
+                enter = fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+                exit = fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
+            ) {
+                val m = mixing
+                val through = mixThrough
+                if (m != null && through != null) MixBar(m, n.song, through, accent)
             }
             // the controls on black, so their small words read over any look
             Column(Modifier.fillMaxWidth().background(Ink.black).windowInsetsPadding(WindowInsets.navigationBars).padding(top = 6.dp),
@@ -253,6 +284,8 @@ fun Player(n: Now, onClose: () -> Unit) {
                             // selection is brightness: lit is on; on, for a song with no lines found, it says so
                             val none = sing && lines?.isEmpty() == true
                             Word(if (none) "no lyrics" else "lyrics", pixel(14.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
+                            val mixLabel = when (mixMode) { Automix.AUTOMIX -> "automix"; Automix.CROSSFADE -> "xfade"; else -> "mix off" }
+                            Word(mixLabel, pixel(14.sp, if (mixMode != Automix.OFF) Ink.ink else OFF), touch = 10.dp) { Automix.cycleMode() }
                             Word("stop", pixel(14.sp, if (n.playing) SAID else OFF), touch = 10.dp) { Sound.stop(); onClose() }
                         }
                     }
@@ -284,6 +317,9 @@ private fun Scrubber(n: Now, accent: Color, scrub: Scrub, line: Dp = 1.dp) {
         val since = nowMs()
         while (true) { pos = n.positionNow(0, since); if (!n.playing) break; delay(250) }
     }
+    val point by Automix.point.collectAsState()
+    val mixMode by Automix.mode.collectAsState()
+    val activePoint = point?.takeIf { it.songId == n.song.id && n.duration > 0 }
     val shown = scrub.at ?: pos
     val frac = if (n.duration > 0) (shown.toFloat() / n.duration).coerceIn(0f, 1f) else 0f
     val times by animateColorAsState(if (scrub.at != null) Ink.ink else SAID, tween(Motion.FADE), label = "times")
@@ -310,14 +346,50 @@ private fun Scrubber(n: Now, accent: Color, scrub: Scrub, line: Dp = 1.dp) {
     ) {
         Box(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
             BasicText(clock(shown), style = pixel(SMALL, times), modifier = Modifier.align(Alignment.CenterStart))
-            BasicText(quality(n.song), style = pixel(SMALL, SAID), modifier = Modifier.align(Alignment.Center))
+            val middle = if (activePoint != null && activePoint.cutMs - shown in 0L..15_000L) {
+                "${mixMode} in ${((activePoint.cutMs - shown) / 1000L + 1L)}s"
+            } else quality(n.song)
+            BasicText(middle, style = pixel(SMALL, SAID), modifier = Modifier.align(Alignment.Center))
             BasicText(if (n.duration > 0) "-" + clock(n.duration - shown) else "", style = pixel(SMALL, times), modifier = Modifier.align(Alignment.CenterEnd))
         }
         val held = scrub.at != null
         val thick by animateDpAsState(if (held) maxOf(line, 4.dp) else line, tween(if (held) Motion.ENTER else Motion.EXIT, easing = Motion.expo), label = "line")
         Box(Modifier.fillMaxWidth().height(line)) {
             Box(Modifier.align(Alignment.BottomStart).wrapContentHeight(Alignment.Bottom, unbounded = true).fillMaxWidth().height(thick).background(Ink.line)) {
+                if (activePoint != null) {
+                    val cutFrac = (activePoint.cutMs.toFloat() / n.duration).coerceIn(0.01f, 0.99f)
+                    Row(Modifier.fillMaxWidth().height(thick)) {
+                        Spacer(Modifier.weight(cutFrac))
+                        Box(Modifier.width(2.dp).height(thick).background(accent.copy(alpha = 0.85f)))
+                        Box(Modifier.weight((1f - cutFrac).coerceAtLeast(0.001f)).height(thick).background(accent.copy(alpha = 0.30f)))
+                    }
+                }
                 Box(Modifier.fillMaxWidth(frac).height(thick).background(accent))
+            }
+        }
+    }
+}
+
+@Composable
+private fun MixBar(m: Automix.Mixing, current: Song, through: Float, accent: Color) {
+    Column(
+        Modifier.fillMaxWidth().background(Ink.black).padding(horizontal = 20.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Column(Modifier.widthIn(max = 560.dp).fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween) {
+                BasicText(
+                    "${m.mode} · ${m.fromTitle.lowercase()} -> ${current.title.lowercase()}",
+                    style = pixel(11.sp, SAID),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 10.dp),
+                )
+                BasicText("${(through * 100).toInt()}%", style = pixel(11.sp, Ink.ink))
+            }
+            Spacer(Modifier.height(4.dp))
+            Box(Modifier.fillMaxWidth().height(2.dp).background(Ink.line)) {
+                Box(Modifier.fillMaxWidth(through.coerceIn(0f, 1f)).height(2.dp).background(accent))
             }
         }
     }
@@ -336,14 +408,29 @@ private fun quality(s: Song): String = when (s.kind) { "youtube" -> Tube.quality
 
 private val REACH = 14.dp
 
-/** The song under the line: the cover (its clickwheel) and its words. A new song pushes in. */
+/** The song under the line: the cover (its clickwheel) and its words. A new song pushes in (or cross-dissolves during automix). */
 @Composable
-private fun Song(n: Now, dir: Int, scrub: Scrub, room: Dp, small: Boolean = false, onBack: () -> Unit, onNext: () -> Unit) {
+private fun Song(
+    n: Now,
+    dir: Int,
+    scrub: Scrub,
+    room: Dp,
+    small: Boolean = false,
+    mixing: Automix.Mixing? = null,
+    mixThrough: Float? = null,
+    onBack: () -> Unit,
+    onNext: () -> Unit,
+) {
     AnimatedContent(
         targetState = n,
         contentKey = { it.song.id + it.index },
         transitionSpec = {
-            ContentTransform(
+            if (mixing?.intoId == targetState.song.id) {
+                ContentTransform(
+                    fadeIn(tween(Motion.ENTER, easing = Motion.expo)) + scaleIn(tween(Motion.ENTER, easing = Motion.expo), initialScale = 0.96f),
+                    fadeOut(tween(Motion.EXIT, easing = Motion.expo)) + scaleOut(tween(Motion.EXIT, easing = Motion.expo), targetScale = 0.96f),
+                )
+            } else ContentTransform(
                 slideInHorizontally(tween(Motion.ENTER, easing = Motion.expo)) { it / 3 * dir } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
                 slideOutHorizontally(tween(Motion.EXIT, easing = Motion.expo)) { -it / 3 * dir } + fadeOut(tween(Motion.EXIT)),
             )
@@ -353,7 +440,7 @@ private fun Song(n: Now, dir: Int, scrub: Scrub, room: Dp, small: Boolean = fals
         val live by rememberUpdatedState(t)
         // lyrics up: the cover small (96 dp, the mini player's read as too small under the lines), the words beside it
         if (small) Row(verticalAlignment = Alignment.CenterVertically) {
-            Sleeve(t, 96.dp, Modifier.clickwheel({ live }, scrub, onBack, onNext))
+            Sleeve(t, 96.dp, Modifier.clickwheel({ live }, scrub, onBack, onNext), mixing, mixThrough)
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.Top) {
@@ -367,7 +454,7 @@ private fun Song(n: Now, dir: Int, scrub: Scrub, room: Dp, small: Boolean = fals
         } else Column {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val side = minOf(maxWidth, 420.dp, room)
-                Sleeve(t, side, Modifier.clickwheel({ live }, scrub, onBack, onNext))
+                Sleeve(t, side, Modifier.clickwheel({ live }, scrub, onBack, onNext), mixing, mixThrough)
             }
             Spacer(Modifier.height(20.dp))
             SongWords(t)
@@ -401,20 +488,38 @@ private fun SongWords(t: Now) {
 }
 
 @Composable
-private fun Sleeve(t: Now, side: Dp, modifier: Modifier) {
+private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing? = null, mixThrough: Float? = null) {
     val c = rememberCover(t.song.cover, 1200)
     val late by produceState(false, t.song.albumId) { delay(1_500); value = true }
+    val activeMix = mixing?.takeIf { it.intoId == t.song.id }
+    val through = if (activeMix != null) mixThrough else null
+    val prevCover = activeMix?.fromCover?.let { rememberCover(it, 1200) }
+    val inAlpha = if (through != null) (0.25f + 0.75f * through).coerceIn(0f, 1f) else 1f
+    val inScale = if (through != null) 0.96f + 0.04f * through else 1f
     Box(modifier.size(side)) {
-        if (t.song.kind == "station" && t.song.cover == null) StationCover(t.song, Modifier.fillMaxSize(), moving = t.playing)
-        else if (c != null) Image(c.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = FilterQuality.Low)
-        else if (late || t.song.cover == null) NameCover(t.song.album.ifEmpty { t.song.title }, side)
+        if (through != null && activeMix != null) {
+            val outAlpha = (1f - through).coerceIn(0f, 1f)
+            val outScale = 1f - 0.04f * through
+            Box(Modifier.fillMaxSize().graphicsLayer { alpha = outAlpha; scaleX = outScale; scaleY = outScale }) {
+                if (prevCover != null) Image(prevCover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = FilterQuality.Low)
+                else NameCover(activeMix.fromAlbum.ifEmpty { activeMix.fromTitle }, side)
+            }
+        }
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = inAlpha; scaleX = inScale; scaleY = inScale }) {
+            if (t.song.kind == "station" && t.song.cover == null) StationCover(t.song, Modifier.fillMaxSize(), moving = t.playing)
+            else if (c != null) Image(c.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = FilterQuality.Low)
+            else if (late || t.song.cover == null) NameCover(t.song.album.ifEmpty { t.song.title }, side)
+            if (t.song.kind != "station") MovingCover(t.song.artist, t.song.album, t.song.title, t.playing, Modifier.fillMaxSize())
+        }
     }
 }
 
-/** The cover in its look across the whole page, drawn off the main thread once a cover and look; the one up stays till the next fades in. */
+/** The cover in its look across the whole page, with optional moving Canvas layered cleanly on top. */
 @Composable
 private fun Backdrop(cover: Art?, n: Now) {
     val look by Looks.on.collectAsState()
+    var canvasShown by remember(n.song.id) { mutableStateOf(false) }
+    val dimStatic by animateFloatAsState(if (canvasShown) 0.42f else 1f, tween(600), label = "canvas-dim")
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val density = LocalDensity.current.density
         val shown = maxOf(maxWidth, maxHeight).value * density
@@ -425,8 +530,28 @@ private fun Backdrop(cover: Art?, n: Now) {
         drawn?.let { (img, shape) ->
             val fade = remember(img) { Animatable(0f) }
             LaunchedEffect(img) { fade.animateTo(shape.alpha, tween(600)) }
-            Image(img, null, Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }, contentScale = ContentScale.Crop,
+            Image(img, null, Modifier.fillMaxSize().graphicsLayer { alpha = fade.value * dimStatic }, contentScale = ContentScale.Crop,
                 filterQuality = if (shape.crisp) FilterQuality.None else FilterQuality.Low)
+        }
+        if (look != Look.PLAIN && n.song.kind != "station") {
+            CanvasBehind(
+                title = n.song.title,
+                artist = n.song.artist,
+                album = n.song.album,
+                playing = n.playing,
+                strength = if (look == Look.AS_IS) 0.55f else look.alpha.coerceAtLeast(0.42f),
+                modifier = Modifier.fillMaxSize(),
+                onShown = { canvasShown = true },
+            )
+            if (canvasShown) Box(
+                Modifier.fillMaxSize().background(
+                    Brush.verticalGradient(
+                        0f to Ink.black.copy(alpha = 0.28f),
+                        0.45f to Ink.black.copy(alpha = 0.16f),
+                        1f to Ink.black.copy(alpha = 0.68f),
+                    ),
+                ),
+            )
         }
     }
 }
@@ -536,6 +661,7 @@ fun Pixel(rows: List<String>, name: String, colour: Color, modifier: Modifier = 
 @Composable
 fun MiniPlayer(n: Now, onOpen: () -> Unit) {
     val cover = rememberCover(n.song.cover, 400)
+    val mixing by Automix.mixing.collectAsState()
     var pos by remember { mutableLongStateOf(n.position) }
     LaunchedEffect(n) { val since = nowMs(); while (true) { pos = n.positionNow(0, since); if (!n.playing) break; delay(500) } }
     val frac = if (n.duration > 0) (pos.toFloat() / n.duration).coerceIn(0f, 1f) else 0f
@@ -555,7 +681,8 @@ fun MiniPlayer(n: Now, onOpen: () -> Unit) {
             Column(Modifier.weight(1f)) {
                 BasicText(n.song.title.uppercase(), style = headline(20.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(4.dp))
-                BasicText(n.song.artist.lowercase(), style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val sub = mixing?.takeIf { it.intoId == n.song.id }?.let { "${it.mode} from ${it.fromTitle.lowercase()}" } ?: n.song.artist.lowercase()
+                BasicText(sub, style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Word(if (n.playing) "pause" else "play", pixel(14.sp), Modifier.padding(start = 14.dp), touch = 12.dp) { Sound.toggle() }
         }

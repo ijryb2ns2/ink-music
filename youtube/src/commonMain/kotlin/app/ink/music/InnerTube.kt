@@ -578,7 +578,7 @@ class InnerTube(
 
         private fun preferExplicitTracks(list: List<Track>): List<Track> {
             val firstPos = HashMap<String, Int>()
-            list.forEachIndexed { idx, t -> firstPos.putIfAbsent(groupKey(t.title, t.artists.firstOrNull().orEmpty()), idx) }
+            list.forEachIndexed { idx, t -> firstPos.getOrPut(groupKey(t.title, t.artists.firstOrNull().orEmpty())) { idx } }
             return list.sortedWith(
                 compareBy<Track> { firstPos[groupKey(it.title, it.artists.firstOrNull().orEmpty())] ?: Int.MAX_VALUE }
                     .thenByDescending { it.isExplicit }
@@ -588,7 +588,7 @@ class InnerTube(
 
         private fun preferExplicitItems(list: List<Item>): List<Item> {
             val firstPos = HashMap<String, Int>()
-            list.forEachIndexed { idx, it -> firstPos.putIfAbsent(groupKey(it.title, it.subtitle), idx) }
+            list.forEachIndexed { idx, it -> firstPos.getOrPut(groupKey(it.title, it.subtitle)) { idx } }
             return list.sortedWith(
                 compareBy<Item> { firstPos[groupKey(it.title, it.subtitle)] ?: Int.MAX_VALUE }
                     .thenByDescending { it.isExplicit }

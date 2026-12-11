@@ -252,10 +252,11 @@ object MotionCover {
     }
 
     private fun askPack(artist: String, album: String, bearer: String): MotionPack? {
-        val term = urlEncode("$artist $album")
+        val cleanAlbum = cut(album).ifBlank { album }
+        val term = urlEncode("$artist $cleanAlbum")
         val text = get("$CATALOG/us/search?term=$term&types=albums&limit=10&extend=editorialVideo", bearer)
         val hits = JSONObject(text).optJSONObject("results")?.optJSONObject("albums")?.optJSONArray("data") ?: return null
-        val a = Search.fold(artist); val r = Search.fold(cut(album))
+        val a = Search.fold(artist); val r = Search.fold(cleanAlbum)
         fun extract(i: Int, exact: Boolean): MotionPack? {
             val at = hits.optJSONObject(i)?.optJSONObject("attributes") ?: return null
             val theirArtist = Search.fold(at.optString("artistName"))

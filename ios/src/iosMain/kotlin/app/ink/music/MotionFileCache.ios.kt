@@ -159,7 +159,7 @@ object MotionFileCache {
         if (!pending.amOwner) return pending.waiter.await()
         val waiter = pending.waiter
 
-        val tmp = "$dest.${nowMs()}.tmp"
+        val tmp = "$dir/$fileName.${nowMs()}.part.mp4"
         var result: String? = null
         try {
             if (downloadMp4(sourceUrl, tmp)) {
@@ -402,12 +402,17 @@ object MotionFileCache {
         data class Entry(val name: String, val path: String, val size: Long, val mtime: Double)
         var total = 0L
         val entries = ArrayList<Entry>()
+        val nowSec = nowMs() / 1000.0
         for (n in names) {
-            if (!n.endsWith(".mp4")) continue
             val p = "$dir/$n"
             val attrs = fm.attributesOfItemAtPath(p, error = null) ?: continue
             val sz = (attrs[NSFileSize] as? NSNumber)?.longLongValue ?: 0L
             val mt = (attrs[NSFileModificationDate] as? NSDate)?.timeIntervalSince1970 ?: 0.0
+            if (".part.mp4" in n || n.endsWith(".tmp")) {
+                if (nowSec - mt > 300.0) fm.removeItemAtPath(p, error = null)
+                continue
+            }
+            if (!n.endsWith(".mp4")) continue
             total += sz
             entries += Entry(n, p, sz, mt)
         }

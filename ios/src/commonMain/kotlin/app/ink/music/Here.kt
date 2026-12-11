@@ -2,6 +2,7 @@ package app.ink.music
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
@@ -13,9 +14,9 @@ import kotlinx.coroutines.withContext
 object Here {
     val dir: File by lazy { File(appFolder()).also { it.mkdirs(); Podcasts.dir = File(it, "podcasts") } }
 
-    /** Work that waits on the network (core's calls are blocking): off the screens' thread. */
-    val work = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    suspend fun <T> off(f: () -> T): T = withContext(Dispatchers.Default) { f() }
+    /** Work that waits on the network (core's calls are blocking): off the screens' thread, on Dispatchers.IO so downloads don't starve CPU/playback. */
+    val work = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    suspend fun <T> off(f: () -> T): T = withContext(Dispatchers.IO) { f() }
 
     /** The few words a request says it is (core's AGENT, as the phone's). */
     val agent get() = AGENT

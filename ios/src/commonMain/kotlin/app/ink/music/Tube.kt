@@ -159,6 +159,70 @@ object Tube {
         return found.copy(track = s.track, disc = s.disc)
     }
 
+    /** True only if this YouTube track looks like a music video / non-album upload that may swap to an official audio track ID. */
+    fun needsAudioUpgrade(s: Song): Boolean {
+        if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return false
+        val cached = guard.run { loadAlbumMapLocked(); albumMap[s.id] }
+        if (cached != null && isOfficialSquare(cached)) return false
+        if (guard.run { s.id in albumTried }) return false
+        return isVideoThumbUrl(s.cover) || hasVideoMarkers(s.title) || guard.run { s.id in videoThumbIds }
+    }
+
+    /** Fast audio-only upgrade (YouTube album/song lookup only, skipping Apple Music / CoverArtArchive art searches). */
+    fun preferAlbumAudio(s: Song): Song {
+        if (!needsAudioUpgrade(s)) return cachedAlbum(s)
+        val rawCleanTitle = cleanYtTitle(s.title).ifEmpty { s.title }
+        val cleanArtist = cleanYtArtist(s.artist)
+        val primaryArtist = cleanArtist.substringBefore(", ").substringBefore(" feat.").substringBefore(" ft.").trim()
+        val splitParts = if (" - " in rawCleanTitle) {
+            rawCleanTitle.substringBefore(" - ").trim() to rawCleanTitle.substringAfter(" - ").trim()
+        } else null
+        val titleOptions = listOfNotNull(
+            rawCleanTitle.takeIf { it.isNotBlank() },
+            splitParts?.second?.takeIf { it.isNotBlank() && it != rawCleanTitle },
+        )
+        val foldedTitles = titleOptions.map { Search.fold(it) }.filter { it.isNotEmpty() }
+        val rawArtists = (cleanArtist.split(", ", " & ", " feat. ", " ft. ") + listOfNotNull(splitParts?.first))
+            .map { Search.fold(cleanYtArtist(it)) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        fun sameTrack(t: InnerTube.Track): Boolean {
+            val f = Search.fold(cleanYtTitle(t.title).ifEmpty { t.title })
+            return foldedTitles.any { ft -> f == ft || (ft.length >= 4 && (f.startsWith(ft) || ft.startsWith(f))) }
+        }
+        fun sameArtist(t: InnerTube.Track): Boolean {
+            if (rawArtists.isEmpty()) return true
+            val ta = t.artists.map { Search.fold(cleanYtArtist(it)) }
+            return rawArtists.any { a -> ta.any { it == a || it.contains(a) || a.contains(it) } }
+        }
+
+        var candidate: InnerTube.Track? = null
+        if (s.albumId.startsWith("MPREb")) {
+            val albumTracks = runCatching { api.album(s.albumId).second }.getOrDefault(emptyList())
+            candidate = albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isVideoThumbUrl(it.art) }
+                ?: albumTracks.firstOrNull { sameTrack(it) && !it.art.isNullOrBlank() }
+        }
+        if (candidate == null) {
+            val q = if (primaryArtist.isNotEmpty()) "$primaryArtist $rawCleanTitle".trim() else rawCleanTitle
+            if (q.length >= 3) {
+                val hits = runCatching { api.searchSongs(q, 8) }.getOrDefault(emptyList())
+                candidate = hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+                    ?: hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) }
+                    ?: hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+            }
+        }
+        val resolved = candidate?.takeIf { !it.art.isNullOrBlank() }?.let { song(it) } ?: return s
+        guard.run {
+            loadAlbumMapLocked()
+            albumMap[s.id] = resolved
+            albumMap[resolved.id] = resolved
+            if (!isVideoThumbUrl(resolved.cover)) videoThumbIds.remove(resolved.id)
+            saveAlbumMapLocked()
+        }
+        return resolved.copy(track = s.track, disc = s.disc)
+    }
+
     /** Upgrade a YouTube Music MV / `(Audio)` / video-thumb track to its official album track (square studio art + album name). */
     fun preferAlbum(s: Song): Song {
         if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return s
@@ -271,12 +335,12 @@ object Tube {
         return resolved.copy(track = s.track, disc = s.disc)
     }
 
-    /** Upgrade a list of YouTube songs in the background (skipping ones already square-album or already attempted). */
+    /** Upgrade a list of YouTube songs in the background (capped so it never floods playback/stream fetches). */
     fun upgradeSongs(songs: List<Song>) {
         if (!SoundPrefs.preferAlbumVersion.value) return
         val todo = songs.filter { it.kind == "youtube" && !isOfficialSquare(it) }
             .distinctBy { it.id }
-            .take(48)
+            .take(12)
         if (todo.isEmpty()) return
         Here.work.launch {
             todo.forEach { preferAlbum(it) }

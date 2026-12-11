@@ -202,7 +202,7 @@ actual object Sound {
      * your server's), the ones already queued left out. Not for stations or episodes.
      */
     private fun topUp() {
-        if (!_radio.value || toppingUp || queue.isEmpty() || queue.size - index > 3 || PlaceFilter.justYours.value) return
+        if (!_radio.value || toppingUp || queue.isEmpty() || queue.size - index > 5 || PlaceFilter.justYours.value) return
         val seed = queue.last().takeIf { it.kind != "station" && it.kind != "episode" } ?: return
         toppingUp = true
         scope.launch {
@@ -350,18 +350,6 @@ actual object Sound {
                 }
             }
         }
-        scope.launch {
-            var first = true
-            Moving.lockScreen.collect { on ->
-                if (first) { first = false; return@collect }
-                if (!on) {
-                    animToken = null; animSongKey = null
-                    tell()
-                } else {
-                    queue.getOrNull(index)?.let(::cover)
-                }
-            }
-        }
     }
 
     actual fun play(songs: List<Song>, index: Int) {
@@ -420,13 +408,22 @@ actual object Sound {
         heardOf = s; heardAt = nowMs(); heardMs = 0; tickAt = 0
         resumed = nowMs()
         if (s.kind == "youtube") {
-            // Upgrade MV tracks to official album audio + square art when enabled, then resolve YouTube stream link
+            // Stream immediately (only running fast YT audio-swap if MV markers are present), then polish cover/album in background
             val at = index
-            _now.value = Now(Tube.cachedAlbum(s), false, 0, s.duration, index, queue.size, shuffled, repeating, moving = false)
+            val base = Tube.cachedAlbum(s)
+            if (base != s) {
+                val q = queue.toMutableList()
+                if (at in q.indices) q[at] = base
+                queue = q
+                heardOf = base
+            }
+            _now.value = Now(base, false, 0, base.duration, index, queue.size, shuffled, repeating, moving = false)
             scope.launch {
-                val resolved = Here.off { Tube.preferAlbum(s) }
-                if (index != at || queue.getOrNull(index)?.id != s.id) return@launch
-                if (resolved != s) {
+                val resolved = Here.off {
+                    if (Tube.needsAudioUpgrade(base)) Tube.preferAlbumAudio(base) else base
+                }
+                if (index != at || queue.getOrNull(index)?.id != base.id) return@launch
+                if (resolved != base) {
                     val q = queue.toMutableList()
                     if (at in q.indices) q[at] = resolved
                     queue = q
@@ -436,6 +433,24 @@ actual object Sound {
                 if (index != at || queue.getOrNull(index)?.id != resolved.id) return@launch
                 if (link == null) { println("ink-youtube ${resolved.id}: no stream, on to the next"); if (index + 1 < queue.size) { index++; load() }; return@launch }
                 start(resolved, NSURL.URLWithString(link) ?: return@launch)
+                if (SoundPrefs.preferAlbumVersion.value) {
+                    Here.work.launch {
+                        val polished = Tube.preferAlbum(resolved)
+                        if (polished != resolved) {
+                            scope.launch {
+                                val q = queue.toMutableList()
+                                if (index == at && q.getOrNull(at)?.id == resolved.id) {
+                                    val updated = polished.copy(id = resolved.id)
+                                    q[at] = updated
+                                    queue = q
+                                    if (heardOf?.id == resolved.id) heardOf = updated
+                                    cover(updated)
+                                    tell()
+                                }
+                            }
+                        }
+                    }
+                }
             }
             return
         }
@@ -842,38 +857,54 @@ actual object Sound {
         }
     }
 
-    /** The next song's stream + audio analysis prepared while this one plays, so transitions fire seamlessly. */
+    /** The next two songs' streams + audio analysis prepared concurrently while this one plays, never blocked by video art downloads. */
     private fun ahead() {
         val nextIdx = nextIndex()
-        val n = queue.getOrNull(nextIdx) ?: return
+        if (nextIdx < 0) return
+        prepareAheadTrack(nextIdx, prefetchMotion = true)
+        val secondIdx = when {
+            nextIdx + 1 < queue.size -> nextIdx + 1
+            repeating == Now.REPEAT_ALL && queue.size > 1 -> 0
+            else -> -1
+        }
+        if (secondIdx >= 0 && secondIdx != index && secondIdx != nextIdx) {
+            prepareAheadTrack(secondIdx, prefetchMotion = false)
+        }
+    }
+
+    private fun prepareAheadTrack(targetIdx: Int, prefetchMotion: Boolean) {
+        val n = queue.getOrNull(targetIdx) ?: return
         if (n.kind == "station" || n.kind == "episode") return
         val needMix = Automix.mode.value != Automix.OFF
         val needBeats = Automix.mode.value == Automix.AUTOMIX
-        if (needBeats) ensureVocals(n)
+        if (needBeats && targetIdx == nextIndex()) ensureVocals(n)
         if (n.kind == "youtube") {
             Here.work.launch {
-                val resolved = Tube.preferAlbum(n)
+                val base = Tube.cachedAlbum(n)
+                val resolved = if (Tube.needsAudioUpgrade(base)) Tube.preferAlbumAudio(base) else base
                 if (resolved != n) {
                     scope.launch {
                         val q = queue.toMutableList()
-                        if (nextIdx in q.indices && q[nextIdx].id == n.id) {
-                            q[nextIdx] = resolved
+                        if (targetIdx in q.indices && q[targetIdx].id == n.id) {
+                            q[targetIdx] = resolved
                             queue = q
                         }
                     }
-                }
-                if (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true) {
-                    val pack = resolveMotionPack(resolved)
-                    pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
-                    pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
                 }
                 val link = runCatching { Tube.stream(resolved.id) }.getOrNull()
                 if (needMix && link != null) {
                     AudioAnalysis.prepare(resolved, link, needBeats) { scope.launch { invalidatePlan() } }
                 }
             }
+            if (prefetchMotion && Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true) {
+                Here.work.launch {
+                    val pack = resolveMotionPack(Tube.cachedAlbum(n))
+                    pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
+                    pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
+                }
+            }
         } else {
-            if (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true) {
+            if (prefetchMotion && Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true) {
                 Here.work.launch {
                     val pack = resolveMotionPack(n)
                     pack?.tallUrl?.let { MotionFileCache.prefetch(it) }

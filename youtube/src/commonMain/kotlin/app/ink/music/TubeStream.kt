@@ -155,12 +155,12 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
     }
 
     /**
-     * Whether a link gives its bytes: its start, and its middle too (a token-less song gives its first bytes, then
-     * turns the rest away).
+     * Whether a link gives its bytes: probe the middle when content length is known (a token-less song gives its
+     * first bytes then rejects the middle), avoiding a second round-trip when the middle already succeeds.
      */
     private fun opens(url: String, length: Long?): Boolean = runCatching {
-        fun at(from: Long) = http(url, headers = mapOf("Range" to "bytes=$from-${from + 1}"), connectMs = 6_000, readMs = 6_000, follow = 3).code in 200..206
-        at(0) && (length == null || length < 400_000 || at(length / 2))
+        fun at(from: Long) = http(url, headers = mapOf("Range" to "bytes=$from-${from + 1}"), connectMs = 5_000, readMs = 5_000, follow = 3).code in 200..206
+        if (length != null && length >= 400_000) at(length / 2) else at(0)
     }.getOrDefault(false)
 
     companion object {

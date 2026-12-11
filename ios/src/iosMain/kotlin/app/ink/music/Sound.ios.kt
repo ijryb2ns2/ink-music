@@ -89,6 +89,7 @@ actual object Sound {
     private var artFor: String? = null
     private var animToken: String? = null
     private var animSongKey: String? = null
+    private var animLoadingKey: String? = null
     private var lastNowPlayingPushAt = 0L
     private var lastNowPlayingMoving: Boolean? = null
     private var lastNowPlayingSongKey: String? = null
@@ -232,6 +233,7 @@ actual object Sound {
         _now.value = null
         animToken = null
         animSongKey = null
+        animLoadingKey = null
         lastNowPlayingPushAt = 0L
         lastNowPlayingMoving = null
         lastNowPlayingSongKey = null
@@ -325,6 +327,25 @@ actual object Sound {
         c.changePlaybackPositionCommand.addTargetWithHandler { e ->
             (e as? MPChangePlaybackPositionCommandEvent)?.let { seek((it.positionTime * 1000).toLong()) }
             MPRemoteCommandHandlerStatusSuccess
+        }
+        scope.launch {
+            var prev = Moving.lockScreen.value
+            Moving.lockScreen.collect { on ->
+                if (on != prev) {
+                    prev = on
+                    val cur = queue.getOrNull(index)
+                    if (cur != null) {
+                        if (!on) {
+                            animToken = null
+                            animSongKey = null
+                            animLoadingKey = null
+                            tell(pushNowPlaying = true)
+                        } else {
+                            cover(cur)
+                        }
+                    }
+                }
+            }
         }
         scope.launch {
             var first = true
@@ -983,7 +1004,9 @@ actual object Sound {
 
     private fun hiResCoverId(id: String): String {
         if ("lh3.googleusercontent.com" in id) {
-            return id.replace(Regex("""=w(\d+)-h\1(?=\b|-|$)"""), "=w1400-h1400")
+            return id
+                .replace(Regex("""=w(\d+)-h\1(?=\b|-|$)"""), "=w1400-h1400")
+                .replace(Regex("""=s(\d+)(?=\b|-|$)"""), "=s1400")
         }
         if ("mzstatic.com" in id) {
             return id.replace(Regex("""/\d+x\d+bb\."""), "/1400x1400bb.")
@@ -995,7 +1018,7 @@ actual object Sound {
     private fun cover(s: Song) {
         if (s.kind == "station") {
             artImg = null; artFor = null
-            animToken = null; animSongKey = null
+            animToken = null; animSongKey = null; animLoadingKey = null
             tell()
             return
         }
@@ -1003,7 +1026,7 @@ actual object Sound {
         val key = songKey(s)
         val wantLockArt = s.kind != "episode" && Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true
         if (!wantLockArt) {
-            animToken = null; animSongKey = null
+            animToken = null; animSongKey = null; animLoadingKey = null
         }
 
         if (id != null && artFor != id) {
@@ -1014,17 +1037,18 @@ actual object Sound {
                 artImg = img
                 artFor = id
                 tell()
-                if (wantLockArt && queue.getOrNull(index)?.let(::songKey) == key && animSongKey != key) {
+                if (wantLockArt && queue.getOrNull(index)?.let(::songKey) == key && animSongKey != key && animLoadingKey != key) {
                     prepareLockArt(s, key, id, img)
                 }
             }
         }
-        if (wantLockArt && (animSongKey != key || animToken == null)) {
+        if (wantLockArt && (animSongKey != key || animToken == null) && animLoadingKey != key) {
             prepareLockArt(s, key, id, if (artFor == id) artImg else null)
         }
     }
 
     private fun prepareLockArt(s: Song, key: String, coverId: String?, loadedArtImg: UIImage?) {
+        animLoadingKey = key
         Here.work.launch {
             val pack = resolveMotionPack(s)
             val squareUrl = pack?.squareUrl
@@ -1041,7 +1065,7 @@ actual object Sound {
             }
 
             // Always provide fallback artwork so even if Apple Music has no video (or a clip fails to decode),
-            // LOCK SCREEN ART still expands to full-screen 3:4 on iOS 26+.
+            // LOCK SCREEN ART still expands to full-screen 3:4 & 1:1 on iOS/iPadOS 26+.
             var fbImg = loadedArtImg ?: if (artFor == coverId) artImg else null
             if (fbImg == null && coverId != null) {
                 repeat(20) {
@@ -1054,6 +1078,7 @@ actual object Sound {
             val readyFallbackId = if (readyFallbackImg != null) md5(coverId ?: key) else null
 
             if (squarePath == null && tallPath == null && readyFallbackId == null) {
+                scope.launch { if (animLoadingKey == key) animLoadingKey = null }
                 return@launch
             }
             val packKey = if (squarePath != null || tallPath != null) {
@@ -1075,6 +1100,7 @@ actual object Sound {
                 fallbackImage = readyFallbackImg,
             ) == true
             scope.launch {
+                if (animLoadingKey == key) animLoadingKey = null
                 if (queue.getOrNull(index)?.let(::songKey) != key) return@launch
                 if (!Moving.lockScreen.value) return@launch
                 animToken = if (ok) packKey else null

@@ -121,32 +121,58 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
 
         var entries: [String: Any] = [:]
 
-        // 1:1 animated artwork (used on iPad Lock Screen & square slots)
-        if supportedKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork),
-           let id = squareArtworkId, !id.isEmpty,
-           let path = squareVideoPath, !path.isEmpty {
-            let srcURL = URL(fileURLWithPath: path)
-            if let readyURL = Self.resolveSlotVideo(from: srcURL, cacheKey: "v4-1x1-\(id)", targetAspectRatio: 1.0),
-               let preview = Self.resolvePreviewSync(preferred: squarePreviewImage, fallback: fallbackImage, videoURL: readyURL, targetAspectRatio: 1.0) {
+        // 1:1 animated artwork (used on iPad Landscape Lock Screen & square slots)
+        if supportedKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
+            if let id = squareArtworkId, !id.isEmpty,
+               let path = squareVideoPath, !path.isEmpty {
+                let srcURL = URL(fileURLWithPath: path)
+                if let readyURL = Self.resolveSlotVideo(from: srcURL, cacheKey: "v5-1x1-\(id)", targetAspectRatio: 1.0),
+                   let preview = Self.resolvePreviewSync(preferred: squarePreviewImage, fallback: fallbackImage, videoURL: readyURL, targetAspectRatio: 1.0) {
+                    let sig = Self.fileSignature(readyURL)
+                    entries[MPNowPlayingInfoProperty1x1AnimatedArtwork] = Self.makeAnimatedArtwork(
+                        artworkId: "v5-1x1-\(id)-\(sig)",
+                        preview: preview,
+                        videoFileURL: readyURL
+                    )
+                }
+            }
+            if entries[MPNowPlayingInfoProperty1x1AnimatedArtwork] == nil,
+               let tlId = tallArtworkId, !tlId.isEmpty,
+               let tlPath = tallVideoPath, !tlPath.isEmpty {
+                let srcURL = URL(fileURLWithPath: tlPath)
+                if let readyURL = Self.resolveSlotVideo(from: srcURL, cacheKey: "v5-tl1x1-\(tlId)", targetAspectRatio: 1.0),
+                   let preview = Self.resolvePreviewSync(preferred: tallPreviewImage, fallback: fallbackImage, videoURL: readyURL, targetAspectRatio: 1.0) {
+                    let sig = Self.fileSignature(readyURL)
+                    entries[MPNowPlayingInfoProperty1x1AnimatedArtwork] = Self.makeAnimatedArtwork(
+                        artworkId: "v5-tl1x1-\(tlId)-\(sig)",
+                        preview: preview,
+                        videoFileURL: readyURL
+                    )
+                }
+            }
+            if entries[MPNowPlayingInfoProperty1x1AnimatedArtwork] == nil,
+               let fbId = fallbackArtworkId, !fbId.isEmpty,
+               let fbImg = fallbackImage,
+               let (readyURL, preview) = Self.ensureFallbackSync(artworkId: fbId, image: fbImg, targetAspectRatio: 1.0) {
                 let sig = Self.fileSignature(readyURL)
                 entries[MPNowPlayingInfoProperty1x1AnimatedArtwork] = Self.makeAnimatedArtwork(
-                    artworkId: "v4-1x1-\(id)-\(sig)",
+                    artworkId: "v5-fb1x1-\(fbId)-\(sig)",
                     preview: preview,
                     videoFileURL: readyURL
                 )
             }
         }
 
-        // 3:4 full-screen Lock Screen animated artwork (iPhone)
+        // 3:4 full-screen Lock Screen animated artwork (iPhone & iPad Portrait)
         if supportedKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
             if let id = tallArtworkId, !id.isEmpty,
                let path = tallVideoPath, !path.isEmpty {
                 let srcURL = URL(fileURLWithPath: path)
-                if let readyURL = Self.resolveSlotVideo(from: srcURL, cacheKey: "v4-3x4-\(id)", targetAspectRatio: 3.0 / 4.0),
+                if let readyURL = Self.resolveSlotVideo(from: srcURL, cacheKey: "v5-3x4-\(id)", targetAspectRatio: 3.0 / 4.0),
                    let preview = Self.resolvePreviewSync(preferred: tallPreviewImage, fallback: fallbackImage, videoURL: readyURL, targetAspectRatio: 3.0 / 4.0) {
                     let sig = Self.fileSignature(readyURL)
                     entries[MPNowPlayingInfoProperty3x4AnimatedArtwork] = Self.makeAnimatedArtwork(
-                        artworkId: "v4-3x4-\(id)-\(sig)",
+                        artworkId: "v5-3x4-\(id)-\(sig)",
                         preview: preview,
                         videoFileURL: readyURL
                     )
@@ -156,11 +182,11 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
                let sqId = squareArtworkId, !sqId.isEmpty,
                let sqPath = squareVideoPath, !sqPath.isEmpty {
                 let srcURL = URL(fileURLWithPath: sqPath)
-                if let readyURL = Self.resolveSlotVideo(from: srcURL, cacheKey: "v4-sq3x4-\(sqId)", targetAspectRatio: 3.0 / 4.0),
+                if let readyURL = Self.resolveSlotVideo(from: srcURL, cacheKey: "v5-sq3x4-\(sqId)", targetAspectRatio: 3.0 / 4.0),
                    let preview = Self.resolvePreviewSync(preferred: squarePreviewImage, fallback: fallbackImage, videoURL: readyURL, targetAspectRatio: 3.0 / 4.0) {
                     let sig = Self.fileSignature(readyURL)
                     entries[MPNowPlayingInfoProperty3x4AnimatedArtwork] = Self.makeAnimatedArtwork(
-                        artworkId: "v4-sq3x4-\(sqId)-\(sig)",
+                        artworkId: "v5-sq3x4-\(sqId)-\(sig)",
                         preview: preview,
                         videoFileURL: readyURL
                     )
@@ -169,10 +195,10 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
             if entries[MPNowPlayingInfoProperty3x4AnimatedArtwork] == nil,
                let fbId = fallbackArtworkId, !fbId.isEmpty,
                let fbImg = fallbackImage,
-               let (readyURL, preview) = Self.ensureFallback3x4Sync(artworkId: fbId, image: fbImg) {
+               let (readyURL, preview) = Self.ensureFallbackSync(artworkId: fbId, image: fbImg, targetAspectRatio: 3.0 / 4.0) {
                 let sig = Self.fileSignature(readyURL)
                 entries[MPNowPlayingInfoProperty3x4AnimatedArtwork] = Self.makeAnimatedArtwork(
-                    artworkId: "v4-fb3x4-\(fbId)-\(sig)",
+                    artworkId: "v5-fb3x4-\(fbId)-\(sig)",
                     preview: preview,
                     videoFileURL: readyURL
                 )
@@ -200,7 +226,8 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         format.scale = 1.0
         format.opaque = true
         format.preferredRange = .standard
-        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            ctx.cgContext.interpolationQuality = .high
             UIColor.black.setFill()
             UIRectFill(CGRect(origin: .zero, size: size))
             let iw = max(1, image.size.width)
@@ -276,7 +303,7 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         let asset = AVURLAsset(url: videoURL)
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 1440, height: 1440)
+        gen.maximumSize = CGSize(width: 1600, height: 1600)
         gen.requestedTimeToleranceBefore = .zero
         gen.requestedTimeToleranceAfter = CMTime(seconds: 0.2, preferredTimescale: 600)
         guard let cg = try? gen.copyCGImage(at: .zero, actualTime: nil) else { return nil }
@@ -288,14 +315,14 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         guard size.width > 0, size.height > 0 else { return nil }
         let ratio = size.width / size.height
         if abs(ratio - targetAspectRatio) <= 0.03 {
-            let w = abs(targetAspectRatio - 1.0) < 0.01 ? 1080.0 : 1080.0
-            let h = abs(targetAspectRatio - 1.0) < 0.01 ? 1080.0 : 1440.0
+            let w: CGFloat = 1080.0
+            let h: CGFloat = abs(targetAspectRatio - 1.0) < 0.01 ? 1080.0 : 1440.0
             return standardBitmap(image, targetSize: CGSize(width: w, height: h))
         }
         if abs(targetAspectRatio - 1.0) < 0.01 {
             return standardBitmap(image, targetSize: CGSize(width: 1080, height: 1080))
         }
-        let targetSize = CGSize(width: 900, height: 1200)
+        let targetSize = CGSize(width: 1080, height: 1440)
         if ratio < 0.78 {
             return standardBitmap(image, targetSize: targetSize)
         }
@@ -304,12 +331,13 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         format.opaque = true
         format.preferredRange = .standard
         return UIGraphicsImageRenderer(size: targetSize, format: format).image { ctx in
+            ctx.cgContext.interpolationQuality = .high
             UIColor.black.setFill()
             ctx.fill(CGRect(origin: .zero, size: targetSize))
             if let blurredBg = blurredBackdropUIImage(image: image, targetSize: targetSize) {
                 blurredBg.draw(in: CGRect(origin: .zero, size: targetSize))
             }
-            let fgSide: CGFloat = 800
+            let fgSide: CGFloat = 960
             image.draw(in: CGRect(
                 x: (targetSize.width - fgSide) / 2,
                 y: (targetSize.height - fgSide) / 2,
@@ -425,7 +453,7 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
                 AVVideoWidthKey: outW,
                 AVVideoHeightKey: outH,
                 AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: 8_000_000,
+                    AVVideoAverageBitRateKey: 10_000_000,
                     AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
                 ],
             ]
@@ -546,11 +574,13 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         }
     }
 
-    private static func ensureFallback3x4Sync(artworkId: String, image: UIImage) -> (URL, UIImage)? {
-        guard let preview = normalizedPreviewImage(image, targetAspectRatio: 3.0 / 4.0) else { return nil }
+    private static func ensureFallbackSync(artworkId: String, image: UIImage, targetAspectRatio: CGFloat) -> (URL, UIImage)? {
+        let isSquare = abs(targetAspectRatio - 1.0) < 0.01
+        guard let preview = normalizedPreviewImage(image, targetAspectRatio: targetAspectRatio) else { return nil }
         let dir = lockCacheDir()
         let safeId = artworkId.replacingOccurrences(of: "/", with: "_")
-        let destURL = dir.appendingPathComponent("v4-fb3x4-\(safeId).mp4")
+        let tag = isSquare ? "fb1x1" : "fb3x4"
+        let destURL = dir.appendingPathComponent("v5-\(tag)-\(safeId).mp4")
         if isValidCachedFile(destURL) {
             try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.none], ofItemAtPath: destURL.path)
             return (destURL, preview)
@@ -561,7 +591,7 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         if isValidCachedFile(destURL) {
             return (destURL, preview)
         }
-        let ok = renderFallback3x4Sync(image: image, to: destURL)
+        let ok = renderFallbackSync(image: image, to: destURL, isSquare: isSquare)
         if ok {
             try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.none], ofItemAtPath: destURL.path)
             pruneCache(dir: dir)
@@ -571,32 +601,37 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         return nil
     }
 
-    private static func renderFallback3x4Sync(image: UIImage, to destURL: URL) -> Bool {
-        let stdImg = standardBitmap(image, targetSize: CGSize(width: 900, height: 900))
+    private static func renderFallbackSync(image: UIImage, to destURL: URL, isSquare: Bool) -> Bool {
+        let stdImg = standardBitmap(image, targetSize: CGSize(width: 1080, height: 1080))
         guard let cgImg = stdImg.cgImage else { return false }
         let srcImage = CIImage(cgImage: cgImg)
         let ext = srcImage.extent
         guard ext.width > 0, ext.height > 0 else { return false }
 
-        let outW = 900
-        let outH = 1200
+        let outW = 1080
+        let outH = isSquare ? 1080 : 1440
         let fps: Int32 = 24
         let totalFrames = 72
         let canvasRect = CGRect(x: 0, y: 0, width: outW, height: outH)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
 
-        let bgScale = max(CGFloat(outW) / ext.width, CGFloat(outH) / ext.height)
-        let bgScaled = srcImage.transformed(by: CGAffineTransform(scaleX: bgScale, y: bgScale))
-        let bgDx = (CGFloat(outW) - bgScaled.extent.width) / 2 - bgScaled.extent.origin.x
-        let bgDy = (CGFloat(outH) - bgScaled.extent.height) / 2 - bgScaled.extent.origin.y
-        let blurredBg = bgScaled
-            .transformed(by: CGAffineTransform(translationX: bgDx, y: bgDy))
-            .clampedToExtent()
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 32.0])
-            .cropped(to: canvasRect)
-        let darkBg = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.30))
-            .cropped(to: canvasRect)
-            .composited(over: blurredBg)
+        let darkBg: CIImage?
+        if isSquare {
+            darkBg = nil
+        } else {
+            let bgScale = max(CGFloat(outW) / ext.width, CGFloat(outH) / ext.height)
+            let bgScaled = srcImage.transformed(by: CGAffineTransform(scaleX: bgScale, y: bgScale))
+            let bgDx = (CGFloat(outW) - bgScaled.extent.width) / 2 - bgScaled.extent.origin.x
+            let bgDy = (CGFloat(outH) - bgScaled.extent.height) / 2 - bgScaled.extent.origin.y
+            let blurredBg = bgScaled
+                .transformed(by: CGAffineTransform(translationX: bgDx, y: bgDy))
+                .clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 36.0])
+                .cropped(to: canvasRect)
+            darkBg = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.28))
+                .cropped(to: canvasRect)
+                .composited(over: blurredBg)
+        }
 
         let tmpURL = destURL.deletingPathExtension().appendingPathExtension("tmp.\(Int(Date().timeIntervalSince1970)).mp4")
         try? FileManager.default.removeItem(at: tmpURL)
@@ -610,7 +645,7 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
                 AVVideoWidthKey: outW,
                 AVVideoHeightKey: outH,
                 AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: 4_500_000,
+                    AVVideoAverageBitRateKey: 10_000_000,
                     AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
                 ],
             ]
@@ -629,7 +664,7 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         guard writer.startWriting() else { return false }
         writer.startSession(atSourceTime: .zero)
 
-        let baseSide: CGFloat = 800
+        let baseSide: CGFloat = isSquare ? 1080 : 960
         let zoomAmp: CGFloat = 0.032
         var wroteAny = false
 
@@ -653,10 +688,8 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
             let fgScaled = srcImage.transformed(by: CGAffineTransform(scaleX: fgScale, y: fgScale))
             let fgDx = (CGFloat(outW) - fgScaled.extent.width) / 2 - fgScaled.extent.origin.x
             let fgDy = (CGFloat(outH) - fgScaled.extent.height) / 2 - fgScaled.extent.origin.y
-            let composed = fgScaled
-                .transformed(by: CGAffineTransform(translationX: fgDx, y: fgDy))
-                .composited(over: darkBg)
-                .cropped(to: canvasRect)
+            let positioned = fgScaled.transformed(by: CGAffineTransform(translationX: fgDx, y: fgDy))
+            let composed = (darkBg.map { positioned.composited(over: $0) } ?? positioned).cropped(to: canvasRect)
 
             ciContext.render(composed, to: outBuffer, bounds: canvasRect, colorSpace: colorSpace)
             let pts = CMTime(value: CMTimeValue(frame), timescale: fps)

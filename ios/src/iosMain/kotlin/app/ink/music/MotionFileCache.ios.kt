@@ -4,6 +4,10 @@ package app.ink.music
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
+import platform.AVFoundation.AVMediaTypeVideo
+import platform.AVFoundation.AVURLAsset
+import platform.AVFoundation.isPlayable
+import platform.AVFoundation.tracksWithMediaType
 import platform.Foundation.NSCachesDirectory
 import platform.Foundation.NSDate
 import platform.Foundation.NSFileHandle
@@ -78,8 +82,10 @@ object MotionFileCache {
         }
     }
 
+    private fun cacheKey(sourceUrl: String) = md5("avc1-1080:$sourceUrl")
+
     fun pin(urls: List<String>) {
-        val names = urls.mapTo(HashSet()) { "${md5(it)}.mp4" }
+        val names = urls.mapTo(HashSet()) { "${cacheKey(it)}.mp4" }
         lock.run { pinnedFiles = names }
     }
 
@@ -89,7 +95,7 @@ object MotionFileCache {
 
     fun cachedPath(sourceUrl: String): String? {
         if (!sourceUrl.startsWith("https://")) return null
-        val fileName = "${md5(sourceUrl)}.mp4"
+        val fileName = "${cacheKey(sourceUrl)}.mp4"
         val dest = "$dir/$fileName"
         return lock.run {
             val fm = NSFileManager.defaultManager
@@ -130,7 +136,7 @@ object MotionFileCache {
 
     suspend fun videoPath(sourceUrl: String): String? {
         if (!sourceUrl.startsWith("https://")) return null
-        val fileName = "${md5(sourceUrl)}.mp4"
+        val fileName = "${cacheKey(sourceUrl)}.mp4"
         val dest = "$dir/$fileName"
 
         val slot: VideoSlot = lock.run {
@@ -204,7 +210,7 @@ object MotionFileCache {
 
         val fm = NSFileManager.defaultManager
         fm.removeItemAtPath(tmpPath, error = null)
-        return when (plan) {
+        val wrote = when (plan) {
             is Plan.Single -> {
                 val bytes = fetchBytes(plan.url, null) ?: return false
                 if (bytes.size <= 1024 || bytes.size > MAX_VIDEO_BYTES) return false
@@ -227,6 +233,9 @@ object MotionFileCache {
                 total > 1024L
             }
         }
+        if (!wrote) return false
+        val asset = AVURLAsset.URLAssetWithURL(NSURL.fileURLWithPath(tmpPath), options = null)
+        return asset.isPlayable && asset.tracksWithMediaType(AVMediaTypeVideo).isNotEmpty()
     }
 
     private fun writeAll(path: String, chunks: List<ByteArray>): Boolean {
@@ -241,13 +250,16 @@ object MotionFileCache {
         return true
     }
 
+    /**
+     * Matches Orfeo's HLSArtwork.pickVariant: prefers H.264 (`avc1`) closest to 1080px width (the crispest tier
+     * reliably decoded by iOS/iPadOS 26 Lock Screen hardware playback), falling back to non-avc1 only if absent.
+     */
     private fun selectVariant(masterUrl: String, body: String): String? {
+        data class Choice(val url: String, val isAvc: Boolean, val distance: Int, val bandwidth: Long)
         var info: String? = null
-        var bestUrl: String? = null
-        var bestPixels = 0L
-        var bestScore = -1L
+        var bestAvc: Choice? = null
+        var bestOther: Choice? = null
         var fallbackUrl: String? = null
-        var fallbackPixels = Long.MAX_VALUE
 
         for (raw in body.lineSequence()) {
             val line = raw.trim()
@@ -257,36 +269,34 @@ object MotionFileCache {
             } else if (!line.startsWith("#") && info != null) {
                 val url = resolveUrl(masterUrl, line)
                 if (url != null && url.startsWith("https://") && url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) {
+                    if (fallbackUrl == null) fallbackUrl = url
                     val res = Regex("""RESOLUTION=(\d+)x(\d+)""").find(info)
                     if (res != null) {
                         val w = res.groupValues[1].toInt()
                         val h = res.groupValues[2].toInt()
-                        val pixels = w.toLong() * h.toLong()
-                        if (pixels < fallbackPixels) {
-                            fallbackPixels = pixels
-                            fallbackUrl = url
-                        }
-                        val bw = Regex("""(?:^|[:,])BANDWIDTH=(\d+)""").find(info)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                        val bw = Regex("""(?:^|[:,])BANDWIDTH=(\d+)""").find(info)?.groupValues?.get(1)?.toLongOrNull() ?: Long.MAX_VALUE
                         val codecs = Regex("""CODECS="([^"]+)"""").find(info)?.groupValues?.get(1).orEmpty()
-                        val codecBonus = when {
-                            "avc1" in codecs -> 2_000_000_000L
-                            "hvc1" in codecs -> 1_000_000_000L
-                            else -> 0L
+                        val isAvc = "avc1" in codecs
+                        if (minOf(w, h) <= 1440) {
+                            val cand = Choice(url, isAvc, kotlin.math.abs(w - 1080), bw)
+                            if (isAvc) {
+                                if (bestAvc == null || cand.distance < bestAvc.distance ||
+                                    (cand.distance == bestAvc.distance && cand.bandwidth < bestAvc.bandwidth)) {
+                                    bestAvc = cand
+                                }
+                            } else {
+                                if (bestOther == null || cand.distance < bestOther.distance ||
+                                    (cand.distance == bestOther.distance && cand.bandwidth < bestOther.bandwidth)) {
+                                    bestOther = cand
+                                }
+                            }
                         }
-                        val score = codecBonus + bw
-                        if (minOf(w, h) <= 2160 && (pixels > bestPixels || (pixels == bestPixels && score > bestScore))) {
-                            bestUrl = url
-                            bestPixels = pixels
-                            bestScore = score
-                        }
-                    } else if (fallbackUrl == null) {
-                        fallbackUrl = url
                     }
                 }
                 info = null
             }
         }
-        return bestUrl ?: fallbackUrl
+        return bestAvc?.url ?: bestOther?.url ?: fallbackUrl
     }
 
     private fun parseVariant(variantUrl: String, body: String): Plan? {
@@ -351,14 +361,7 @@ object MotionFileCache {
 
         val firstUrl = all.first().url
         if (all.all { it.url == firstUrl && it.range != null }) {
-            var expected = 0L
-            val contiguous = all.all { s ->
-                val r = s.range!!
-                val ok = r.offset == expected
-                expected = r.endExclusive
-                ok
-            }
-            if (contiguous && expected <= MAX_VIDEO_BYTES) return Plan.Single(firstUrl)
+            return Plan.Single(firstUrl)
         }
         return Plan.Parts(all)
     }

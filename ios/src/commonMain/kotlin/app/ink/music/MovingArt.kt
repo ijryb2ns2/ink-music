@@ -99,17 +99,42 @@ object MotionCover {
         if (cached != null) return cached.first
         var asked: Result<MotionPack?> = Result.failure(IllegalStateException("no pass"))
         for (n in 0 until 4) {
-            val bearer = lock.run { pass() } ?: return null
+            val bearer = lock.run { pass() } ?: break
             asked = runCatching { askPack(artist, album, bearer) }
             if (lock.run { bearer !in refused }) break
         }
-        if (asked.isFailure) return null
-        val found = asked.getOrNull()
+        var found = asked.getOrNull()
+        var ok = asked.isSuccess
+        if (found == null) {
+            val m8 = runCatching { askM8tec(artist, cut(album)) }
+            if (m8.isSuccess) {
+                found = m8.getOrNull()
+                ok = true
+            }
+        }
+        if (!ok) return null
         lock.run {
             known[key] = found to nowMs()
             save()
         }
         return found
+    }
+
+    private fun askM8tec(artist: String, album: String): MotionPack? {
+        if (artist.isBlank() || album.isBlank()) return null
+        val r = http(
+            "https://artwork.m8tec.top/api/v1/artwork/search?artist=${urlEncode(artist)}&album=${urlEncode(album)}",
+            headers = mapOf("User-Agent" to AGENT),
+            connectMs = 8_000,
+            readMs = 12_000,
+        )
+        if (r.code == 404) return null
+        if (r.code !in 200..299) error("m8tec http ${r.code}")
+        val o = JSONObject(r.text)
+        val sq = o.optString("url").takeIf { it.startsWith("https://") }
+        val tl = o.optString("url_tall").takeIf { it.startsWith("https://") }
+        if (sq == null && tl == null) return null
+        return MotionPack(squareUrl = sq, tallUrl = tl)
     }
 
     fun packForSong(artist: String, title: String): MotionPack? {
@@ -260,7 +285,11 @@ object MotionCover {
         return null
     }
 
-    private fun cut(name: String) = name.replace(Regex("\\s*[(\\[][^)\\]]*[)\\]]"), "").substringBefore(" - ").trim()
+    private fun cut(name: String) = name
+        .replace(Regex("\\s*[(\\[][^)\\]]*[)\\]]"), "")
+        .replace(Regex("\\s+[-–—]\\s+(single|ep|deluxe.*|remaster.*|.*edition|.*version)$", RegexOption.IGNORE_CASE), "")
+        .substringBefore(" - ")
+        .trim()
 
     private fun b64(s: String): ByteArray {
         val norm = s.replace('-', '+').replace('_', '/')
@@ -321,7 +350,7 @@ object MotionCover {
                 val sqP = e.optString("squarePreview").ifEmpty { null }
                 val tlP = e.optString("tallPreview").ifEmpty { null }
                 val v = e.optInt("v", 1)
-                if (k.startsWith("artist:") || v >= 3 || (v >= 2 && (sq != null || tl != null))) {
+                if (k.startsWith("artist:") || v >= 4 || (v >= 2 && (sq != null || tl != null))) {
                     val pack = if (sq != null || tl != null) MotionPack(sq, tl, sqP, tlP) else null
                     known[k] = pack to at
                 }
@@ -335,7 +364,7 @@ object MotionCover {
             val o = JSONObject()
             known.forEach { (k, v) ->
                 val p = v.first
-                val item = JSONObject().put("v", 3).put("url", p?.squareUrl ?: "").put("at", v.second)
+                val item = JSONObject().put("v", 4).put("url", p?.squareUrl ?: "").put("at", v.second)
                 p?.tallUrl?.let { item.put("tallUrl", it) }
                 p?.squarePreview?.let { item.put("squarePreview", it) }
                 p?.tallPreview?.let { item.put("tallPreview", it) }

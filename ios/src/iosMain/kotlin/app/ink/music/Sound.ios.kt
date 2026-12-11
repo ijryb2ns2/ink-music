@@ -516,7 +516,11 @@ actual object Sound {
         }
         val streamStr = url.absoluteString
         if (Automix.mode.value != Automix.OFF && s.kind != "station" && s.kind != "episode" && streamStr != null) {
+            val alreadyCached = AudioAnalysis.cachedPath(s.id) != null
             Here.work.launch {
+                // Let AVPlayer claim full initial bandwidth before downloading the full file for AudioAnalysis
+                if (!alreadyCached) delay(1_200)
+                if (queue.getOrNull(index)?.id != s.id) return@launch
                 AudioAnalysis.prepare(s, streamStr, Automix.mode.value == Automix.AUTOMIX) {
                     scope.launch { invalidatePlan() }
                 }
@@ -857,7 +861,7 @@ actual object Sound {
         }
     }
 
-    /** The next two songs' streams + audio analysis prepared concurrently while this one plays, never blocked by video art downloads. */
+    /** The next two songs' streams + audio analysis prepared concurrently while this one plays, plus lightweight stream URL pre-warming for +3/+4. */
     private fun ahead() {
         val nextIdx = nextIndex()
         if (nextIdx < 0) return
@@ -869,6 +873,19 @@ actual object Sound {
         }
         if (secondIdx >= 0 && secondIdx != index && secondIdx != nextIdx) {
             prepareAheadTrack(secondIdx, prefetchMotion = false)
+        }
+        val extraIndices = listOf(nextIdx + 2, nextIdx + 3).filter { it in queue.indices && it != index && it != nextIdx && it != secondIdx }
+        if (extraIndices.isNotEmpty()) {
+            Here.work.launch {
+                for (idx in extraIndices) {
+                    val q = queue.getOrNull(idx) ?: continue
+                    if (q.kind != "youtube") continue
+                    val target = Tube.cachedAlbum(q)
+                    if (Tube.cachedStream(target.id) == null) {
+                        runCatching { Tube.stream(target.id) }
+                    }
+                }
+            }
         }
     }
 

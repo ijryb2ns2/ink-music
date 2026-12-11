@@ -458,6 +458,7 @@ object Tube {
         return readLibrary()
     }
     private val found = HashMap<String, Pair<String, Long>>()
+    private val streamLocks = HashMap<String, Guard>()
     private val guard = Guard()
 
     fun song(t: InnerTube.Track, record: String? = null): Song {
@@ -470,18 +471,22 @@ object Tube {
         i.subtitle.split(" • ").lastOrNull()?.toIntOrNull() ?: 0, youtube = true)
 
     /** The first song's slow parts made as the app opens (blocking). */
-    fun warm() { if (who.value != null) runCatching { streams.warm() } }
+    fun warm() { runCatching { streams.warm() } }
 
     /** A cached stream link if already found and still fresh (never blocks). */
     fun cachedStream(id: String): String? =
         guard.run { found[id]?.takeIf { nowMs() - it.second < 4 * 3_600_000L }?.first }
 
-    /** A song's stream link (blocking), kept a few hours (YouTube's links last six). */
+    /** A song's stream link (blocking), kept a few hours (YouTube's links last six), deduplicated per song id. */
     fun stream(id: String): String? {
-        guard.run { found[id]?.takeIf { nowMs() - it.second < 4 * 3_600_000L }?.first }?.let { return it }
-        val s = streams.stream(id) ?: return null
-        guard.run { found[id] = s.url to nowMs(); rates[id] = s.kbps }
-        return s.url
+        cachedStream(id)?.let { return it }
+        val perId = guard.run { streamLocks.getOrPut(id) { Guard() } }
+        return perId.run {
+            cachedStream(id)?.let { return@run it }
+            val s = streams.stream(id) ?: return@run null
+            guard.run { found[id] = s.url to nowMs(); rates[id] = s.kbps }
+            s.url
+        }
     }
 
     private val rates = HashMap<String, Int>()

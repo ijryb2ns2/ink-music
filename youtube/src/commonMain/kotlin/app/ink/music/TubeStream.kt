@@ -65,8 +65,9 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
     /** Forgotten, so the next song makes a new session (a token turned away, the player changed). */
     fun reset() = guard.run { t = null; session = null; code = null; streaming = null }
 
-    /** The slow parts made ahead, as the app opens (signed in: the session, the player's code, BotGuard's token). */
+    /** The slow parts made ahead, as the app opens (visitor id for visionOS, plus signed-in session/player/BotGuard). */
     fun warm() {
+        runCatching { ensureVisitor() }
         if (signed == null) return
         val (_, got) = ready() ?: return
         // the solver reads the player once (near two seconds on the iPhone): done now, not on the first song
@@ -87,6 +88,19 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
 
     private var visitor: String? = null
 
+    private fun ensureVisitor(): String? {
+        guard.run { visitor }?.let { return it }
+        val client = JSONObject().put("clientName", "VISIONOS").put("clientVersion", VISION_VERSION).put("clientScreen", "WATCH").put("platform", "MOBILE")
+            .put("deviceMake", "Apple").put("deviceModel", "RealityDevice14,1").put("osName", "visionOS").put("osVersion", "25.6.0.23O471").put("hl", "en").put("gl", "US")
+        val r = runCatching {
+            http("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", "POST",
+                mapOf("Content-Type" to "application/json", "User-Agent" to VISION_UA),
+                JSONObject().put("context", JSONObject().put("client", client)).toString().encodeToByteArray())
+        }.getOrNull() ?: return null
+        return JSONObject(r.text).optJSONObject("responseContext")?.optString("visitorData")
+            ?.takeIf { it.isNotEmpty() }?.also { guard.run { visitor = it } }
+    }
+
     /** As YouTube's visionOS app asks: its visitor id made once, then each song's plain link. */
     private fun vision(videoId: String): Stream? = runCatching {
         val client = JSONObject().put("clientName", "VISIONOS").put("clientVersion", VISION_VERSION).put("clientScreen", "WATCH").put("platform", "MOBILE")
@@ -97,8 +111,7 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
             return JSONObject(http("https://www.youtube.com/youtubei/v1/$endpoint?prettyPrint=false", "POST", headers,
                 body.put("context", JSONObject().put("client", client)).toString().encodeToByteArray()).text)
         }
-        val v = guard.run { visitor } ?: ask("visitor_id", JSONObject(), null).optJSONObject("responseContext")?.optString("visitorData")
-            ?.takeIf { it.isNotEmpty() }?.also { guard.run { visitor = it } } ?: return null.also { log("$videoId: no visitor") }
+        val v = ensureVisitor() ?: return null.also { log("$videoId: no visitor") }
         val cpn = (1..16).map { CPN[kotlin.random.Random.nextInt(CPN.length)] }.joinToString("")
         val answer = ask("player", JSONObject().put("videoId", videoId).put("cpn", cpn).put("contentCheckOk", true).put("racyCheckOk", true), v)
         val status = answer.optJSONObject("playabilityStatus")
@@ -129,7 +142,10 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
         if (n != null && nAnswer != null) link = link.replace("n=" + urlEncode(n), "n=" + urlEncode(nAnswer)).let { if (it == link) link.replace("n=$n", "n=$nAnswer") else it }
         streaming?.let { link += "&pot=" + urlEncode(it) }
         val how = "web, ${if (pot != null) "with" else "no"} poToken, ${if (cipher != null) "cipher" else "plain"}, n ${if (nAnswer != null) "solved" else "none"}"
-        if (!opens(link, pick.optString("contentLength").toLongOrNull())) return null.also { log("$videoId: turned away ($how)"); if (pot != null) reset() }
+        if (!opens(link, pick.optString("contentLength").toLongOrNull())) return null.also {
+            log("$videoId: turned away ($how)")
+            if (pot != null && guard.run { webMisses } >= 1) reset()
+        }
         Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, how).also { log("$videoId: itag ${pick.optInt("itag")} ${it.kbps} kbps ($how)") }
     }.onFailure { log("$videoId: $it") }.getOrNull()
 
@@ -159,7 +175,7 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
      * first bytes then rejects the middle), avoiding a second round-trip when the middle already succeeds.
      */
     private fun opens(url: String, length: Long?): Boolean = runCatching {
-        fun at(from: Long) = http(url, headers = mapOf("Range" to "bytes=$from-${from + 1}"), connectMs = 5_000, readMs = 5_000, follow = 3).code in 200..206
+        fun at(from: Long) = http(url, headers = mapOf("Range" to "bytes=$from-${from + 1}"), connectMs = 3_500, readMs = 3_500, follow = 3).code in 200..206
         if (length != null && length >= 400_000) at(length / 2) else at(0)
     }.getOrDefault(false)
 

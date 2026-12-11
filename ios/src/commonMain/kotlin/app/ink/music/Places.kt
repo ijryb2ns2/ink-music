@@ -41,6 +41,7 @@ import dev.chrisbanes.haze.rememberHazeState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -153,7 +154,8 @@ fun Places() {
         AnimatedVisibility(menu, modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(top = 52.dp),
             enter = expandVertically(tween(Motion.ENTER, easing = Motion.expo), expandFrom = Alignment.Top) + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
             exit = shrinkVertically(tween(Motion.EXIT, easing = Motion.expo), shrinkTowards = Alignment.Top) + fadeOut(tween(Motion.EXIT, easing = Motion.expo))) {
-            Column(Modifier.fillMaxSize().background(Ink.black).clickable(remember { MutableInteractionSource() }, indication = null) { menu = false }
+            val menuFrost = rememberFrost()
+            Column(Modifier.fillMaxSize().hazeSource(menuFrost).background(Ink.black).clickable(remember { MutableInteractionSource() }, indication = null) { menu = false }
                 .verticalScroll(rememberScrollState())
                 .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = foot)) {
                 shownPlaces.forEachIndexed { i, p ->
@@ -173,17 +175,19 @@ fun Places() {
             }
         }
         Pages.stack.lastOrNull()?.let { p ->
-            when (p) {
-                is Page.Record -> Record(p.album) { Pages.close() }
-                is Page.Show -> ShowPage(p.show, foot) { Pages.close() }
-                is Page.Artist -> ArtistPage(p.name, p.id) { Pages.close() }
-                Page.Find -> Over("find") { FindPlace(HEAD, foot) }
-                Page.Settings -> SettingsPage(null) { Pages.close() }
-                is Page.SettingsPart -> SettingsPage(p.part) { Pages.close() }
-                is Page.Year -> YearPage(p.tab) { Pages.close() }
-                is Page.LocalList -> ListDetailPage("local", p.id, p.name) { Pages.close() }
-                is Page.ServerList -> ListDetailPage("server", p.id, p.name) { Pages.close() }
-                Page.Loved -> ListDetailPage("loved", "loved", "loved") { Pages.close() }
+            key(p) {
+                when (p) {
+                    is Page.Record -> Record(p.album) { Pages.close() }
+                    is Page.Show -> PageFrost { ShowPage(p.show, foot) { Pages.close() } }
+                    is Page.Artist -> PageFrost { ArtistPage(p.name, p.id) { Pages.close() } }
+                    Page.Find -> Over("find") { FindPlace(HEAD, foot) }
+                    Page.Settings -> PageFrost { SettingsPage(null) { Pages.close() } }
+                    is Page.SettingsPart -> PageFrost { SettingsPage(p.part) { Pages.close() } }
+                    is Page.Year -> PageFrost { YearPage(p.tab) { Pages.close() } }
+                    is Page.LocalList -> PageFrost { ListDetailPage("local", p.id, p.name) { Pages.close() } }
+                    is Page.ServerList -> PageFrost { ListDetailPage("server", p.id, p.name) { Pages.close() } }
+                    Page.Loved -> PageFrost { ListDetailPage("loved", "loved", "loved") { Pages.close() } }
+                }
             }
         }
         if (Pages.pairing) Pairing { Pages.pairing = false }
@@ -217,6 +221,13 @@ fun Places() {
             last?.let { n -> Player(now ?: n) { Pages.player = false } }
         }
     }
+}
+
+/** Wraps an overlay page so MiniPlayer's soft edge samples the active page instead of bleeding the background tab through. */
+@Composable
+private fun PageFrost(content: @Composable () -> Unit) {
+    val frost = rememberFrost()
+    Box(Modifier.fillMaxSize().hazeSource(frost)) { content() }
 }
 
 /** A page over the places (find, settings): its word at the top as a place's, the close arrow at the right. */

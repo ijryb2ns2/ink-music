@@ -235,7 +235,7 @@ object MotionFileCache {
         }
         if (!wrote) return false
         val asset = AVURLAsset.URLAssetWithURL(NSURL.fileURLWithPath(tmpPath), options = null)
-        return asset.isPlayable && asset.tracksWithMediaType(AVMediaTypeVideo).isNotEmpty()
+        return asset.isPlayable() && asset.tracksWithMediaType(AVMediaTypeVideo).isNotEmpty()
     }
 
     private fun writeAll(path: String, chunks: List<ByteArray>): Boolean {

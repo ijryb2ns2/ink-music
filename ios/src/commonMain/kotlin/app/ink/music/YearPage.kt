@@ -35,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +43,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 import kotlinx.datetime.LocalDate
 
 data class YearStats(
@@ -132,18 +134,49 @@ private fun formatListenTime(at: Long): String {
  */
 @Composable
 fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
-    var tab by remember(initialTab) { mutableStateOf(if (initialTab == "history") "history" else "year") }
+    var tab by remember(initialTab) { mutableStateOf(when (initialTab) { "history" -> "history"; "liked" -> "liked"; else -> "year" }) }
     var filter by remember { mutableStateOf("all") }
+    var likedFilter by remember { mutableStateOf("all") }
+    var syncingLiked by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val heardTick by Heard.changed.collectAsState()
     val syncTick by Together.changed.collectAsState()
+    val account by Server.account.collectAsState()
     val tubeHistory by Tube.history.collectAsState()
+    val tubeLib by Tube.library.collectAsState()
     val who by Tube.who.collectAsState()
+    val lovedIds by Loved.ids.collectAsState()
+    val lovedSongsState by Loved.songs.collectAsState()
     val albumUpgrades by Tube.albumUpgrades.collectAsState()
-    LaunchedEffect(who) {
-        if (who != null && Tube.history.value.isEmpty()) Here.off { Tube.readLibrary() }
+    LaunchedEffect(who, tab) {
+        if (who != null) {
+            if (Tube.library.value == null) Here.off { Tube.readLibrary() }
+            else if (tab == "history") Here.off { Tube.refreshHistory() }
+            else if (tab == "liked") Here.off { Tube.refreshLiked() }
+        }
+    }
+    LaunchedEffect(account, tab) {
+        if (account != null && tab == "liked") {
+            runCatching { Loved.liked(Server.starredSongs()) }
+        }
     }
     val stats by produceState<YearStats?>(null, heardTick, syncTick) {
         value = Here.off { YearStats.of(Heard.all()) }
+    }
+    val likedSongs = remember(lovedIds, lovedSongsState, tubeLib, likedFilter, albumUpgrades) {
+        val all = Loved.all(tubeLib?.liked.orEmpty())
+            .filterNot(Blocked::isBlocked)
+            .map { if (it.kind == "youtube") Tube.cachedAlbum(it) else it }
+        when (likedFilter) {
+            "youtube" -> all.filter { it.kind == "youtube" }
+            "ink" -> all.filter { it.kind != "youtube" }
+            else -> all
+        }
+    }
+    LaunchedEffect(tab, likedSongs.size) {
+        if (tab == "liked" && likedSongs.isNotEmpty()) {
+            Here.off { Tube.upgradeSongs(likedSongs.take(20)) }
+        }
     }
     val entries by produceState<List<HistoryEntry>>(emptyList(), heardTick, syncTick, tubeHistory, filter, albumUpgrades) {
         value = Here.off {
@@ -173,8 +206,9 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
     Box(Modifier.fillMaxSize().background(Ink.black).clickable(remember { MutableInteractionSource() }, indication = null) {}) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Word("YOUR YEAR", headline(22.sp, if (tab == "year") Ink.ink else Ink.dim), Modifier.padding(end = 20.dp), touch = 6.dp) { tab = "year" }
-                Word("HISTORY", headline(22.sp, if (tab == "history") Ink.ink else Ink.dim), touch = 6.dp) { tab = "history" }
+                Word("YOUR YEAR", headline(20.sp, if (tab == "year") Ink.ink else Ink.dim), Modifier.padding(end = 16.dp), touch = 6.dp) { tab = "year" }
+                Word("HISTORY", headline(20.sp, if (tab == "history") Ink.ink else Ink.dim), Modifier.padding(end = 16.dp), touch = 6.dp) { tab = "history" }
+                Word("LIKED", headline(20.sp, if (tab == "liked") Ink.ink else Ink.dim), touch = 6.dp) { tab = "liked" }
                 Spacer(Modifier.weight(1f))
                 Pixel(CLOSE, "close", Ink.mid, onClick = onClose)
             }
@@ -185,6 +219,72 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
                     BasicText("reading your listens", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(20.dp))
                 } else {
                     YearSummaryView(y) { tab = "history" }
+                }
+            } else if (tab == "liked") {
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 120.dp)) {
+                    item(key = "liked-head") {
+                        Column(Modifier.padding(bottom = 10.dp)) {
+                            BasicText("LIKED SONGS", style = headline(30.sp))
+                            BasicText(
+                                "synced with youtube music likes, your server stars, and ink music hearts",
+                                style = pixel(12.sp, Ink.mid),
+                                modifier = Modifier.padding(top = 4.dp, bottom = 12.dp),
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Word("all", pixel(13.sp, if (likedFilter == "all") Ink.ink else Ink.dim), touch = 6.dp) { likedFilter = "all" }
+                                Word("youtube music", pixel(13.sp, if (likedFilter == "youtube") Ink.ink else Ink.dim), touch = 6.dp) { likedFilter = "youtube" }
+                                Word("ink & server", pixel(13.sp, if (likedFilter == "ink") Ink.ink else Ink.dim), touch = 6.dp) { likedFilter = "ink" }
+                            }
+                            Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (likedSongs.isNotEmpty()) {
+                                    Word("play all ${likedSongs.size}", pixel(12.sp, Ink.ink), touch = 6.dp) { Sound.play(likedSongs, 0) }
+                                    Word("shuffle", pixel(12.sp, Ink.mid), touch = 6.dp) { Sound.play(likedSongs.shuffled(), 0) }
+                                }
+                                if (who != null || account != null) {
+                                    Word(if (syncingLiked) "syncing" else "sync", pixel(12.sp, if (syncingLiked) Ink.dim else Ink.mid), touch = 6.dp) {
+                                        if (syncingLiked) return@Word
+                                        syncingLiked = true
+                                        scope.launch {
+                                            if (who != null) Here.off { Tube.refreshLiked() }
+                                            if (account != null) runCatching { Loved.liked(Server.starredSongs()) }
+                                            syncingLiked = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (likedSongs.isEmpty()) {
+                        item(key = "liked-empty") {
+                            BasicText(
+                                if (who == null && account == null) "tap the heart on any song, or sign in to youtube music in settings to sync your liked songs"
+                                else "no liked songs yet — tap the heart on any song or sync from youtube music",
+                                style = pixel(12.sp, Ink.mid),
+                                modifier = Modifier.padding(top = 18.dp),
+                            )
+                        }
+                    } else {
+                        itemsIndexed(likedSongs, key = { i, s -> "lk:${s.id}:$i" }) { i, s ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(likedSongs, i) })
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Cover(s.cover, 200, s.album.ifEmpty { s.title }, Modifier.size(44.dp))
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    BasicText(s.title.uppercase(), style = headline(16.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val sub = listOfNotNull(
+                                        s.artist.lowercase().takeIf { it.isNotBlank() },
+                                        if (s.kind == "youtube") "youtube music" else "server",
+                                    ).joinToString(" · ")
+                                    BasicText(sub, style = pixel(11.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Heart(s, 2.dp)
+                            }
+                        }
+                    }
                 }
             } else {
                 LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 120.dp)) {

@@ -319,6 +319,28 @@ object Tube {
         return Library(mixes, lists, liked, hist, shelves, savedAlbums).also { library.value = it }
     }
 
+    /** Re-fetches YouTube Music liked songs (`VLLM`) live so new likes from YouTube Music sync immediately. */
+    fun refreshLiked(): List<Song> {
+        if (who.value == null) return emptyList()
+        if (library.value == null) return readLibrary()?.liked.orEmpty()
+        val fresh = runCatching { api.tracks("VLLM", 500) }.getOrNull()?.map { cachedAlbum(song(it)) } ?: return library.value?.liked.orEmpty()
+        Loved.liked(fresh)
+        library.value = library.value?.copy(liked = fresh)
+        upgradeSongs(fresh)
+        return fresh
+    }
+
+    /** Re-fetches YouTube Music listening history (`FEmusic_history`) live. */
+    fun refreshHistory(): List<Song> {
+        if (who.value == null) return emptyList()
+        if (library.value == null) return readLibrary()?.history.orEmpty()
+        val fresh = runCatching { api.tracks("FEmusic_history", 100) }.getOrNull()?.map { cachedAlbum(song(it)) } ?: return history.value
+        history.value = fresh
+        library.value = library.value?.copy(history = fresh)
+        upgradeSongs(fresh)
+        return fresh
+    }
+
     fun isAlbumSaved(albumId: String): Boolean = library.value?.albums?.any { it.id == albumId } == true
 
     fun saveAlbum(album: Album, on: Boolean): Boolean {

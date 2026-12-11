@@ -303,9 +303,17 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
     val tubeLib by Tube.library.collectAsState()
     val hereLists by HereLists.all.collectAsState()
     val who by Tube.who.collectAsState()
+    val account by Server.account.collectAsState()
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf<String?>(null) }
     var sureDelete by remember { mutableStateOf(false) }
+
+    LaunchedEffect(kind, who, account) {
+        if (kind == "loved") {
+            if (who != null) Here.off { Tube.refreshLiked() }
+            if (account != null) runCatching { Loved.liked(Server.starredSongs()) }
+        }
+    }
 
     val serverSongs by produceState<List<Song>?>(null, kind, id) {
         value = if (kind == "server") runCatching { Server.playlistSongs(id) }.getOrDefault(emptyList()) else null

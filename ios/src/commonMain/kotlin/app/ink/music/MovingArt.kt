@@ -74,6 +74,7 @@ object MotionCover {
     )
 
     private val lock = Guard()
+    private val passLock = Guard()
     private val known = HashMap<String, Pair<MotionPack?, Long>>()
     private val records = HashMap<String, String?>()
     private val trackMatches = HashMap<String, TrackMatch?>()
@@ -97,19 +98,30 @@ object MotionCover {
             known[key]?.takeIf { (p, at) -> p != null || nowMs() - at < 7 * 86_400_000L }
         }
         if (cached != null) return cached.first
-        var asked: Result<MotionPack?> = Result.failure(IllegalStateException("no pass"))
-        for (n in 0 until 4) {
-            val bearer = lock.run { pass() } ?: break
-            asked = runCatching { askPack(artist, album, bearer) }
-            if (lock.run { bearer !in refused }) break
-        }
-        var found = asked.getOrNull()
-        var ok = asked.isSuccess
-        if (found == null) {
-            val m8 = runCatching { askM8tec(artist, cut(album)) }
-            if (m8.isSuccess) {
-                found = m8.getOrNull()
+
+        // Fast path (~150ms, no Apple Music JS bundle download required): artwork.m8tec.top returns both 1:1 & 3:4.
+        val m8 = runCatching { askM8tec(artist, cut(album).ifBlank { album }) }
+        var found: MotionPack? = m8.getOrNull()
+        var ok = m8.isSuccess
+
+        if (found == null || found.tallUrl == null || found.squareUrl == null) {
+            var asked: Result<MotionPack?> = Result.failure(IllegalStateException("no pass"))
+            for (n in 0 until 4) {
+                val bearer = passLock.run { pass() } ?: break
+                asked = runCatching { askPack(artist, album, bearer) }
+                if (passLock.run { bearer !in refused }) break
+            }
+            if (asked.isSuccess) {
                 ok = true
+                val apple = asked.getOrNull()
+                if (apple != null) {
+                    found = if (found == null) apple else MotionPack(
+                        squareUrl = found.squareUrl ?: apple.squareUrl,
+                        tallUrl = found.tallUrl ?: apple.tallUrl,
+                        squarePreview = found.squarePreview ?: apple.squarePreview,
+                        tallPreview = found.tallPreview ?: apple.tallPreview,
+                    )
+                }
             }
         }
         if (!ok) return null
@@ -142,7 +154,7 @@ object MotionCover {
         val key = Search.fold("$artist / $title")
         val cachedAlbum = lock.run { if (records.containsKey(key)) true to records[key] else false to null }
         if (cachedAlbum.first) return cachedAlbum.second?.let { pack(artist, it) }
-        val bearer = lock.run { pass() } ?: return null
+        val bearer = passLock.run { pass() } ?: return null
         val found = runCatching { record(artist, title, bearer) }.getOrElse { return null }
         lock.run { records[key] = found }
         return found?.let { pack(artist, it) }
@@ -158,9 +170,9 @@ object MotionCover {
         if (cached != null) return cached.first?.squareUrl
         var asked: Result<String?> = Result.failure(IllegalStateException("no pass"))
         for (n in 0 until 4) {
-            val bearer = lock.run { pass() } ?: return null
+            val bearer = passLock.run { pass() } ?: return null
             asked = runCatching { askArtist(artist, bearer) }
-            if (lock.run { bearer !in refused }) break
+            if (passLock.run { bearer !in refused }) break
         }
         if (asked.isFailure) return null
         val url = asked.getOrNull()
@@ -193,10 +205,10 @@ object MotionCover {
         var found: TrackMatch? = null
         var ok = false
         for (n in 0 until 3) {
-            val bearer = lock.run { pass() } ?: return null
+            val bearer = passLock.run { pass() } ?: return null
             val res = runCatching { searchTrack(artist, title, bearer) }
             if (res.isSuccess) { found = res.getOrNull(); ok = true }
-            if (lock.run { bearer !in refused }) break
+            if (passLock.run { bearer !in refused }) break
         }
         if (!ok) return null
         lock.run {
@@ -331,7 +343,7 @@ object MotionCover {
         val r = http(url, headers = h, connectMs = 8_000, readMs = 12_000)
         val code = r.code
         if ((code == 401 || code == 403) && bearer != null) {
-            lock.run { refused += bearer; pass = null; passUntil = 0; nextTry = 0 }
+            passLock.run { refused += bearer; pass = null; passUntil = 0; nextTry = 0 }
         }
         if (code >= 400) error("http $code")
         return r.text
@@ -351,7 +363,7 @@ object MotionCover {
                 val sqP = e.optString("squarePreview").ifEmpty { null }
                 val tlP = e.optString("tallPreview").ifEmpty { null }
                 val v = e.optInt("v", 1)
-                if (k.startsWith("artist:") || v >= 4 || (v >= 2 && (sq != null || tl != null))) {
+                if (k.startsWith("artist:") || v >= 5 || (v >= 2 && sq != null && tl != null)) {
                     val pack = if (sq != null || tl != null) MotionPack(sq, tl, sqP, tlP) else null
                     known[k] = pack to at
                 }
@@ -365,7 +377,7 @@ object MotionCover {
             val o = JSONObject()
             known.forEach { (k, v) ->
                 val p = v.first
-                val item = JSONObject().put("v", 4).put("url", p?.squareUrl ?: "").put("at", v.second)
+                val item = JSONObject().put("v", 5).put("url", p?.squareUrl ?: "").put("at", v.second)
                 p?.tallUrl?.let { item.put("tallUrl", it) }
                 p?.squarePreview?.let { item.put("squarePreview", it) }
                 p?.tallPreview?.let { item.put("tallPreview", it) }

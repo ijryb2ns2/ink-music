@@ -27,6 +27,7 @@ import platform.UIKit.UIImage
 
 interface LockArtworkDriver {
     fun isSupported(): Boolean
+    fun supportsSlot(tall: Boolean): Boolean
     fun publishNowPlaying(
         title: String,
         artist: String,

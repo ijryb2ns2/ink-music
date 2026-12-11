@@ -56,6 +56,9 @@ import platform.MediaPlayer.MPNowPlayingInfoPropertyElapsedPlaybackTime
 import platform.MediaPlayer.MPNowPlayingInfoPropertyPlaybackRate
 import platform.MediaPlayer.MPRemoteCommandCenter
 import platform.MediaPlayer.MPRemoteCommandHandlerStatusSuccess
+import platform.UIKit.UIApplication
+import platform.UIKit.UIBackgroundTaskIdentifier
+import platform.UIKit.UIBackgroundTaskInvalid
 import platform.UIKit.UIImage
 import kotlin.math.pow
 
@@ -1049,66 +1052,97 @@ actual object Sound {
 
     private fun prepareLockArt(s: Song, key: String, coverId: String?, loadedArtImg: UIImage?) {
         animLoadingKey = key
+        val driver = LockArtworkBridge.driver ?: run { animLoadingKey = null; return }
+        val want1x1 = driver.supportsSlot(tall = false)
+        val want3x4 = driver.supportsSlot(tall = true)
+        if (!want1x1 && !want3x4) { animLoadingKey = null; return }
+
+        var bgTask: UIBackgroundTaskIdentifier = UIBackgroundTaskInvalid
+        fun endBgTask() {
+            val id = bgTask
+            if (id != UIBackgroundTaskInvalid) {
+                bgTask = UIBackgroundTaskInvalid
+                UIApplication.sharedApplication.endBackgroundTask(id)
+            }
+        }
+        bgTask = UIApplication.sharedApplication.beginBackgroundTaskWithName("ink-lock-art") { endBgTask() }
+
         Here.work.launch {
-            val pack = resolveMotionPack(s)
-            val squareUrl = pack?.squareUrl
-            val tallUrl = pack?.tallUrl
-            if (squareUrl != null || tallUrl != null) {
-                MotionFileCache.pin(listOfNotNull(squareUrl, tallUrl))
-            }
-            val (squarePath, tallPath, sqPreview, tallPreview) = coroutineScope {
-                val sq = async { squareUrl?.let { MotionFileCache.videoPath(it) } }
-                val tl = async { tallUrl?.let { MotionFileCache.videoPath(it) } }
-                val sqP = async { pack?.squarePreview?.let { MotionFileCache.fetchPreviewImage(it) } }
-                val tlP = async { pack?.tallPreview?.let { MotionFileCache.fetchPreviewImage(it) } }
-                Quad(sq.await(), tl.await(), sqP.await(), tlP.await())
-            }
-
-            // Always provide fallback artwork so even if Apple Music has no video (or a clip fails to decode),
-            // LOCK SCREEN ART still expands to full-screen 3:4 & 1:1 on iOS/iPadOS 26+.
-            var fbImg = loadedArtImg ?: if (artFor == coverId) artImg else null
-            if (fbImg == null && coverId != null) {
-                repeat(20) {
-                    delay(150)
-                    if (artFor == coverId && artImg != null) { fbImg = artImg; return@repeat }
-                    if (queue.getOrNull(index)?.let(::songKey) != key) return@launch
+            try {
+                val pack = resolveMotionPack(s)
+                val squareUrl = pack?.squareUrl
+                val tallUrl = pack?.tallUrl
+                if (squareUrl != null || tallUrl != null) {
+                    MotionFileCache.pin(listOfNotNull(squareUrl, tallUrl))
                 }
-            }
-            val readyFallbackImg = fbImg
-            val readyFallbackId = if (readyFallbackImg != null) md5(coverId ?: key) else null
+                val (squarePath, tallPath) = coroutineScope {
+                    val sq = if (want1x1 || tallUrl == null) async { squareUrl?.let { MotionFileCache.videoPath(it) } } else null
+                    val tl = if (want3x4 || squareUrl == null) async { tallUrl?.let { MotionFileCache.videoPath(it) } } else null
+                    var resolvedTl = tl?.await()
+                    var resolvedSq = sq?.await()
+                    // On iPhone (3x4 only), if tallUrl existed in metadata but failed to download, fall back to squareUrl
+                    if (want3x4 && resolvedTl == null && resolvedSq == null && squareUrl != null) {
+                        resolvedSq = MotionFileCache.videoPath(squareUrl)
+                    }
+                    if (want1x1 && resolvedSq == null && resolvedTl == null && tallUrl != null) {
+                        resolvedTl = MotionFileCache.videoPath(tallUrl)
+                    }
+                    resolvedSq to resolvedTl
+                }
 
-            if (squarePath == null && tallPath == null && readyFallbackId == null) {
-                scope.launch { if (animLoadingKey == key) animLoadingKey = null }
-                return@launch
-            }
-            val packKey = if (squarePath != null || tallPath != null) {
-                "${squarePath.orEmpty()}|${tallPath.orEmpty()}|${readyFallbackId.orEmpty()}"
-            } else {
-                "fb:${readyFallbackId.orEmpty()}"
-            }
-            val sqId = squareUrl?.let { md5(it) }
-            val tlId = tallUrl?.let { md5(it) }
-            val ok = LockArtworkBridge.driver?.prepareAnimatedEntries(
-                animToken = packKey,
-                squareArtworkId = sqId,
-                squareVideoPath = squarePath,
-                squarePreviewImage = sqPreview,
-                tallArtworkId = tlId,
-                tallVideoPath = tallPath,
-                tallPreviewImage = tallPreview,
-                fallbackArtworkId = readyFallbackId,
-                fallbackImage = readyFallbackImg,
-            ) == true
-            scope.launch {
-                if (animLoadingKey == key) animLoadingKey = null
-                if (queue.getOrNull(index)?.let(::songKey) != key) return@launch
-                if (!Moving.lockScreen.value) return@launch
-                animToken = if (ok) packKey else null
-                animSongKey = if (ok) key else null
-                tell()
+                // Only download HTTP preview images if the video file itself wasn't obtained (LockArtwork extracts frame 0 from .mp4)
+                val sqPreview = if (squarePath == null) pack?.squarePreview?.let { MotionFileCache.fetchPreviewImage(it) } else null
+                val tallPreview = if (tallPath == null) pack?.tallPreview?.let { MotionFileCache.fetchPreviewImage(it) } else null
+
+                // Always provide fallback artwork so even if Apple Music has no video (or a clip fails to decode),
+                // LOCK SCREEN ART still expands to full-screen 3:4 & 1:1 on iOS/iPadOS 26+.
+                var fbImg = loadedArtImg ?: if (artFor == coverId) artImg else null
+                if (fbImg == null && coverId != null) {
+                    repeat(20) {
+                        delay(150)
+                        if (artFor == coverId && artImg != null) { fbImg = artImg; return@repeat }
+                        if (queue.getOrNull(index)?.let(::songKey) != key) return@launch
+                    }
+                }
+                val readyFallbackImg = fbImg
+                val readyFallbackId = if (readyFallbackImg != null) md5(coverId ?: key) else null
+
+                if (squarePath == null && tallPath == null && readyFallbackId == null) {
+                    scope.launch { if (animLoadingKey == key) animLoadingKey = null }
+                    return@launch
+                }
+                val packKey = if (squarePath != null || tallPath != null) {
+                    "${squarePath.orEmpty()}|${tallPath.orEmpty()}|${readyFallbackId.orEmpty()}"
+                } else {
+                    "fb:${readyFallbackId.orEmpty()}"
+                }
+                val sqId = squareUrl?.let { md5(it) }
+                val tlId = tallUrl?.let { md5(it) }
+                val ok = driver.prepareAnimatedEntries(
+                    animToken = packKey,
+                    squareArtworkId = sqId,
+                    squareVideoPath = squarePath,
+                    squarePreviewImage = sqPreview,
+                    tallArtworkId = tlId,
+                    tallVideoPath = tallPath,
+                    tallPreviewImage = tallPreview,
+                    fallbackArtworkId = readyFallbackId,
+                    fallbackImage = readyFallbackImg,
+                )
+                scope.launch {
+                    if (animLoadingKey == key) animLoadingKey = null
+                    if (queue.getOrNull(index)?.let(::songKey) != key) return@launch
+                    if (!Moving.lockScreen.value) return@launch
+                    animToken = if (ok) packKey else null
+                    animSongKey = if (ok) key else null
+                    tell()
+                }
+            } finally {
+                scope.launch {
+                    endBgTask()
+                    if (animLoadingKey == key) animLoadingKey = null
+                }
             }
         }
     }
-
-    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 }

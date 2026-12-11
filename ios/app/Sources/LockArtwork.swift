@@ -30,6 +30,16 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         return false
     }
 
+    func supportsSlot(tall: Bool) -> Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            let key = tall ? MPNowPlayingInfoProperty3x4AnimatedArtwork : MPNowPlayingInfoProperty1x1AnimatedArtwork
+            return MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys.contains(key)
+        }
+        #endif
+        return false
+    }
+
     func clearNowPlaying() {
         Self.stateLock.lock()
         cachedAnimToken = nil
@@ -481,77 +491,86 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         var wroteAny = false
 
         while reader.status == .reading {
-            guard let sample = readerOutput.copyNextSampleBuffer() else { break }
-            guard let srcBuffer = CMSampleBufferGetImageBuffer(sample) else { continue }
-            let rawPts = CMSampleBufferGetPresentationTimeStamp(sample)
-            guard rawPts.isValid else { continue }
-            if firstPts == nil { firstPts = rawPts }
-            var outPts = CMTimeSubtract(rawPts, firstPts!)
-            if outPts < .zero { outPts = .zero }
-            if let prev = lastWrittenPts, outPts <= prev { continue }
+            var shouldStop = false
+            autoreleasepool {
+                guard let sample = readerOutput.copyNextSampleBuffer() else {
+                    shouldStop = true
+                    return
+                }
+                guard let srcBuffer = CMSampleBufferGetImageBuffer(sample) else { return }
+                let rawPts = CMSampleBufferGetPresentationTimeStamp(sample)
+                guard rawPts.isValid else { return }
+                if firstPts == nil { firstPts = rawPts }
+                var outPts = CMTimeSubtract(rawPts, firstPts!)
+                if outPts < .zero { outPts = .zero }
+                if let prev = lastWrittenPts, outPts <= prev { return }
 
-            while !writerInput.isReadyForMoreMediaData && writer.status == .writing {
-                Thread.sleep(forTimeInterval: 0.002)
+                while !writerInput.isReadyForMoreMediaData && writer.status == .writing {
+                    Thread.sleep(forTimeInterval: 0.002)
+                }
+                guard writer.status == .writing, let pool = adaptor.pixelBufferPool else {
+                    reader.cancelReading()
+                    writer.cancelWriting()
+                    try? FileManager.default.removeItem(at: tmpURL)
+                    shouldStop = true
+                    wroteAny = false
+                    return
+                }
+
+                var outBufferOpt: CVPixelBuffer?
+                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outBufferOpt)
+                guard let outBuffer = outBufferOpt else { return }
+
+                var srcImage = CIImage(cvPixelBuffer: srcBuffer)
+                if !preferredTransform.isIdentity {
+                    srcImage = srcImage.transformed(by: preferredTransform)
+                    srcImage = srcImage.transformed(by: CGAffineTransform(
+                        translationX: -srcImage.extent.origin.x,
+                        y: -srcImage.extent.origin.y
+                    ))
+                }
+                let srcExtent = srcImage.extent
+                guard srcExtent.width > 0, srcExtent.height > 0 else { return }
+                let srcRatio = srcExtent.width / srcExtent.height
+
+                let composed: CIImage
+                if abs(targetAspectRatio - 1.0) < 0.01 || srcRatio < 0.78 {
+                    let scale = max(CGFloat(outW) / srcExtent.width, CGFloat(outH) / srcExtent.height)
+                    let scaled = srcImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                    let dx = (CGFloat(outW) - scaled.extent.width) / 2 - scaled.extent.origin.x
+                    let dy = (CGFloat(outH) - scaled.extent.height) / 2 - scaled.extent.origin.y
+                    composed = scaled.transformed(by: CGAffineTransform(translationX: dx, y: dy)).cropped(to: canvasRect)
+                } else {
+                    let bgScale = max(CGFloat(outW) / srcExtent.width, CGFloat(outH) / srcExtent.height)
+                    let bgScaled = srcImage.transformed(by: CGAffineTransform(scaleX: bgScale, y: bgScale))
+                    let bgDx = (CGFloat(outW) - bgScaled.extent.width) / 2 - bgScaled.extent.origin.x
+                    let bgDy = (CGFloat(outH) - bgScaled.extent.height) / 2 - bgScaled.extent.origin.y
+                    let blurred = bgScaled
+                        .transformed(by: CGAffineTransform(translationX: bgDx, y: bgDy))
+                        .clampedToExtent()
+                        .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 36.0])
+                        .cropped(to: canvasRect)
+                    let darkened = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.28))
+                        .cropped(to: canvasRect)
+                        .composited(over: blurred)
+
+                    let fgSide: CGFloat = 960
+                    let fgScale = min(fgSide / srcExtent.width, fgSide / srcExtent.height)
+                    let fgScaled = srcImage.transformed(by: CGAffineTransform(scaleX: fgScale, y: fgScale))
+                    let fgDx = (CGFloat(outW) - fgScaled.extent.width) / 2 - fgScaled.extent.origin.x
+                    let fgDy = (CGFloat(outH) - fgScaled.extent.height) / 2 - fgScaled.extent.origin.y
+                    composed = fgScaled
+                        .transformed(by: CGAffineTransform(translationX: fgDx, y: fgDy))
+                        .composited(over: darkened)
+                }
+
+                ciContext.render(composed, to: outBuffer, bounds: canvasRect, colorSpace: colorSpace)
+                if adaptor.append(outBuffer, withPresentationTime: outPts) {
+                    lastWrittenPts = outPts
+                    wroteAny = true
+                }
             }
-            guard writer.status == .writing, let pool = adaptor.pixelBufferPool else {
-                reader.cancelReading()
-                writer.cancelWriting()
-                try? FileManager.default.removeItem(at: tmpURL)
-                return false
-            }
-
-            var outBufferOpt: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outBufferOpt)
-            guard let outBuffer = outBufferOpt else { continue }
-
-            var srcImage = CIImage(cvPixelBuffer: srcBuffer)
-            if !preferredTransform.isIdentity {
-                srcImage = srcImage.transformed(by: preferredTransform)
-                srcImage = srcImage.transformed(by: CGAffineTransform(
-                    translationX: -srcImage.extent.origin.x,
-                    y: -srcImage.extent.origin.y
-                ))
-            }
-            let srcExtent = srcImage.extent
-            guard srcExtent.width > 0, srcExtent.height > 0 else { continue }
-            let srcRatio = srcExtent.width / srcExtent.height
-
-            let composed: CIImage
-            if abs(targetAspectRatio - 1.0) < 0.01 || srcRatio < 0.78 {
-                let scale = max(CGFloat(outW) / srcExtent.width, CGFloat(outH) / srcExtent.height)
-                let scaled = srcImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                let dx = (CGFloat(outW) - scaled.extent.width) / 2 - scaled.extent.origin.x
-                let dy = (CGFloat(outH) - scaled.extent.height) / 2 - scaled.extent.origin.y
-                composed = scaled.transformed(by: CGAffineTransform(translationX: dx, y: dy)).cropped(to: canvasRect)
-            } else {
-                let bgScale = max(CGFloat(outW) / srcExtent.width, CGFloat(outH) / srcExtent.height)
-                let bgScaled = srcImage.transformed(by: CGAffineTransform(scaleX: bgScale, y: bgScale))
-                let bgDx = (CGFloat(outW) - bgScaled.extent.width) / 2 - bgScaled.extent.origin.x
-                let bgDy = (CGFloat(outH) - bgScaled.extent.height) / 2 - bgScaled.extent.origin.y
-                let blurred = bgScaled
-                    .transformed(by: CGAffineTransform(translationX: bgDx, y: bgDy))
-                    .clampedToExtent()
-                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 36.0])
-                    .cropped(to: canvasRect)
-                let darkened = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.28))
-                    .cropped(to: canvasRect)
-                    .composited(over: blurred)
-
-                let fgSide: CGFloat = 960
-                let fgScale = min(fgSide / srcExtent.width, fgSide / srcExtent.height)
-                let fgScaled = srcImage.transformed(by: CGAffineTransform(scaleX: fgScale, y: fgScale))
-                let fgDx = (CGFloat(outW) - fgScaled.extent.width) / 2 - fgScaled.extent.origin.x
-                let fgDy = (CGFloat(outH) - fgScaled.extent.height) / 2 - fgScaled.extent.origin.y
-                composed = fgScaled
-                    .transformed(by: CGAffineTransform(translationX: fgDx, y: fgDy))
-                    .composited(over: darkened)
-            }
-
-            ciContext.render(composed, to: outBuffer, bounds: canvasRect, colorSpace: colorSpace)
-            if adaptor.append(outBuffer, withPresentationTime: outPts) {
-                lastWrittenPts = outPts
-                wroteAny = true
-            }
+            if shouldStop { break }
         }
 
         writerInput.markAsFinished()
@@ -669,33 +688,39 @@ final class SwiftLockArtwork: NSObject, LockArtworkDriver {
         var wroteAny = false
 
         for frame in 0..<totalFrames {
-            while !writerInput.isReadyForMoreMediaData && writer.status == .writing {
-                Thread.sleep(forTimeInterval: 0.002)
-            }
-            guard writer.status == .writing, let pool = adaptor.pixelBufferPool else {
-                writer.cancelWriting()
-                try? FileManager.default.removeItem(at: tmpURL)
-                return false
-            }
-            var outBufferOpt: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outBufferOpt)
-            guard let outBuffer = outBufferOpt else { continue }
+            var aborted = false
+            autoreleasepool {
+                while !writerInput.isReadyForMoreMediaData && writer.status == .writing {
+                    Thread.sleep(forTimeInterval: 0.002)
+                }
+                guard writer.status == .writing, let pool = adaptor.pixelBufferPool else {
+                    writer.cancelWriting()
+                    try? FileManager.default.removeItem(at: tmpURL)
+                    aborted = true
+                    wroteAny = false
+                    return
+                }
+                var outBufferOpt: CVPixelBuffer?
+                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outBufferOpt)
+                guard let outBuffer = outBufferOpt else { return }
 
-            let t = CGFloat(frame) / CGFloat(totalFrames)
-            let zoom = 1.0 + zoomAmp * 0.5 * (1.0 - cos(2.0 * .pi * t))
-            let fgSide = baseSide * zoom
-            let fgScale = min(fgSide / ext.width, fgSide / ext.height)
-            let fgScaled = srcImage.transformed(by: CGAffineTransform(scaleX: fgScale, y: fgScale))
-            let fgDx = (CGFloat(outW) - fgScaled.extent.width) / 2 - fgScaled.extent.origin.x
-            let fgDy = (CGFloat(outH) - fgScaled.extent.height) / 2 - fgScaled.extent.origin.y
-            let positioned = fgScaled.transformed(by: CGAffineTransform(translationX: fgDx, y: fgDy))
-            let composed = (darkBg.map { positioned.composited(over: $0) } ?? positioned).cropped(to: canvasRect)
+                let t = CGFloat(frame) / CGFloat(totalFrames)
+                let zoom = 1.0 + zoomAmp * 0.5 * (1.0 - cos(2.0 * .pi * t))
+                let fgSide = baseSide * zoom
+                let fgScale = min(fgSide / ext.width, fgSide / ext.height)
+                let fgScaled = srcImage.transformed(by: CGAffineTransform(scaleX: fgScale, y: fgScale))
+                let fgDx = (CGFloat(outW) - fgScaled.extent.width) / 2 - fgScaled.extent.origin.x
+                let fgDy = (CGFloat(outH) - fgScaled.extent.height) / 2 - fgScaled.extent.origin.y
+                let positioned = fgScaled.transformed(by: CGAffineTransform(translationX: fgDx, y: fgDy))
+                let composed = (darkBg.map { positioned.composited(over: $0) } ?? positioned).cropped(to: canvasRect)
 
-            ciContext.render(composed, to: outBuffer, bounds: canvasRect, colorSpace: colorSpace)
-            let pts = CMTime(value: CMTimeValue(frame), timescale: fps)
-            if adaptor.append(outBuffer, withPresentationTime: pts) {
-                wroteAny = true
+                ciContext.render(composed, to: outBuffer, bounds: canvasRect, colorSpace: colorSpace)
+                let pts = CMTime(value: CMTimeValue(frame), timescale: fps)
+                if adaptor.append(outBuffer, withPresentationTime: pts) {
+                    wroteAny = true
+                }
             }
+            if aborted { return false }
         }
 
         writerInput.markAsFinished()

@@ -19,11 +19,11 @@ class InnerTube(
     data class Track(
         val videoId: String, val title: String, val artists: List<String>,
         val album: String?, val albumId: String?, val seconds: Int, val art: String?,
-        val isVideo: Boolean = false,
+        val isVideo: Boolean = false, val isExplicit: Boolean = false,
     )
 
     /** A record, playlist or artist as a tile or a row: its browse id ("MPREb_", "VL", "UC"). */
-    data class Item(val id: String, val title: String, val subtitle: String, val art: String?, val kind: Kind)
+    data class Item(val id: String, val title: String, val subtitle: String, val art: String?, val kind: Kind, val isExplicit: Boolean = false)
 
     enum class Kind { RECORD, PLAYLIST, ARTIST, OTHER }
 
@@ -111,14 +111,16 @@ class InnerTube(
      * or its records, artists or playlists ([kind]), by its filters (the same `params` its page sends).
      */
     fun searchSongs(q: String, max: Int = 30): List<Track> = runCatching {
-        all(post("search", JSONObject().put("query", q).put("params", SEARCH_SONGS)), "musicResponsiveListItemRenderer")
-            .mapNotNull(::track).distinctBy { it.videoId }.take(max)
+        val raw = all(post("search", JSONObject().put("query", q).put("params", SEARCH_SONGS)), "musicResponsiveListItemRenderer")
+            .mapNotNull(::track).distinctBy { it.videoId }
+        preferExplicitTracks(raw).take(max)
     }.getOrDefault(emptyList())
 
     fun searchItems(q: String, kind: Kind, max: Int = 20): List<Item> = runCatching {
         val params = when (kind) { Kind.RECORD -> SEARCH_RECORDS; Kind.ARTIST -> SEARCH_ARTISTS; else -> SEARCH_PLAYLISTS }
-        all(post("search", JSONObject().put("query", q).put("params", params)), "musicResponsiveListItemRenderer")
-            .mapNotNull(::row).filter { it.kind == kind }.distinctBy { it.id }.take(max)
+        val items = all(post("search", JSONObject().put("query", q).put("params", params)), "musicResponsiveListItemRenderer")
+            .mapNotNull(::row).filter { it.kind == kind }.distinctBy { it.id }
+        if (kind == Kind.RECORD) preferExplicitItems(items).take(max) else items.take(max)
     }.getOrDefault(emptyList())
 
     /**
@@ -179,7 +181,8 @@ class InnerTube(
                 .ifEmpty { listOfNotNull(by.firstOrNull()?.optString("text")?.trim()?.takeIf { it.isNotEmpty() }) }
             val album = by.firstOrNull { kind(pageType(browse(it))) == Kind.RECORD }
             Track(id, text(r.optJSONObject("title")), artists, album?.optString("text"), browse(album)?.optString("browseId"),
-                text(r.optJSONObject("lengthText")).let { if (TIME.matches(it)) seconds(it) else 0 }, art(r.optJSONObject("thumbnail")))
+                text(r.optJSONObject("lengthText")).let { if (TIME.matches(it)) seconds(it) else 0 }, art(r.optJSONObject("thumbnail")),
+                isExplicit = explicitBadge(r))
         }.distinctBy { it.videoId }.take(max)
     }.getOrDefault(emptyList())
 
@@ -567,6 +570,34 @@ class InnerTube(
         private fun biggest(o: JSONObject?): String? = biggestObj(o)?.optString("url")?.takeIf { it.isNotEmpty() }
 
         private val TIME = Regex("""^\d{1,2}(:\d{2}){1,2}$""")
+        private val CLEAN_RE = Regex("""(?:[\[(]\s*(?:clean(?:\s+(?:version|edit))?|censored|radio\s*edit)\s*[\])]|\bclean\s+(?:version|edit)\b)""", RegexOption.IGNORE_CASE)
+
+        private fun groupKey(title: String, sub: String): String =
+            title.lowercase().replace(CLEAN_RE, "").replace(Regex("""\s*[(\[].*?[)\]]"""), "").trim() +
+                "|" + sub.lowercase().trim()
+
+        private fun preferExplicitTracks(list: List<Track>): List<Track> {
+            val firstPos = HashMap<String, Int>()
+            list.forEachIndexed { idx, t -> firstPos.putIfAbsent(groupKey(t.title, t.artists.firstOrNull().orEmpty()), idx) }
+            return list.sortedWith(
+                compareBy<Track> { firstPos[groupKey(it.title, it.artists.firstOrNull().orEmpty())] ?: Int.MAX_VALUE }
+                    .thenByDescending { it.isExplicit }
+                    .thenBy { CLEAN_RE.containsMatchIn(it.title) },
+            )
+        }
+
+        private fun preferExplicitItems(list: List<Item>): List<Item> {
+            val firstPos = HashMap<String, Int>()
+            list.forEachIndexed { idx, it -> firstPos.putIfAbsent(groupKey(it.title, it.subtitle), idx) }
+            return list.sortedWith(
+                compareBy<Item> { firstPos[groupKey(it.title, it.subtitle)] ?: Int.MAX_VALUE }
+                    .thenByDescending { it.isExplicit }
+                    .thenBy { CLEAN_RE.containsMatchIn(it.title) },
+            )
+        }
+
+        private fun explicitBadge(r: JSONObject): Boolean =
+            all(r, "musicInlineBadgeRenderer").any { it.optJSONObject("icon")?.optString("iconType") == "MUSIC_EXPLICIT_BADGE" }
 
         private fun seconds(s: String) = s.split(':').fold(0) { acc, p -> acc * 60 + (p.toIntOrNull() ?: 0) }
 
@@ -607,7 +638,7 @@ class InnerTube(
             val mvType = all(r, "watchEndpointMusicConfig").firstOrNull()?.optString("musicVideoType").orEmpty()
             val isVid = "i.ytimg.com" in rawUrl || (w > 0 && h > 0 && w > h * 1.15) || (mvType.isNotEmpty() && mvType != "MUSIC_VIDEO_TYPE_ATV")
             val artUrl = rawUrl.takeIf { it.isNotEmpty() }?.replace(Regex("=w\\d+-h\\d+"), "=w600-h600")
-            return Track(videoId, title, artists, album, albumId, length, artUrl, isVideo = isVid)
+            return Track(videoId, title, artists, album, albumId, length, artUrl, isVideo = isVid, isExplicit = explicitBadge(r))
         }
 
         /** A tile: a record, playlist or artist; a mix that only plays (no page), as its playlist. */
@@ -620,7 +651,7 @@ class InnerTube(
                 return Item("VL$list", text(r.optJSONObject("title")), text(r.optJSONObject("subtitle")), art(r.optJSONObject("thumbnailRenderer")), Kind.PLAYLIST)
             }
             val id = b.optString("browseId").ifEmpty { return null }
-            return Item(id, text(r.optJSONObject("title")), text(r.optJSONObject("subtitle")), art(r.optJSONObject("thumbnailRenderer")), kind(pageType(b)))
+            return Item(id, text(r.optJSONObject("title")), text(r.optJSONObject("subtitle")), art(r.optJSONObject("thumbnailRenderer")), kind(pageType(b)), isExplicit = explicitBadge(r))
         }
 
         /** A row that opens a page (a library's artist), not a song. */
@@ -630,7 +661,7 @@ class InnerTube(
             val cols = r.optJSONArray("flexColumns")?.let { a ->
                 (0 until a.length()).map { a.optJSONObject(it)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text") }
             }.orEmpty()
-            return Item(id, text(cols.firstOrNull()), cols.drop(1).joinToString(" • ") { text(it) }, art(r.optJSONObject("thumbnail")), kind(pageType(b)))
+            return Item(id, text(cols.firstOrNull()), cols.drop(1).joinToString(" • ") { text(it) }, art(r.optJSONObject("thumbnail")), kind(pageType(b)), isExplicit = explicitBadge(r))
         }
     }
 }

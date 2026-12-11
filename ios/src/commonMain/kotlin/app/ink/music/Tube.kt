@@ -114,6 +114,7 @@ object Tube {
     }
 
     private val nonSquareThumbRe = Regex("""=w(\d+)-h(\d+)""")
+    private val cleanVersionRe = Regex("""(?:[\[(]\s*(?:clean(?:\s+(?:version|edit))?|censored|radio\s*edit)\s*[\])]|\bclean\s+(?:version|edit)\b)""", RegexOption.IGNORE_CASE)
     private val videoTagRe = Regex(
         """\s*(?:[\[(][^)\]]*(?:official|music video|video|m/v|mv|audio|lyrics?|lyric|ver\.|version|performance|live|visualizer|4k|hd|uhd|hq|topic|remaster|explicit|clean|studio|中字|歌詞|純享|動態|高音質|音頻)[^)\]]*[\])]|【[^】]*(?:mv|m/v|audio|official|lyrics?|live|topic|中字|歌詞|純享|動態|高音質|音頻|官方)[^】]*】|「[^」]*(?:mv|audio|official|歌詞|中字)[^」]*」)""",
         RegexOption.IGNORE_CASE,
@@ -142,6 +143,9 @@ object Tube {
     private fun isVideoThumbUrl(url: String?): Boolean =
         url.isNullOrBlank() || "i.ytimg.com" in url || isNonSquareGoogleThumb(url)
 
+    private fun isCleanTitle(title: String): Boolean =
+        cleanVersionRe.containsMatchIn(title)
+
     private fun hasVideoMarkers(title: String): Boolean =
         cleanYtTitle(title) != title.trim()
 
@@ -149,6 +153,7 @@ object Tube {
         !isVideoThumbUrl(s.cover) &&
             s.album.isNotBlank() &&
             !hasVideoMarkers(s.title) &&
+            !isCleanTitle(s.title) &&
             (s.albumId.isNotBlank() || "mzstatic.com" in s.cover.orEmpty() || "dzcdn.net" in s.cover.orEmpty()) &&
             guard.run { s.id !in videoThumbIds }
 
@@ -159,13 +164,13 @@ object Tube {
         return found.copy(track = s.track, disc = s.disc)
     }
 
-    /** True only if this YouTube track looks like a music video / non-album upload that may swap to an official audio track ID. */
+    /** True only if this YouTube track looks like a music video / clean edit / non-album upload that may swap to an official audio track ID. */
     fun needsAudioUpgrade(s: Song): Boolean {
         if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return false
         val cached = guard.run { loadAlbumMapLocked(); albumMap[s.id] }
         if (cached != null && isOfficialSquare(cached)) return false
         if (guard.run { s.id in albumTried }) return false
-        return isVideoThumbUrl(s.cover) || hasVideoMarkers(s.title) || guard.run { s.id in videoThumbIds }
+        return isVideoThumbUrl(s.cover) || hasVideoMarkers(s.title) || isCleanTitle(s.title) || guard.run { s.id in videoThumbIds }
     }
 
     /** Fast audio-only upgrade (YouTube album/song lookup only, skipping Apple Music / CoverArtArchive art searches). */
@@ -198,18 +203,20 @@ object Tube {
         }
 
         var candidate: InnerTube.Track? = null
-        if (s.albumId.startsWith("MPREb")) {
+        if (s.albumId.startsWith("MPREb") && !isCleanTitle(s.title)) {
             val albumTracks = runCatching { api.album(s.albumId).second }.getOrDefault(emptyList())
-            candidate = albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isVideoThumbUrl(it.art) }
-                ?: albumTracks.firstOrNull { sameTrack(it) && !it.art.isNullOrBlank() }
+                .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
+            candidate = albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isVideoThumbUrl(it.art) && !isCleanTitle(it.title) }
+                ?: albumTracks.firstOrNull { sameTrack(it) && !it.art.isNullOrBlank() && !isCleanTitle(it.title) }
         }
         if (candidate == null) {
             val q = if (primaryArtist.isNotEmpty()) "$primaryArtist $rawCleanTitle".trim() else rawCleanTitle
             if (q.length >= 3) {
                 val hits = runCatching { api.searchSongs(q, 8) }.getOrDefault(emptyList())
-                candidate = hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
-                    ?: hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) }
-                    ?: hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+                    .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
+                candidate = hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+                    ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) }
+                    ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
             }
         }
         val resolved = candidate?.takeIf { !it.art.isNullOrBlank() }?.let { song(it) } ?: return s
@@ -266,10 +273,11 @@ object Tube {
         }
 
         var candidate: InnerTube.Track? = null
-        if (s.albumId.startsWith("MPREb")) {
+        if (s.albumId.startsWith("MPREb") && !isCleanTitle(s.title)) {
             val albumTracks = runCatching { api.album(s.albumId).second }.getOrDefault(emptyList())
-            candidate = albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isVideoThumbUrl(it.art) }
-                ?: albumTracks.firstOrNull { sameTrack(it) && !it.art.isNullOrBlank() }
+                .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
+            candidate = albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isVideoThumbUrl(it.art) && !isCleanTitle(it.title) }
+                ?: albumTracks.firstOrNull { sameTrack(it) && !it.art.isNullOrBlank() && !isCleanTitle(it.title) }
         }
         if (candidate == null) {
             val queries = buildList {
@@ -279,9 +287,10 @@ object Tube {
             }.distinct()
             for (q in queries) {
                 val hits = runCatching { api.searchSongs(q, 8) }.getOrDefault(emptyList())
-                candidate = hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
-                    ?: hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) }
-                    ?: hits.firstOrNull { t -> !t.isVideo && sameTrack(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+                    .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
+                candidate = hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+                    ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) }
+                    ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
                 if (candidate != null) break
             }
         }

@@ -287,22 +287,38 @@ class InnerTube(
      * YouTube Music's Android app reads it, the one that's given the times (Musixmatch's). A song upload's are
      * timed; a music video's mostly aren't. Empty for none, or none timed.
      */
-    fun lyrics(videoId: String): List<Pair<Long, String>> {
+    fun lyrics(videoId: String): List<Pair<Long, String>> = lyricsAll(videoId).first
+
+    /**
+     * Both timed (`timedLyricsData`) and untimed (`musicDescriptionShelfRenderer`) YouTube Music lyrics for [videoId].
+     */
+    fun lyricsAll(videoId: String): Pair<List<Pair<Long, String>>, List<String>> {
         val id = all(post("next", JSONObject().put("videoId", videoId).put("isAudioOnly", true)), "browseEndpoint")
-            .map { it.optString("browseId") }.firstOrNull { it.startsWith("MPLY") } ?: return emptyList()
+            .map { it.optString("browseId") }.firstOrNull { it.startsWith("MPLY") } ?: return emptyList<Pair<Long, String>>() to emptyList()
         val client = JSONObject().put("clientName", "ANDROID_MUSIC").put("clientVersion", "7.27.52")
             .put("androidSdkVersion", 34).put("hl", "en").put("gl", "US")
         val r = http("$BASE/youtubei/v1/browse?prettyPrint=false", "POST",
             mapOf("Content-Type" to "application/json", "User-Agent" to "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14) gzip"),
             JSONObject().put("browseId", id).put("context", JSONObject().put("client", client)).toString().encodeToByteArray(), 15_000, 20_000)
-        if (r.code >= 400) return emptyList()
+        if (r.code >= 400) return emptyList<Pair<Long, String>>() to emptyList()
         val page = JSONObject(r.text)
-        val lines = all(page, "lyricsData").firstOrNull()?.optJSONArray("timedLyricsData") ?: return emptyList()
-        return (0 until lines.length()).mapNotNull { i ->
-            val l = lines.optJSONObject(i) ?: return@mapNotNull null
-            val at = l.optJSONObject("cueRange")?.optString("startTimeMilliseconds")?.toLongOrNull() ?: return emptyList()   // untimed: none
-            at to l.optString("lyricLine")
-        }
+        val lines = all(page, "lyricsData").firstOrNull()?.optJSONArray("timedLyricsData")
+        val timed = if (lines != null) {
+            val out = ArrayList<Pair<Long, String>>(lines.length())
+            var ok = true
+            for (i in 0 until lines.length()) {
+                val l = lines.optJSONObject(i) ?: continue
+                val at = l.optJSONObject("cueRange")?.optString("startTimeMilliseconds")?.toLongOrNull()
+                if (at == null) { ok = false; break }
+                out += at to l.optString("lyricLine")
+            }
+            if (ok) out else emptyList()
+        } else emptyList()
+        val plain = if (timed.isEmpty()) {
+            val desc = all(page, "musicDescriptionShelfRenderer").firstOrNull()?.optJSONObject("description")
+            text(desc).lines().map { it.trim() }.dropWhile { it.isEmpty() }.dropLastWhile { it.isEmpty() }
+        } else emptyList()
+        return timed to plain
     }
 
     /**

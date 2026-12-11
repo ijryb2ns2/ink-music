@@ -1610,7 +1610,7 @@ data class Lyric(val lines: List<Line>, val index: Int, val position: Long = 0L)
 /** The song's lines while lyrics are on: empty for a song with none; null while looking, or off. */
 @Composable
 fun rememberLines(s: Song, on: Boolean): List<Line>? {
-    val lines by produceState<List<Line>?>(null, s.id, on) {
+    val lines by produceState<List<Line>?>(null, s.id, s.title, s.artist, s.duration, on) {
         value = null
         if (!on || s.kind == "station" || s.kind == "episode") return@produceState
         while (true) {

@@ -77,6 +77,26 @@ object Key {
 
     fun clash(a: Found?, b: Found?) = a != null && b != null && a.sure >= SURE && b.sure >= SURE && distance(a, b) >= 2
 
+    /**
+     * When [a] and [b] clash harmonically (`distance >= 2`), returns `-1` or `+1` if shifting the incoming track
+     * [b] by that single semitone brings it into a Camelot harmonic match (`distance <= 1`, preferring `0`).
+     */
+    fun semitoneShift(a: Found?, b: Found?): Int {
+        if (a == null || b == null || a.sure < SURE || b.sure < SURE) return 0
+        if (distance(a, b) <= 1) return 0
+        var bestShift = 0
+        var bestDist = Int.MAX_VALUE
+        for (shift in intArrayOf(-1, 1)) {
+            val shiftedPc = floorMod(b.pc + shift, 12)
+            val d = distance(a.pc, a.minor, shiftedPc, b.minor)
+            if (d <= 1 && d < bestDist) {
+                bestDist = d
+                bestShift = shift
+            }
+        }
+        return bestShift
+    }
+
     private fun number(pc: Int, minor: Boolean) = floorMod(floorMod(pc * 7, 12) + if (minor) 4 else 7, 12) + 1
     private fun distance(pcA: Int, minorA: Boolean, pcB: Int, minorB: Boolean): Int {
         val d = floorMod(number(pcA, minorA) - number(pcB, minorB), 12)

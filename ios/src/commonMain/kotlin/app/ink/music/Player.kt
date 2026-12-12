@@ -991,10 +991,14 @@ private fun Scrubber(
         }
         Box(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
             if (activeMix != null && activeThrough != null) {
-                val mixLabel = when {
-                    activeMix.bpmTo > 0.0 -> "${kotlin.math.round(activeMix.bpmFrom).toInt()} -> ${kotlin.math.round(activeMix.bpmTo).toInt()} BPM"
-                    activeMix.mode == Automix.AUTOMIX -> "AUTOMIX · FADE"
-                    else -> "CROSSFADE"
+                val mixLabel = buildString {
+                    when {
+                        activeMix.bpmTo > 0.0 -> append("${kotlin.math.round(activeMix.bpmFrom).toInt()} -> ${kotlin.math.round(activeMix.bpmTo).toInt()} BPM")
+                        activeMix.echoOut -> append("AUTOMIX · ECHO-OUT")
+                        activeMix.mode == Automix.AUTOMIX -> append("AUTOMIX · FADE")
+                        else -> append("CROSSFADE")
+                    }
+                    if (activeMix.pitchShift != 0) append(" · KEY LOCK")
                 }
                 BasicText(mixLabel, style = pixel(SMALL, Ink.ink), modifier = Modifier.align(Alignment.CenterStart))
                 BasicText("MIXING", style = pixel(SMALL, Ink.ink), modifier = Modifier.align(Alignment.CenterEnd))

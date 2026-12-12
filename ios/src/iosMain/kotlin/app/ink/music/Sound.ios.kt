@@ -463,6 +463,8 @@ actual object Sound {
         if (player.rate > 0f) playAtSpeed(player)
         AudioFilterBridge.driver?.setCutoffs(0, 10f, 20000f)
         AudioFilterBridge.driver?.setCutoffs(1, 10f, 20000f)
+        AudioFilterBridge.driver?.setMixEffects(0, 0f, 1f, 0f, 375f, 0f, 0f, false)
+        AudioFilterBridge.driver?.setMixEffects(1, 0f, 1f, 0f, 375f, 0f, 0f, false)
         Automix.clearFade()
     }
 
@@ -589,6 +591,7 @@ actual object Sound {
         }
         AudioFilterBridge.driver?.attach(item, active)
         AudioFilterBridge.driver?.setCutoffs(active, 10f, 20000f)
+        AudioFilterBridge.driver?.setMixEffects(active, 0f, 1f, 0f, 375f, 0f, 0f, false)
         attachEndObserver(active, item, s, url)
         player.volume = if (muted) 0f else 1f
         player.replaceCurrentItemWithPlayerItem(item)
@@ -752,22 +755,27 @@ actual object Sound {
                     }
                     AudioFilterBridge.driver?.attach(item, nextSlot)
                     when {
-                        plan.matched -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 200f, if (!plan.v1) 2500f else 20000f)
-                        plan.filter -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 160f, 20000f)
+                        plan.matched -> AudioFilterBridge.driver?.setCutoffs(nextSlot, if (plan.v1) 220f else 230f, if (!plan.v1) 4500f else 20000f)
+                        plan.filter -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 180f, 20000f)
                         else -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 10f, 20000f)
                     }
+                    val preloadPitch = plan.pitchShift.toFloat()
+                    val preloadPitchOn = plan.pitchShift != 0
+                    AudioFilterBridge.driver?.setMixEffects(nextSlot, 0f, 1f, 0f, 375f, 0f, preloadPitch, preloadPitchOn)
+                    val preloadLatMs = if (preloadPitchOn) (AudioFilterBridge.driver?.pitchLatencyMs(nextSlot)?.toLong() ?: 85L) else 0L
+                    val preloadSeekMs = plan.startMs + preloadLatMs
                     attachEndObserver(nextSlot, item, nextSong)
                     incoming.pause()
                     incoming.rate = 1f
                     incoming.volume = 0f
                     incoming.replaceCurrentItemWithPlayerItem(item)
-                    if (plan.startMs > 0L) {
+                    if (preloadSeekMs > 0L) {
                         val zero = CMTimeMake(0, 1)
-                        incoming.seekToTime(CMTimeMakeWithSeconds(plan.startMs / 1000.0, 600), toleranceBefore = zero, toleranceAfter = zero)
+                        incoming.seekToTime(CMTimeMakeWithSeconds(preloadSeekMs / 1000.0, 600), toleranceBefore = zero, toleranceAfter = zero)
                     }
                     preloadedId = nextSong.id
                     preloadedUrl = u
-                    preloadedStartMs = plan.startMs
+                    preloadedStartMs = preloadSeekMs
                 }
             }
         }
@@ -803,31 +811,37 @@ actual object Sound {
         val outSlot = active
         val nextSlot = 1 - active
         val incoming = players[nextSlot]
+        val usePitch = plan.pitchShift != 0
+        val pitchLatMs = if (usePitch) (AudioFilterBridge.driver?.pitchLatencyMs(nextSlot)?.toLong() ?: 85L) else 0L
+        val effectiveStartMs = plan.startMs + pitchLatMs
         if (!alreadyLoaded) {
             val item = AVPlayerItem(uRL = nextUrl).apply {
                 applyPitchAlgorithm(this)
             }
             AudioFilterBridge.driver?.attach(item, nextSlot)
             when {
-                plan.matched -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 200f, if (!plan.v1) 2500f else 20000f)
-                plan.filter -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 160f, 20000f)
+                plan.matched -> AudioFilterBridge.driver?.setCutoffs(nextSlot, if (plan.v1) 220f else 230f, if (!plan.v1) 4500f else 20000f)
+                plan.filter -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 180f, 20000f)
                 else -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 10f, 20000f)
             }
+            AudioFilterBridge.driver?.setMixEffects(nextSlot, 0f, 1f, 0f, 375f, 0f, plan.pitchShift.toFloat(), usePitch)
             attachEndObserver(nextSlot, item, nextSong)
             incoming.volume = 0f
             incoming.replaceCurrentItemWithPlayerItem(item)
-            if (plan.startMs > 0L) {
+            if (effectiveStartMs > 0L) {
                 val zero = CMTimeMake(0, 1)
-                incoming.seekToTime(CMTimeMakeWithSeconds(plan.startMs / 1000.0, 600), toleranceBefore = zero, toleranceAfter = zero)
+                incoming.seekToTime(CMTimeMakeWithSeconds(effectiveStartMs / 1000.0, 600), toleranceBefore = zero, toleranceAfter = zero)
             }
         } else {
-            if (preloadedStartMs != plan.startMs) {
+            if (preloadedStartMs != effectiveStartMs) {
                 val zero = CMTimeMake(0, 1)
-                incoming.seekToTime(CMTimeMakeWithSeconds(plan.startMs / 1000.0, 600), toleranceBefore = zero, toleranceAfter = zero)
+                incoming.seekToTime(CMTimeMakeWithSeconds(effectiveStartMs / 1000.0, 600), toleranceBefore = zero, toleranceAfter = zero)
             }
             incoming.currentItem?.let { applyPitchAlgorithm(it) }
             incoming.volume = 0f
+            AudioFilterBridge.driver?.setMixEffects(nextSlot, 0f, 1f, 0f, 375f, 0f, plan.pitchShift.toFloat(), usePitch)
         }
+        AudioFilterBridge.driver?.setMixEffects(outSlot, 0f, 1f, 0f, plan.echoPeriodMs.toFloat(), 0f, 0f, false)
         if (plan.matched) {
             AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
             AudioFilterBridge.driver?.setCutoffs(
@@ -861,6 +875,8 @@ actual object Sound {
             bpmTo = if (plan.matched) plan.bpmTo else 0.0,
             beatFirst = if (plan.matched) (plan.beatFirst - plan.startMs).coerceAtLeast(0.0) else 0.0,
             beatPeriod = if (plan.matched) plan.beatPeriod else 0.0,
+            echoOut = plan.echoOut,
+            pitchShift = plan.pitchShift,
         )
 
         if (plan.matched && plan.speed != 1.0) {
@@ -937,11 +953,15 @@ actual object Sound {
                     t = k,
                     ride = ride,
                 )
+                val echoVol = if (plan.echoOut) maxOf(gOld * keep, 0.72 * (1.0 - k).pow(0.75)) else gOld * keep
                 if (!muted) {
                     player.volume = (gNew * keep).coerceIn(0.0, 1.0).toFloat()
-                    outgoing.volume = (gOld * keep).coerceIn(0.0, 1.0).toFloat()
+                    outgoing.volume = echoVol.coerceIn(0.0, 1.0).toFloat()
                 }
                 if (plan.matched) {
+                    val vCutMax = if (plan.v1) -4.5 else -6.5
+                    val vCut = (vCutMax * ((k - 0.18) / 0.55).coerceIn(0.0, 1.0)).toFloat()
+                    AudioFilterBridge.driver?.setMixEffects(outSlot, vCut, 1f, 0f, plan.echoPeriodMs.toFloat(), 0f, 0f, false)
                     if (plan.v1) {
                         // V1: smooth equal-energy bass swap (k=0.25..0.72) + warm high rolloff (k=0.58..1.0)
                         val swap = ((k - 0.25) / 0.47).coerceIn(0.0, 1.0)
@@ -966,12 +986,21 @@ actual object Sound {
                         AudioFilterBridge.driver?.setCutoffs(outSlot, outHp, outLp)
                         AudioFilterBridge.driver?.setCutoffs(nextSlot, inHp, inLp)
                     }
-                } else if (plan.filter) {
-                    val outLp = (20_000.0 * (1_000.0 / 20_000.0).pow(k)).toFloat()
-                    val outHp = (10.0 * (18.0).pow((k / 0.6).coerceIn(0.0, 1.0))).toFloat()
-                    val inHp = (180.0 * (10.0 / 180.0).pow((k / 0.55).coerceIn(0.0, 1.0))).toFloat()
-                    AudioFilterBridge.driver?.setCutoffs(outSlot, outHp, outLp)
-                    AudioFilterBridge.driver?.setCutoffs(nextSlot, inHp, 20_000f)
+                } else {
+                    if (plan.filter) {
+                        val outLp = (20_000.0 * (1_000.0 / 20_000.0).pow(k)).toFloat()
+                        val outHp = (10.0 * (18.0).pow((k / 0.6).coerceIn(0.0, 1.0))).toFloat()
+                        val inHp = (180.0 * (10.0 / 180.0).pow((k / 0.55).coerceIn(0.0, 1.0))).toFloat()
+                        AudioFilterBridge.driver?.setCutoffs(outSlot, outHp, outLp)
+                        AudioFilterBridge.driver?.setCutoffs(nextSlot, inHp, 20_000f)
+                    }
+                    if (plan.echoOut) {
+                        val dry = (1.0 - (k / 0.50).coerceIn(0.0, 1.0)).toFloat()
+                        val wet = (0.58 * kotlin.math.sin(kotlin.math.PI * k)).toFloat()
+                        val fb = (0.44 + 0.16 * (1.0 - k)).toFloat()
+                        val vCut = (-5.0 * (k / 0.45).coerceIn(0.0, 1.0)).toFloat()
+                        AudioFilterBridge.driver?.setMixEffects(outSlot, vCut, dry, wet, plan.echoPeriodMs.toFloat(), fb, 0f, false)
+                    }
                 }
             }
             if (player.rate > 0f) playAtSpeed(player)
@@ -981,24 +1010,39 @@ actual object Sound {
             outgoing.volume = if (muted) 0f else 1f
             AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
             AudioFilterBridge.driver?.setCutoffs(nextSlot, 10f, 20000f)
+            AudioFilterBridge.driver?.setMixEffects(outSlot, 0f, 1f, 0f, 375f, 0f, 0f, false)
             Automix.clearFade()
             fadeJob = null
-            if (rideDb < -0.5 && !muted) {
+            if ((rideDb < -0.5 && !muted) || usePitch) {
+                val tailDuration = if (usePitch) 6_000L else 4_000L
                 rideJob = scope.launch {
                     var extra = 0L
                     var tLast = nowMs()
-                    while (extra < 4_000L && active == nextSlot) {
+                    while (extra < tailDuration && active == nextSlot) {
                         delay(25)
                         val tNow = nowMs()
                         if (player.rate > 0f) extra += (tNow - tLast).coerceIn(0L, 200L)
                         tLast = tNow
-                        val ride = ride0 + (1.0 - ride0) * ((fadeMs + extra).toDouble() / (fadeMs + 4_000.0)).coerceIn(0.0, 1.0)
-                        if (!muted) player.volume = ride.coerceIn(0.0, 1.0).toFloat()
+                        if (rideDb < -0.5 && !muted && extra <= 4_000L) {
+                            val ride = ride0 + (1.0 - ride0) * ((fadeMs + extra).toDouble() / (fadeMs + 4_000.0)).coerceIn(0.0, 1.0)
+                            player.volume = ride.coerceIn(0.0, 1.0).toFloat()
+                        } else if (!muted && active == nextSlot) {
+                            player.volume = 1f
+                        }
+                        if (usePitch) {
+                            val pT = (extra.toDouble() / 6_000.0).coerceIn(0.0, 1.0)
+                            val curShift = (plan.pitchShift * (1.0 - pT)).toFloat()
+                            AudioFilterBridge.driver?.setMixEffects(nextSlot, 0f, 1f, 0f, 375f, 0f, curShift, true)
+                        }
                     }
                     if (!muted && active == nextSlot) player.volume = 1f
+                    if (usePitch && active == nextSlot) {
+                        AudioFilterBridge.driver?.setMixEffects(nextSlot, 0f, 1f, 0f, 375f, 0f, 0f, true)
+                    }
                     rideJob = null
                 }
             } else {
+                AudioFilterBridge.driver?.setMixEffects(nextSlot, 0f, 1f, 0f, 375f, 0f, 0f, false)
                 player.volume = if (muted) 0f else 1f
             }
         }

@@ -40,10 +40,21 @@ import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.sqrt
 
-/** Swift-backed real-time crossover filter driver registered at app launch in InkMusicApp.swift. */
+/** Swift-backed real-time crossover, vocal-pocket EQ, Echo-Out, and Signalsmith pitch-shift driver. */
 interface AudioCrossoverDriver {
     fun attach(item: AVPlayerItem, slot: Int)
     fun setCutoffs(slot: Int, highPassHz: Float, lowPassHz: Float)
+    fun setMixEffects(
+        slot: Int,
+        vocalCutDb: Float,
+        dryGain: Float,
+        echoWet: Float,
+        echoDelayMs: Float,
+        echoFeedback: Float,
+        pitchSemitones: Float,
+        pitchEngaged: Boolean,
+    )
+    fun pitchLatencyMs(slot: Int): Double
 }
 
 object AudioFilterBridge {
@@ -235,6 +246,8 @@ object AudioAnalysis {
 
         val tailKey = Key.find(endPcm, RATE)
         val headKey = headPcm?.let { Key.find(it, RATE) }
+        val (tailVocalMask, tailBass) = Beat.vocalBassProfile(endPcm, RATE)
+        val (headVocalMask, headBass) = headPcm?.let { Beat.vocalBassProfile(it, RATE) } ?: (FloatArray(0) to FloatArray(0))
 
         return Automix.Ends(
             lastSound = lastSound,
@@ -253,6 +266,10 @@ object AudioAnalysis {
             cold = cold,
             startsCold = startsCold,
             plain = plain,
+            headVocalMask = headVocalMask,
+            tailVocalMask = tailVocalMask,
+            headBass = headBass,
+            tailBass = tailBass,
         )
     }
 

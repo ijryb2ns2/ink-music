@@ -279,6 +279,54 @@ object Beat {
     }
 
     private fun sq(x: Double) = x * x
+
+    /**
+     * Computes 100 ms resolution `(vocalMask, bassCurve)` in `0f..1f` for [mono] at [rate] Hz using [fft].
+     * Enables vocal-aware AutoMix transitions and bass drop-off scoring even when synced lyrics are unavailable.
+     */
+    fun vocalBassProfile(mono: FloatArray, rate: Int): Pair<FloatArray, FloatArray> {
+        val n = 2048
+        val hop = (rate / 10).coerceAtLeast(512)
+        if (mono.size < n || rate <= 0) return FloatArray(0) to FloatArray(0)
+        val count = ((mono.size - n) / hop + 1).coerceAtLeast(0)
+        if (count == 0) return FloatArray(0) to FloatArray(0)
+
+        val win = FloatArray(n) { (0.5 - 0.5 * cos(2.0 * PI * it / n)).toFloat() }
+        val re = FloatArray(n)
+        val im = FloatArray(n)
+        val binHz = rate.toDouble() / n
+        val bassEnd = ((180.0 / binHz).roundToInt()).coerceIn(1, n / 2 - 1)
+        val vStart = ((350.0 / binHz).roundToInt()).coerceIn(1, n / 2 - 1)
+        val vEnd = ((3400.0 / binHz).roundToInt()).coerceIn(vStart, n / 2 - 1)
+        val totalEnd = ((8000.0 / binHz).roundToInt()).coerceIn(vEnd, n / 2 - 1)
+
+        val rawBass = FloatArray(count)
+        val rawVocal = FloatArray(count)
+        var maxBass = 1e-6f
+        for (f in 0 until count) {
+            val off = f * hop
+            for (i in 0 until n) {
+                re[i] = mono[off + i] * win[i]
+                im[i] = 0f
+            }
+            fft(re, im)
+            var bassE = 0f
+            var vocalE = 0f
+            var totalE = 0f
+            for (b in 1..totalEnd) {
+                val p = re[b] * re[b] + im[b] * im[b]
+                totalE += p
+                if (b <= bassEnd) bassE += p
+                if (b in vStart..vEnd) vocalE += p
+            }
+            val bVal = sqrt(bassE)
+            rawBass[f] = bVal
+            if (bVal > maxBass) maxBass = bVal
+            rawVocal[f] = if (totalE > 1e-5f) ((vocalE / totalE - 0.18f) / 0.50f).coerceIn(0f, 1f) else 0f
+        }
+        val normBass = FloatArray(count) { i -> (rawBass[i] / maxBass).coerceIn(0f, 1f) }
+        return rawVocal to normBass
+    }
     private fun at(x: FloatArray, t: Double): Double {
         val i = floor(t).toInt()
         if (i < 0 || i + 1 >= x.size) return 0.0

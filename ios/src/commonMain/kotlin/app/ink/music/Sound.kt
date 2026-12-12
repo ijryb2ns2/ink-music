@@ -4,7 +4,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 /** What plays: the song, whether it's moving, where it is (ms), how long it is. */
 data class Now(val song: Song, val playing: Boolean, val position: Long, val duration: Long, val index: Int, val count: Int,
-               val shuffle: Boolean = false, val repeat: Int = REPEAT_OFF, val moving: Boolean = playing) {
+               val shuffle: Boolean = false, val repeat: Int = REPEAT_OFF, val moving: Boolean = playing, val speed: Float = 1f) {
     companion object { const val REPEAT_OFF = 0; const val REPEAT_ALL = 1; const val REPEAT_ONE = 2 }
 }
 
@@ -13,6 +13,13 @@ expect object Sound {
     val now: StateFlow<Now?>
     /** The queue, told as it changes (up next). */
     val songs: StateFlow<List<Song>>
+    /** Varispeed playback rate (0.60x..1.50x): faster raises pitch, slower lowers pitch. */
+    val speed: StateFlow<Float>
+    fun setSpeed(rate: Float)
+    /** Active mood filter for Up Next radio (`Tube.UpMood`), null when using default queue. */
+    val queueMood: StateFlow<Tube.UpMood?>
+    val moodLoading: StateFlow<Boolean>
+    fun setQueueMood(mood: Tube.UpMood)
     fun play(songs: List<Song>, index: Int)
     fun toggle()
     fun next()

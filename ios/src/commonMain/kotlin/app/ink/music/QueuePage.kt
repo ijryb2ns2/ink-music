@@ -99,7 +99,8 @@ fun QueuePage(onClose: () -> Unit) {
             }
             Pixel(CLOSE, "close", Ink.mid, onClick = onClose)
         }
-        Spacer(Modifier.height(14.dp))
+        MoodBar(now?.song, Modifier.fillMaxWidth().padding(start = 14.dp, end = 20.dp, top = 8.dp))
+        Spacer(Modifier.height(10.dp))
         // the list softens just under the heading as it goes behind it
         val soft = rememberHazeState()
         Box(Modifier.fillMaxSize()) {

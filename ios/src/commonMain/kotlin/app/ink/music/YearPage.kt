@@ -296,7 +296,7 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
                                     ).joinToString(" · ")
                                     BasicText(sub, style = pixel(11.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                Heart(s, 2.dp)
+                                Heart(s, 2.dp, alwaysRed = true)
                             }
                         }
                     }

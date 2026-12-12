@@ -16,6 +16,7 @@ import platform.AVFAudio.AVAudioSession
 import platform.AVFAudio.AVAudioSessionCategoryPlayback
 import platform.AVFAudio.setActive
 import platform.AVFoundation.AVAudioTimePitchAlgorithmSpectral
+import platform.AVFoundation.AVAudioTimePitchAlgorithmVarispeed
 import platform.AVFoundation.AVPlayer
 import platform.AVFoundation.AVPlayerItem
 import platform.AVFoundation.AVPlayerItemDidPlayToEndTimeNotification
@@ -75,6 +76,13 @@ actual object Sound {
     private val outgoing get() = players[1 - active]
     private val _songs = MutableStateFlow<List<Song>>(emptyList())
     actual val songs: StateFlow<List<Song>> = _songs
+    private val _speed = MutableStateFlow(1f)
+    actual val speed: StateFlow<Float> = _speed
+    private val _queueMood = MutableStateFlow<Tube.UpMood?>(null)
+    actual val queueMood: StateFlow<Tube.UpMood?> = _queueMood
+    private val _moodLoading = MutableStateFlow(false)
+    actual val moodLoading: StateFlow<Boolean> = _moodLoading
+    private var moodJob: Job? = null
     private var queue: List<Song>
         get() = _songs.value
         set(v) { _songs.value = v }
@@ -201,15 +209,80 @@ actual object Sound {
      * Near the queue's end with radio on: more like it, YouTube's radio from the last song (found on YouTube if it's
      * your server's), the ones already queued left out. Not for stations or episodes.
      */
+    private fun applyPitchAlgorithm(item: AVPlayerItem, rate: Float = _speed.value) {
+        item.audioTimePitchAlgorithm = if (kotlin.math.abs(rate - 1f) > 0.005f) AVAudioTimePitchAlgorithmVarispeed else AVAudioTimePitchAlgorithmSpectral
+    }
+
+    private fun playAtSpeed(p: AVPlayer = player, mult: Float = 1f) {
+        p.play()
+        val r = (_speed.value * mult).coerceIn(0.5f, 2.0f)
+        if (kotlin.math.abs(r - 1f) > 0.005f) p.rate = r
+    }
+
+    actual fun setSpeed(rate: Float) {
+        val clamped = rate.coerceIn(0.60f, 1.50f)
+        val r = if (kotlin.math.abs(clamped - 1f) < 0.015f) 1f else (kotlin.math.round(clamped * 100f) / 100f)
+        if (kotlin.math.abs(r - _speed.value) < 0.001f) return
+        _speed.value = r
+        player.currentItem?.let { applyPitchAlgorithm(it, r) }
+        outgoing.currentItem?.let { applyPitchAlgorithm(it, r) }
+        if (player.rate > 0f) player.rate = r
+        if (fadeJob != null && outgoing.rate > 0f) {
+            val outMult = currentPlan?.takeIf { it.matched }?.speed?.toFloat() ?: 1f
+            outgoing.rate = (r * outMult).coerceIn(0.5f, 2.0f)
+        }
+        tell()
+    }
+
+    actual fun setQueueMood(mood: Tube.UpMood) {
+        val seed = queue.getOrNull(index) ?: return
+        if (seed.kind == "station" || seed.kind == "episode") return
+        moodJob?.cancel()
+        _queueMood.value = mood
+        _moodLoading.value = true
+        moodJob = scope.launch {
+            val fresh = Here.off { runCatching { Tube.moodQueue(seed, mood, max = 35) }.getOrDefault(emptyList()) }
+            if (_queueMood.value != mood || queue.getOrNull(index)?.id != seed.id) {
+                _moodLoading.value = false
+                return@launch
+            }
+            _moodLoading.value = false
+            if (fresh.isNotEmpty()) {
+                val kept = queue.take(index + 1)
+                val keptIds = kept.mapTo(HashSet()) { it.id }
+                val upcoming = fresh.filter { it.id !in keptIds }
+                if (upcoming.isNotEmpty()) {
+                    queue = kept + upcoming
+                    ordered = null
+                    shuffled = false
+                    // Release any stale preloaded item on the spare deck ONLY if not mid-crossfade
+                    if (fadeJob == null && preloadedId != null && preloadedId != queue.getOrNull(nextIndex())?.id) {
+                        outgoing.pause()
+                        outgoing.replaceCurrentItemWithPlayerItem(null)
+                    }
+                    invalidatePlan()
+                    ahead()
+                    checkMix()
+                    tell()
+                }
+            }
+        }
+    }
+
     private fun topUp() {
         if (!_radio.value || toppingUp || queue.isEmpty() || queue.size - index > 5 || PlaceFilter.justYours.value) return
         val seed = queue.last().takeIf { it.kind != "station" && it.kind != "episode" } ?: return
+        val activeMood = _queueMood.value
         toppingUp = true
         scope.launch {
             val more = Here.off {
                 runCatching {
-                    val id = if (seed.kind == "youtube") seed.id else Tube.api.searchSongs("${seed.artist} ${seed.title}", 1).firstOrNull()?.videoId
-                    id?.let { Tube.api.queue("RDAMVM$it", 30, it) }.orEmpty().map { Tube.song(it) }
+                    if (activeMood != null && activeMood != Tube.UpMood.ALL) {
+                        Tube.moodQueue(seed, activeMood, max = 30)
+                    } else {
+                        val id = if (seed.kind == "youtube") seed.id else Tube.api.searchSongs("${seed.artist} ${seed.title}", 1).firstOrNull()?.videoId
+                        id?.let { Tube.api.queue("RDAMVM$it", 30, it) }.orEmpty().map { Tube.song(it) }
+                    }
                 }.getOrDefault(emptyList())
             }
             toppingUp = false
@@ -227,6 +300,9 @@ actual object Sound {
     actual fun stop() {
         watchJob?.cancel(); watchJob = null
         softJob?.cancel(); softJob = null
+        moodJob?.cancel(); moodJob = null
+        _queueMood.value = null
+        _moodLoading.value = false
         cancelFade()
         player.pause()
         done()
@@ -287,14 +363,17 @@ actual object Sound {
         softJob?.cancel(); softJob = null
         resumed = nowMs()
         if (muted || fadeJob != null || !SoundPrefs.softPause.value) {
-            player.play()
-            if (fadeJob != null) outgoing.play()
+            playAtSpeed(player)
+            if (fadeJob != null) {
+                val outMult = currentPlan?.takeIf { it.matched }?.speed?.toFloat() ?: 1f
+                playAtSpeed(outgoing, outMult)
+            }
             tell()
             queue.getOrNull(index)?.let { if (player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) watchBuffering(it, player.currentItem) }
             return
         }
         player.volume = 0f
-        player.play()
+        playAtSpeed(player)
         tell()
         queue.getOrNull(index)?.let { if (player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) watchBuffering(it, player.currentItem) }
         softJob = scope.launch {
@@ -355,6 +434,9 @@ actual object Sound {
     actual fun play(songs: List<Song>, index: Int) {
         if (songs.isEmpty()) return
         start()
+        moodJob?.cancel(); moodJob = null
+        _queueMood.value = null
+        _moodLoading.value = false
         cancelFade()
         queue = songs; this.index = index.coerceIn(0, songs.size - 1)
         shuffled = false; ordered = null
@@ -469,7 +551,7 @@ actual object Sound {
             }
             if (s.kind == "episode") Podcasts.setPlace(s.id, -1)
             when {
-                repeating == Now.REPEAT_ONE -> { done(); heardOf = s; heardAt = nowMs(); heardMs = 0; seek(0); player.play() }
+                repeating == Now.REPEAT_ONE -> { done(); heardOf = s; heardAt = nowMs(); heardMs = 0; seek(0); playAtSpeed(player) }
                 index + 1 < queue.size -> { index++; load() }
                 repeating == Now.REPEAT_ALL && queue.isNotEmpty() -> { index = 0; load() }
                 else -> { player.pause(); done(); tell() }
@@ -499,7 +581,7 @@ actual object Sound {
             AudioAnalysis.cachedPath(s.id)?.let { NSURL.fileURLWithPath(it) } ?: url
         } else url
         val item = AVPlayerItem(uRL = playUrl).apply {
-            audioTimePitchAlgorithm = AVAudioTimePitchAlgorithmSpectral
+            applyPitchAlgorithm(this)
         }
         AudioFilterBridge.driver?.attach(item, active)
         AudioFilterBridge.driver?.setCutoffs(active, 10f, 20000f)
@@ -508,7 +590,7 @@ actual object Sound {
         player.replaceCurrentItemWithPlayerItem(item)
         // an episode carries on where it was left
         if (s.kind == "episode") Podcasts.place(s.id).takeIf { it > 0 }?.let { player.seekToTime(CMTimeMakeWithSeconds(it / 1000.0, 600)) }
-        player.play()
+        playAtSpeed(player)
         tell()
         watchBuffering(s, item)
         if (!ListeningPrefs.privateOn.value && s.kind != "station" && s.kind != "episode") {
@@ -662,7 +744,7 @@ actual object Sound {
                     val nextSlot = 1 - active
                     val incoming = players[nextSlot]
                     val item = AVPlayerItem(uRL = u).apply {
-                        audioTimePitchAlgorithm = AVAudioTimePitchAlgorithmSpectral
+                        applyPitchAlgorithm(this)
                     }
                     AudioFilterBridge.driver?.attach(item, nextSlot)
                     when {
@@ -719,7 +801,7 @@ actual object Sound {
         val incoming = players[nextSlot]
         if (!alreadyLoaded) {
             val item = AVPlayerItem(uRL = nextUrl).apply {
-                audioTimePitchAlgorithm = AVAudioTimePitchAlgorithmSpectral
+                applyPitchAlgorithm(this)
             }
             AudioFilterBridge.driver?.attach(item, nextSlot)
             when {
@@ -739,11 +821,12 @@ actual object Sound {
                 val zero = CMTimeMake(0, 1)
                 incoming.seekToTime(CMTimeMakeWithSeconds(plan.startMs / 1000.0, 600), toleranceBefore = zero, toleranceAfter = zero)
             }
+            incoming.currentItem?.let { applyPitchAlgorithm(it) }
             incoming.volume = 0f
         }
         if (plan.matched) {
             AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
-            if (plan.speed != 1.0) players[outSlot].rate = plan.speed.toFloat()
+            if (plan.speed != 1.0) players[outSlot].rate = (_speed.value * plan.speed.toFloat()).coerceIn(0.5f, 2.0f)
         } else if (plan.filter) {
             AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
         }
@@ -751,7 +834,7 @@ actual object Sound {
         preloadedUrl = null
         preloadedStartMs = 0L
         preloadingId = null
-        incoming.play()
+        playAtSpeed(incoming)
 
         active = nextSlot
         index = nextIdx
@@ -771,8 +854,9 @@ actual object Sound {
         ahead()
         topUp()
 
-        val fadeMs = plan.fadeMs
-        val rideDb = AudioAnalysis.rideDb(oldSong.id, nextSong.id, plan.cutMs, plan.startMs, fadeMs)
+        val speedAtStart = _speed.value.toDouble().coerceIn(0.5, 2.0)
+        val fadeMs = if (kotlin.math.abs(speedAtStart - 1.0) > 0.005) (plan.fadeMs / speedAtStart).toLong().coerceIn(2_000L, 25_000L) else plan.fadeMs
+        val rideDb = AudioAnalysis.rideDb(oldSong.id, nextSong.id, plan.cutMs, plan.startMs, plan.fadeMs)
         val ride0 = 10.0.pow(rideDb / 20.0)
         Automix.beginFade(
             from = oldSong,
@@ -818,8 +902,8 @@ actual object Sound {
                 val keep = AudioAnalysis.keepFactor(
                     fromId = oldSong.id,
                     intoId = nextSong.id,
-                    oldMs = plan.cutMs + elapsed * plan.speed,
-                    newMs = plan.startMs + elapsed.toDouble(),
+                    oldMs = plan.cutMs + elapsed * speedAtStart * plan.speed,
+                    newMs = plan.startMs + elapsed * speedAtStart,
                     gOld = gOld,
                     gNew = gNew,
                     t = k,
@@ -1025,7 +1109,8 @@ actual object Sound {
         val playing = player.rate > 0f || (s.kind == "station" && waiting)
         val pos = position()
         val len = length(s)
-        _now.value = Now(s, playing, pos, len, index, queue.size, shuffled, repeating, moving = moving)
+        val spd = _speed.value
+        _now.value = Now(s, playing, pos, len, index, queue.size, shuffled, repeating, moving = moving, speed = spd)
         val nowTime = nowMs()
         val curKey = songKey(s)
         val shouldPush = pushNowPlaying ||
@@ -1046,7 +1131,7 @@ actual object Sound {
                 isLive = s.kind == "station",
                 durationSec = len / 1000.0,
                 elapsedSec = pos / 1000.0,
-                rate = if (moving) 1.0 else 0.0,
+                rate = if (moving) spd.toDouble() else 0.0,
                 playing = moving,
                 queueIndex = index,
                 queueCount = queue.size,
@@ -1058,7 +1143,7 @@ actual object Sound {
             val info = mutableMapOf<Any?, Any?>(
                 MPMediaItemPropertyTitle to s.title, MPMediaItemPropertyArtist to s.artist, MPMediaItemPropertyAlbumTitle to s.album,
                 MPMediaItemPropertyPlaybackDuration to len / 1000.0, MPNowPlayingInfoPropertyElapsedPlaybackTime to pos / 1000.0,
-                MPNowPlayingInfoPropertyPlaybackRate to if (moving) 1.0 else 0.0,
+                MPNowPlayingInfoPropertyPlaybackRate to if (moving) spd.toDouble() else 0.0,
             )
             if (artFor == s.cover) artImg?.let { img -> info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize = img.size) { _ -> img } }
             MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo = info

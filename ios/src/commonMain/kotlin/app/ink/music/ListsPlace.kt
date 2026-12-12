@@ -422,7 +422,7 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
                                 BasicText(s.title.uppercase(), style = headline(17.sp, if (playing) Ink.ink else Ink.ink.copy(alpha = .92f)), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 BasicText(s.artist.lowercase(), style = pixel(11.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            Heart(s, 2.dp)
+                            Heart(s, 2.dp, alwaysRed = (kind == "loved"))
                             if (kind == "local") {
                                 Word("x", pixel(12.sp, Ink.dim), touch = 8.dp) { HereLists.remove(id, i) }
                             }

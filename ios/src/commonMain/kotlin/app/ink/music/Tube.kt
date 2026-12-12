@@ -470,6 +470,59 @@ object Tube {
     private val streamLocks = HashMap<String, Guard>()
     private val guard = Guard()
 
+    private val moodChipCache = HashMap<String, List<InnerTube.QueueChip>>()
+
+    enum class UpMood(val id: String, val label: String, val keywords: List<String>, val queryHint: String) {
+        ALL("all", "all", listOf("all", "similar", "familiar", "全部", "所有"), ""),
+        SLEEP("sleep", "sleep", listOf("sleep", "calm", "mellow", "acoustic", "舒眠", "睡眠", "平靜"), "sleep calm acoustic"),
+        CHILL("chill", "chill", listOf("chill", "relax", "downbeat", "lofi", "放鬆", "慵懶", "輕鬆"), "chill relax"),
+        EXCITED("excited", "excited", listOf("energize", "workout", "upbeat", "hype", "pump", "興奮", "活力", "運動", "熱血"), "energize upbeat"),
+        SAD("sad", "sad", listOf("sad", "melancholy", "heartbreak", "blue", "難過", "傷感", "抒情", "悲傷"), "sad ballad"),
+        FOCUS("focus", "focus", listOf("focus", "study", "deep", "instrumental", "專注", "集中"), "focus instrumental"),
+        PARTY("party", "party", listOf("party", "dance", "feel good", "happy", "club", "派對", "舞曲", "開心"), "party dance feel good"),
+    }
+
+    /**
+     * Fetches YouTube Music's related Up Next queue for [seed] filtered by [mood], matching live YT Music
+     * `subHeaderChipCloud` chips when present and falling back cleanly to mood-seeded YT radio / search.
+     */
+    fun moodQueue(seed: Song, mood: UpMood, max: Int = 35): List<Song> {
+        val vid = if (seed.kind == "youtube") seed.id
+        else api.searchSongs("${seed.artist} ${seed.title}", 1).firstOrNull()?.videoId ?: return emptyList()
+        val chips = guard.run { moodChipCache[vid] } ?: run {
+            val base = api.queueWithChips("RDAMVM$vid", max, vid)
+            if (base.chips.isNotEmpty()) guard.run { moodChipCache[vid] = base.chips }
+            if (mood == UpMood.ALL) return base.tracks.map { song(it) }.filter { it.id != seed.id && !Blocked.isBlocked(it) }
+            base.chips
+        }
+        val matchedChip = if (mood == UpMood.ALL) null else chips.firstOrNull { chip ->
+            val l = chip.label.lowercase()
+            mood.keywords.any { kw -> kw in l }
+        }
+        val rawTracks: List<InnerTube.Track> = when {
+            mood == UpMood.ALL -> api.queue("RDAMVM$vid", max, vid)
+            matchedChip != null && matchedChip.continuation.isNotEmpty() -> {
+                api.queueWithChips("", max, vid, continuation = matchedChip.continuation).tracks
+            }
+            matchedChip != null -> {
+                val pid = matchedChip.playlistId.ifEmpty { "RDAMVM$vid" }
+                api.queue(pid, max, vid, params = matchedChip.params.ifEmpty { null })
+            }
+            else -> {
+                val artistLead = seed.artist.split(',', '&', '、').firstOrNull().orEmpty().trim()
+                val hits = api.searchSongs("$artistLead ${mood.queryHint}".trim(), 12)
+                val radioSeed = hits.firstOrNull { it.videoId != vid }?.videoId
+                val radioTracks = if (radioSeed != null) api.queue("RDAMVM$radioSeed", max, radioSeed) else emptyList()
+                if (radioTracks.size >= 5) radioTracks else hits
+            }
+        }
+        return rawTracks
+            .map { cachedAlbum(song(it)) }
+            .filter { it.id != seed.id && !Blocked.isBlocked(it) }
+            .distinctBy { it.id }
+            .take(max)
+    }
+
     fun song(t: InnerTube.Track, record: String? = null): Song {
         if (t.isVideo || isVideoThumbUrl(t.art)) guard.run { videoThumbIds += t.videoId }
         return Song(t.videoId, t.title, t.artists.joinToString(", "), t.album ?: record.orEmpty(),

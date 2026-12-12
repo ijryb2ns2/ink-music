@@ -142,8 +142,141 @@ val BAND = 16.dp
 /** A scrub in progress (`at`, the finger's), shared by the line and the clickwheel. */
 private class Scrub { var at by mutableStateOf<Long?>(null) }
 
-/** Where it is now, read between the player's half-second ticks (a playing song's clock runs on only while audio is actually advancing). */
-private fun Now.positionNow(at: Long, since: Long): Long = if (playing && moving) (position + nowMs() - since).coerceAtMost(if (duration > 0) duration else Long.MAX_VALUE) else position
+/** Where it is now, read between the player's half-second ticks (a playing song's clock runs on only while audio is actually advancing, scaled by varispeed). */
+private fun Now.positionNow(at: Long, since: Long): Long = if (playing && moving) (position + ((nowMs() - since) * speed).toLong()).coerceAtMost(if (duration > 0) duration else Long.MAX_VALUE) else position
+
+private fun fmtSpeed(rate: Float): String {
+    val hundredths = kotlin.math.round(rate * 100f).toInt()
+    val whole = hundredths / 100
+    val frac = (hundredths % 100).toString().padStart(2, '0')
+    return "$whole.${frac}x"
+}
+
+private val MOOD_ALL = listOf("...#...", "..###..", ".#####.", "#######", ".#####.", "..###..", "...#...")
+private val MOOD_SLEEP = listOf("..####.", ".###...", "###....", "###....", "###....", ".###...", "..####.")
+private val MOOD_CHILL = listOf(".......", "..###..", ".#####.", "#######", ".......", "##.##.#", ".##.##.")
+private val MOOD_EXCITED = listOf("...###.", "..###..", ".###...", "######.", "...###.", "..###..", ".###...")
+private val MOOD_SAD = listOf("...#...", "..###..", ".#####.", "#######", "#######", ".#####.", "..###..")
+private val MOOD_FOCUS = listOf("..###..", ".#...#.", "#.....#", "#..#..#", "#.....#", ".#...#.", "..###..")
+private val MOOD_PARTY = listOf("....##.", "....###", "....#.#", "....#..", ".####..", "#####..", ".###...")
+
+private fun moodSprite(m: Tube.UpMood): List<String> = when (m) {
+    Tube.UpMood.ALL -> MOOD_ALL
+    Tube.UpMood.SLEEP -> MOOD_SLEEP
+    Tube.UpMood.CHILL -> MOOD_CHILL
+    Tube.UpMood.EXCITED -> MOOD_EXCITED
+    Tube.UpMood.SAD -> MOOD_SAD
+    Tube.UpMood.FOCUS -> MOOD_FOCUS
+    Tube.UpMood.PARTY -> MOOD_PARTY
+}
+
+/**
+ * Pixel-emoji mood selector for Up Next radio: picks YouTube Music mood/vibe queues (sleep, chill, excited, sad,
+ * focus, party, all) with monochrome pixel sprites and zero text clutter.
+ */
+@Composable
+fun MoodBar(song: Song?, modifier: Modifier = Modifier) {
+    if (song == null || song.kind == "station" || song.kind == "episode") return
+    val active by Sound.queueMood.collectAsState()
+    val loading by Sound.moodLoading.collectAsState()
+    val chosen = active ?: Tube.UpMood.ALL
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Tube.UpMood.entries.forEach { m ->
+                val on = chosen == m && active != null
+                Box(
+                    Modifier
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.setQueueMood(m) })
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Sprite(moodSprite(m), if (on) Ink.ink else OFF, 2.5.dp)
+                        if (on) {
+                            Spacer(Modifier.height(3.dp))
+                            Box(Modifier.width(10.dp).height(1.5.dp).background(Ink.ink))
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        val tag = when {
+            loading -> "finding ${chosen.label}..."
+            active != null -> chosen.label.uppercase()
+            else -> "VIBE"
+        }
+        BasicText(tag, style = pixel(11.sp, if (active != null) Ink.ink else Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/**
+ * Varispeed / sync-pitch slider (0.60x..1.50x): moving faster raises tempo and pitch together, slower lowers both,
+ * styled to match Ink Music's 1dp scrubber line with a magnetic 1.00x centre notch.
+ */
+@Composable
+fun PitchSpeedBar(
+    speed: Float,
+    accent: Color,
+    onChange: (Float) -> Unit,
+    onReset: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val minR = 0.60f
+    val maxR = 1.50f
+    val isDefault = kotlin.math.abs(speed - 1f) <= 0.005f
+    fun rateFromX(x: Float, width: Int): Float {
+        if (width <= 0) return 1f
+        val f = (x / width).coerceIn(0f, 1f)
+        val raw = minR + f * (maxR - minR)
+        return if (kotlin.math.abs(raw - 1f) < 0.025f) 1f else raw
+    }
+    Column(modifier) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            BasicText(
+                "PITCH · ${fmtSpeed(speed).uppercase()}",
+                style = pixel(12.sp, if (isDefault) SAID else Ink.ink),
+                modifier = Modifier.weight(1f),
+            )
+            Word(
+                if (isDefault) "1.00X" else "RESET 1.00X",
+                pixel(12.sp, if (isDefault) Ink.dim else Ink.ink),
+                touch = 6.dp,
+            ) { onReset() }
+        }
+        Spacer(Modifier.height(4.dp))
+        Canvas(
+            Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+                .pointerInput(Unit) {
+                    detectTapGestures { o -> onChange(rateFromX(o.x, size.width)) }
+                }
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { o -> onChange(rateFromX(o.x, size.width)) },
+                    ) { c, _ ->
+                        c.consume()
+                        onChange(rateFromX(c.position.x, size.width))
+                    }
+                },
+        ) {
+            val w = size.width
+            val y = size.height / 2f
+            val linePx = 1.5.dp.toPx()
+            val frac = ((speed - minR) / (maxR - minR)).coerceIn(0f, 1f)
+            val centerFrac = ((1f - minR) / (maxR - minR)).coerceIn(0f, 1f)
+            drawRect(Ink.line, Offset(0f, y - linePx / 2f), Size(w, linePx))
+            val cx = w * centerFrac
+            val vx = w * frac
+            drawRect(Ink.mid, Offset(cx - 0.75.dp.toPx(), y - 5.dp.toPx()), Size(1.5.dp.toPx(), 10.dp.toPx()))
+            val startX = minOf(cx, vx)
+            val spanW = kotlin.math.abs(vx - cx)
+            if (spanW > 0f) drawRect(accent, Offset(startX, y - linePx / 2f), Size(spanW, linePx))
+            val ks = 7.dp.toPx()
+            drawRect(if (isDefault) Ink.ink else accent, Offset((vx - ks / 2f).coerceIn(0f, (w - ks).coerceAtLeast(0f)), y - ks / 2f), Size(ks, ks))
+        }
+    }
+}
 
 @Composable
 fun Player(n: Now, onClose: () -> Unit) {
@@ -238,6 +371,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                 val colMax = if (tabletPortrait) 680.dp else 560.dp
                 var folded by remember { mutableStateOf(false) }
                 var sleepUp by remember { mutableStateOf(false) }
+                var pitchUp by remember { mutableStateOf(false) }
                 val sleepAt by Sleep.at.collectAsState()
                 val fold = allowFold && folded && lyric != null
                 LaunchedEffect(sing, lyric == null, allowFold) { if (!allowFold || !sing || lyric == null) folded = false }
@@ -263,7 +397,10 @@ fun Player(n: Now, onClose: () -> Unit) {
                                     else -> "sleep"
                                 }
                                 Word(said, pixel(TOP, if (sleepAt != 0L || sleepUp) Ink.ink else SAID), touch = 10.dp) {
-                                    if (sleepAt != 0L) Sleep.set(null) else sleepUp = !sleepUp
+                                    if (sleepAt != 0L) Sleep.set(null) else {
+                                        sleepUp = !sleepUp
+                                        if (sleepUp) pitchUp = false
+                                    }
                                 }
                             },
                             modifier = Modifier.fillMaxWidth().padding(
@@ -354,7 +491,15 @@ fun Player(n: Now, onClose: () -> Unit) {
                                 }
                                 Spacer(Modifier.height(if (tabletPortrait) 10.dp else 6.dp))
                                 Box(Modifier.widthIn(max = colMax).fillMaxWidth()) {
-                                    if (sleepUp) {
+                                    if (pitchUp && n.song.kind != "station") {
+                                        PitchSpeedBar(
+                                            speed = n.speed,
+                                            accent = accent,
+                                            onChange = Sound::setSpeed,
+                                            onReset = { Sound.setSpeed(1f); pitchUp = false },
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 24.dp else 16.dp),
+                                        )
+                                    } else if (sleepUp) {
                                         Fit(least = 12f / 16) {
                                             Row(Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 24.dp else 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                                                 listOf(15 to "15m", 30 to "30m", 45 to "45m", 60 to "60m", 0 to "end of song").forEach { (mins, word) ->
@@ -369,6 +514,13 @@ fun Player(n: Now, onClose: () -> Unit) {
                                                 val none = sing && lines?.isEmpty() == true
                                                 Word(if (none) "no lyrics" else "lyrics", pixel(16.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
                                                 if (sing && !none) Word("roman", pixel(16.sp, if (romanOn) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggleRoman() }
+                                                if (n.song.kind != "station") {
+                                                    val spdOn = kotlin.math.abs(n.speed - 1f) > 0.005f
+                                                    Word(if (spdOn) fmtSpeed(n.speed) else "pitch", pixel(16.sp, if (spdOn) Ink.ink else OFF), touch = 10.dp) {
+                                                        pitchUp = true
+                                                        sleepUp = false
+                                                    }
+                                                }
                                                 Word("stop", pixel(16.sp, if (n.playing) SAID else OFF), touch = 10.dp) { Sound.stop(); onClose() }
                                             }
                                         }
@@ -550,16 +702,36 @@ private fun WidePlayer(
                     }
 
                     Spacer(Modifier.height(18.dp))
-                    // controls + automix mode toggle
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                    // controls + automix mode toggle + sync-pitch toggle (iPad landscape)
+                    var pitchOpen by remember { mutableStateOf(false) }
+                    val speedChanged = kotlin.math.abs(n.speed - 1f) > 0.005f
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                         Pixel(SHUFFLE, if (n.shuffle) "shuffle, on" else "shuffle, off", if (n.shuffle) Ink.ink else OFF) { Sound.shuffle() }
                         Pixel(BACK, "back", Ink.ink, cell = 3.dp) { onDir(-1); Sound.previous() }
                         Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
                         Pixel(NEXT, "next", Ink.ink, cell = 3.dp) { onDir(1); Sound.next() }
                         Pixel(if (n.repeat == Now.REPEAT_ONE) REPEAT_ONE else REPEAT, "repeat", if (n.repeat != Now.REPEAT_OFF) Ink.ink else OFF) { Sound.repeat() }
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.width(4.dp))
                         val mixLabel = when (mixMode) { Automix.AUTOMIX -> "AUTOMIX"; Automix.CROSSFADE -> "XFADE"; else -> "MIX OFF" }
                         Word(mixLabel, pixel(13.sp, if (mixMode != Automix.OFF) Ink.ink else OFF), touch = 6.dp) { Automix.cycleMode() }
+                        if (n.song.kind != "station") {
+                            Word(
+                                if (speedChanged) fmtSpeed(n.speed).uppercase() else "PITCH",
+                                pixel(13.sp, if (pitchOpen || speedChanged) Ink.ink else OFF),
+                                touch = 6.dp,
+                            ) { pitchOpen = !pitchOpen }
+                        }
+                    }
+
+                    if (n.song.kind != "station" && (pitchOpen || speedChanged)) {
+                        Spacer(Modifier.height(10.dp))
+                        PitchSpeedBar(
+                            speed = n.speed,
+                            accent = accent,
+                            onChange = Sound::setSpeed,
+                            onReset = { Sound.setSpeed(1f); pitchOpen = false },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
 
                     // second scrubber line under controls (with times at ends + AutoMix tick & dotted tail)
@@ -624,9 +796,10 @@ private fun WideQueuePanel(queue: List<Song>, activeIndex: Int, radio: Boolean) 
         Word(
             if (radio) "KEEP PLAYING SIMILAR" else "STOPS AT END",
             pixel(12.sp, if (radio) Ink.ink else Ink.mid),
-            Modifier.padding(bottom = 8.dp),
+            Modifier.padding(bottom = 6.dp),
             touch = 4.dp,
         ) { Sound.radio(!radio) }
+        MoodBar(queue.getOrNull(activeIndex), Modifier.fillMaxWidth().padding(bottom = 10.dp))
         LazyColumn(state = list, modifier = Modifier.fillMaxSize().feather(list), contentPadding = PaddingValues(bottom = 12.dp)) {
             itemsIndexed(queue) { i, s ->
                 val on = i == activeIndex
@@ -1670,9 +1843,10 @@ fun NowPanel(n: Now, onClose: () -> Unit, onOpenPlayer: () -> Unit) {
                     Word(
                         if (radio) "KEEP PLAYING SIMILAR" else "STOPS AT END",
                         pixel(11.sp, if (radio) Ink.ink else Ink.mid),
-                        Modifier.padding(bottom = 6.dp),
+                        Modifier.padding(bottom = 4.dp),
                         touch = 4.dp,
                     ) { Sound.radio(!radio) }
+                    MoodBar(n.song, Modifier.fillMaxWidth().padding(bottom = 6.dp))
                     LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth().feather(list)) {
                         itemsIndexed(queue) { i, s ->
                             val on = i == n.index

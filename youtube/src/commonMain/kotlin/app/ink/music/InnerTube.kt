@@ -167,14 +167,36 @@ class InnerTube(
         }
     }.getOrDefault(emptyList())
 
+    /** A mood/style chip returned inside YouTube Music's Up Next queue header (`subHeaderChipCloud`). */
+    data class QueueChip(val label: String, val playlistId: String = "", val params: String = "", val continuation: String = "")
+    data class QueueResult(val tracks: List<Track>, val chips: List<QueueChip>)
+
     /**
      * A mix's songs as its player queue (a mix may have no page of its own to browse); with [videoId], the radio
      * from that song ("RDAMVM<id>"), as you if signed in (YouTube builds it from what you listen to). Not `audioOnly`:
      * each song's music video where it has one (TUNER's up next).
      */
-    fun queue(playlistId: String, max: Int = 50, videoId: String? = null, audioOnly: Boolean = true): List<Track> = runCatching {
-        val body = JSONObject().put("playlistId", playlistId).put("isAudioOnly", audioOnly).apply { videoId?.let { put("videoId", it) } }
-        all(post("next", body), "playlistPanelVideoRenderer").mapNotNull { r ->
+    fun queue(playlistId: String, max: Int = 50, videoId: String? = null, audioOnly: Boolean = true, params: String? = null): List<Track> =
+        queueWithChips(playlistId, max, videoId, audioOnly, params).tracks
+
+    fun queueWithChips(
+        playlistId: String,
+        max: Int = 50,
+        videoId: String? = null,
+        audioOnly: Boolean = true,
+        params: String? = null,
+        continuation: String? = null,
+    ): QueueResult = runCatching {
+        val body = if (!continuation.isNullOrBlank()) {
+            JSONObject().put("continuation", continuation).put("isAudioOnly", audioOnly)
+        } else {
+            JSONObject().put("playlistId", playlistId).put("isAudioOnly", audioOnly).apply {
+                videoId?.let { put("videoId", it) }
+                params?.takeIf { it.isNotEmpty() }?.let { put("params", it) }
+            }
+        }
+        val res = post("next", body)
+        val tracks = all(res, "playlistPanelVideoRenderer").mapNotNull { r ->
             val id = r.optString("videoId").ifEmpty { return@mapNotNull null }
             val by = runs(r.optJSONObject("longBylineText"))
             val artists = by.filter { kind(pageType(browse(it))) == Kind.ARTIST }.map { it.optString("text") }
@@ -184,7 +206,18 @@ class InnerTube(
                 text(r.optJSONObject("lengthText")).let { if (TIME.matches(it)) seconds(it) else 0 }, art(r.optJSONObject("thumbnail")),
                 isExplicit = explicitBadge(r))
         }.distinctBy { it.videoId }.take(max)
-    }.getOrDefault(emptyList())
+        val chips = all(res, "chipCloudChipRenderer").mapNotNull { c ->
+            val label = text(c.optJSONObject("text")).ifEmpty { return@mapNotNull null }
+            val watch = c.optJSONObject("navigationEndpoint")?.optJSONObject("watchEndpoint")
+                ?: all(c.optJSONObject("onTap"), "watchEndpoint").firstOrNull()
+            val cont = all(c, "continuationCommand").firstOrNull()?.optString("token").orEmpty()
+            val pid = watch?.optString("playlistId").orEmpty()
+            val p = watch?.optString("params").orEmpty()
+            if (pid.isEmpty() && p.isEmpty() && cont.isEmpty()) return@mapNotNull null
+            QueueChip(label = label, playlistId = pid, params = p, continuation = cont)
+        }.distinctBy { it.label }
+        QueueResult(tracks, chips)
+    }.getOrDefault(QueueResult(emptyList(), emptyList()))
 
     /** An artist's records with their subtitles ("Single • 2026"), newest first as the page has them. */
     fun records(browseId: String): List<Item> =

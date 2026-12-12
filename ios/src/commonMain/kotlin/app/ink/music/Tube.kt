@@ -590,19 +590,69 @@ object Tube {
     private val guard = Guard()
 
     private val moodChipCache = HashMap<String, List<InnerTube.QueueChip>>()
-    private val artistGraphCache = HashMap<String, Pair<List<String>, List<InnerTube.Track>>>()
+    private val artistGraphCache = HashMap<String, ArtistGraphSnapshot>()
+    private val seedStyleCache = HashMap<String, List<String>>()
     private val moodCatalogCache = ArrayList<InnerTube.Mood>()
     private val moodPlaylistTracksCache = HashMap<String, List<InnerTube.Track>>()
     private val DISCOVER_KEYWORDS = listOf("discover", "explore", "new", "fresh", "探索", "發現", "新歌", "新發現")
 
-    enum class UpMood(val id: String, val label: String, val keywords: List<String>, val queryHint: String) {
-        ALL("all", "all", listOf("all", "similar", "familiar", "全部", "所有"), ""),
-        SLEEP("sleep", "sleep", listOf("sleep", "calm", "mellow", "acoustic", "舒眠", "睡眠", "平靜"), "sleep calm acoustic"),
-        CHILL("chill", "chill", listOf("chill", "relax", "downbeat", "lofi", "放鬆", "慵懶", "輕鬆"), "chill relax"),
-        EXCITED("excited", "excited", listOf("energize", "workout", "upbeat", "hype", "pump", "興奮", "活力", "運動", "熱血"), "energize upbeat"),
-        SAD("sad", "sad", listOf("sad", "melancholy", "heartbreak", "blue", "難過", "傷感", "抒情", "悲傷"), "sad ballad"),
-        FOCUS("focus", "focus", listOf("focus", "study", "deep", "instrumental", "專注", "集中"), "focus instrumental"),
-        PARTY("party", "party", listOf("party", "dance", "feel good", "happy", "club", "派對", "舞曲", "開心"), "party dance feel good"),
+    private data class ArtistGraphSnapshot(
+        val similarNames: List<String>,
+        val tracks: List<InnerTube.Track>,
+        val featuredPlaylists: List<InnerTube.Item>,
+        val about: String,
+    )
+
+    enum class UpMood(
+        val id: String,
+        val label: String,
+        val keywords: List<String>,
+        val queryHint: String,
+        val songHint: String,
+    ) {
+        ALL("all", "all", listOf("all", "similar", "familiar", "全部", "所有"), "", ""),
+        SLEEP(
+            "sleep",
+            "sleep",
+            listOf("sleep", "calm", "mellow", "acoustic", "peaceful", "lullaby", "soft", "ambient", "舒眠", "睡眠", "平靜", "柔和"),
+            "sleep calm acoustic",
+            "acoustic slow",
+        ),
+        CHILL(
+            "chill",
+            "chill",
+            listOf("chill", "relax", "downbeat", "downtempo", "lofi", "lo-fi", "laid back", "mellow", "放鬆", "慵懶", "輕鬆", "舒緩"),
+            "chill relax mellow",
+            "chill acoustic",
+        ),
+        EXCITED(
+            "excited",
+            "excited",
+            listOf("energize", "workout", "upbeat", "hype", "pump", "boost", "energy", "feel good", "興奮", "活力", "運動", "熱血", "提神"),
+            "upbeat energize workout",
+            "upbeat remix",
+        ),
+        SAD(
+            "sad",
+            "sad",
+            listOf("sad", "melancholy", "heartbreak", "blue", "cry", "emotional", "broken", "難過", "傷感", "抒情", "悲傷", "心碎"),
+            "sad heartbreak ballad",
+            "ballad sad",
+        ),
+        FOCUS(
+            "focus",
+            "focus",
+            listOf("focus", "study", "deep", "instrumental", "concentration", "ambient", "專注", "集中", "讀書", "純音樂"),
+            "focus study instrumental",
+            "instrumental",
+        ),
+        PARTY(
+            "party",
+            "party",
+            listOf("party", "dance", "feel good", "happy", "club", "groove", "night out", "派對", "舞曲", "開心", "歡樂"),
+            "party dance club",
+            "dance remix",
+        ),
     }
 
     private data class ScriptProfile(
@@ -739,49 +789,97 @@ object Tube {
     }
 
     /**
-     * Discovers fresh, unheard tracks in [seed]'s style neighborhood by walking similar artists (`artist.like`)
-     * and featured playlists (`artist.featured`) on YouTube Music, cached per lead artist for fast mood switching.
+     * Discovers fresh, unheard tracks in [seed]'s style neighborhood by walking YouTube similar artists (`artist.like`),
+     * featured playlists (`artist.featured`), ListenBrainz session similarity, and Deezer artist radio, cached per lead artist.
      */
-    private fun discoverSimilarArtistTracks(seed: Song, artistLead: String): Pair<Set<String>, List<InnerTube.Track>> {
-        if (artistLead.isBlank()) return emptySet<String>() to emptyList()
+    private fun discoverSimilarArtistTracks(seed: Song, artistLead: String): ArtistGraphSnapshot {
+        if (artistLead.isBlank()) return ArtistGraphSnapshot(emptyList(), emptyList(), emptyList(), "")
         val cacheKey = Search.fold(cleanYtArtist(artistLead))
-        guard.run { artistGraphCache[cacheKey] }?.let { (names, tracks) ->
-            return names.toHashSet() to tracks
-        }
+        guard.run { artistGraphCache[cacheKey] }?.let { return it }
+
+        if (Similar.dir == null) Similar.dir = Here.dir
+
         val artistId = api.searchItems(artistLead, InnerTube.Kind.ARTIST, 3)
             .firstOrNull { Search.fold(it.title) == cacheKey || cacheKey in Search.fold(it.title) }?.id
             ?: api.artistByRecord(seed.title, artistLead)
-            ?: return emptySet<String>() to emptyList()
+        val artistPage = artistId?.let { runCatching { api.artist(it) }.getOrNull() }
 
-        val artistPage = runCatching { api.artist(artistId) }.getOrNull() ?: return emptySet<String>() to emptyList()
         val collected = ArrayList<InnerTube.Track>()
         val simNames = ArrayList<String>()
+        val seenArtistFold = HashSet<String>().apply { if (cacheKey.isNotEmpty()) add(cacheKey) }
 
-        // 1) Similar artists ("Fans might also like"): top tracks from up to 4 script-matching artists
-        val similarArtists = artistPage.like
+        // 1) YouTube Music "Fans might also like"
+        val ytSimilar = artistPage?.like.orEmpty()
             .filter { sim -> matchesScript(seed, Song(sim.id, sim.title, sim.title, "", "", null, 0, 0, 1, kind = "youtube")) }
             .take(4)
-        for (sim in similarArtists) {
+        for (sim in ytSimilar) {
+            val fold = Search.fold(cleanYtArtist(sim.title))
+            if (fold.isNotEmpty()) seenArtistFold += fold
             simNames += sim.title
             runCatching { api.artist(sim.id) }.getOrNull()?.let { sp ->
                 collected += sp.top.take(8)
             }
         }
 
-        // 2) Playlists featuring the seed artist (curated vibe/genre mixes containing new artists)
-        for (pl in artistPage.featured.take(2)) {
+        // 2) ListenBrainz 20-year listener-session similar artists (adds kin YouTube missed)
+        val lbSimilar = runCatching { Similar.listenBrainzArtists(artistLead, 6) }.getOrDefault(emptyList())
+        var extraLb = 0
+        for ((name, _) in lbSimilar) {
+            val fold = Search.fold(cleanYtArtist(name))
+            if (fold.isEmpty() || !seenArtistFold.add(fold)) continue
+            if (!matchesScript(seed, Song(name, name, name, "", "", null, 0, 0, 1, kind = "youtube"))) continue
+            simNames += name
+            if (extraLb < 2) {
+                val aid = api.searchItems(name, InnerTube.Kind.ARTIST, 2)
+                    .firstOrNull { Search.fold(cleanYtArtist(it.title)) == fold || fold in Search.fold(cleanYtArtist(it.title)) }?.id
+                if (aid != null) {
+                    runCatching { api.artist(aid) }.getOrNull()?.let { sp ->
+                        collected += sp.top.take(6)
+                        extraLb++
+                    }
+                }
+            }
+        }
+
+        // 3) Deezer artist radio (cross-platform style kin)
+        val deezer = runCatching { Similar.deezerRadio(artistLead, 12) }.getOrDefault(emptyList())
+        var resolvedDeezer = 0
+        for (dt in deezer) {
+            val afold = Search.fold(cleanYtArtist(dt.artist))
+            if (afold.isNotEmpty() && afold !in seenArtistFold &&
+                matchesScript(seed, Song(dt.artist, dt.title, dt.artist, "", "", null, 0, 0, 1, kind = "youtube"))
+            ) {
+                if (seenArtistFold.add(afold)) simNames += dt.artist
+                if (resolvedDeezer < 3) {
+                    val hit = api.searchSongs("${dt.artist} ${dt.title}", 1).firstOrNull()
+                    if (hit != null && matchesScript(seed, song(hit))) {
+                        collected += hit
+                        resolvedDeezer++
+                    }
+                }
+            }
+        }
+
+        // 4) Playlists featuring the seed artist (curated vibe/genre mixes containing new artists)
+        val featured = artistPage?.featured.orEmpty()
+        for (pl in featured.take(2)) {
             val pid = pl.id.removePrefix("VL")
             if (pid.isNotEmpty()) {
                 runCatching { api.tracks(pid, 16) }.getOrNull()?.let { collected += it }
             }
         }
 
-        val deduped = collected.distinctBy { it.videoId }
+        val snap = ArtistGraphSnapshot(
+            similarNames = simNames.distinct(),
+            tracks = collected.distinctBy { it.videoId },
+            featuredPlaylists = featured,
+            about = artistPage?.about.orEmpty(),
+        )
         guard.run {
             if (artistGraphCache.size > 40) artistGraphCache.clear()
-            artistGraphCache[cacheKey] = simNames to deduped
+            artistGraphCache[cacheKey] = snap
         }
-        return simNames.toHashSet() to deduped
+        return snap
     }
 
     private fun scriptLangTag(seed: Song): String {
@@ -795,14 +893,147 @@ object Tube {
         }
     }
 
-    private fun fetchMoodOfficialTracks(seed: Song, mood: UpMood): List<InnerTube.Track> {
+    private val STYLE_KEYWORDS = listOf(
+        "k-pop", "kpop", "j-pop", "jpop", "city pop", "mandopop", "cantopop",
+        "r&b", "soul", "neo-soul", "hip hop", "hip-hop", "rap", "trap",
+        "indie", "alternative", "dream pop", "shoegaze", "bedroom pop", "lo-fi", "lofi",
+        "synthpop", "synthwave", "electronic", "edm", "house", "techno", "dance",
+        "rock", "punk", "metal", "folk", "acoustic", "jazz", "bossa nova", "ambient", "classical", "country", "latin",
+    )
+
+    private fun normalizeStyleTag(raw: String): String {
+        val l = raw.lowercase().trim()
+        return when {
+            l.isEmpty() -> ""
+            "k-pop" in l || "kpop" in l -> "k-pop"
+            "j-pop" in l || "jpop" in l -> "j-pop"
+            "mandopop" in l -> "mandopop"
+            "cantopop" in l -> "cantopop"
+            "r&b" in l || "rnb" in l || "soul" in l -> "r&b"
+            "hip-hop" in l || "hip hop" in l || "rap" in l -> "hip hop"
+            "singer/songwriter" in l || "folk" in l || "acoustic" in l -> "acoustic indie"
+            "alternative" in l || "indie" in l -> "indie"
+            "electronic" in l || "house" in l || "techno" in l -> "electronic"
+            "dance" in l -> "dance pop"
+            "rock" in l -> "rock"
+            "jazz" in l -> "jazz"
+            "pop" in l -> "pop"
+            else -> l
+        }
+    }
+
+    /**
+     * Detects the seed's musical style/genre tags using cached iTunes genre metadata + YouTube artist bio &
+     * featured playlist titles + script language tags.
+     */
+    private fun detectSeedStyle(seed: Song, artistLead: String, snap: ArtistGraphSnapshot): List<String> {
+        val cacheKey = Search.fold(cleanYtArtist(artistLead)).ifEmpty { seed.id }
+        guard.run { seedStyleCache[cacheKey] }?.let { return it }
+
+        val tags = ArrayList<String>()
+        val q = listOf(artistLead, cleanYtTitle(seed.title)).filter { it.isNotBlank() }.joinToString(" ")
+        if (q.isNotBlank()) {
+            runCatching {
+                val r = http("https://itunes.apple.com/search?term=${urlEncode(q)}&entity=song&limit=3", connectMs = 3_000, readMs = 4_000)
+                if (r.code == 200) {
+                    val results = JSONObject(r.text).optJSONArray("results")
+                    if (results != null) {
+                        for (i in 0 until results.length()) {
+                            val genre = results.optJSONObject(i)?.optString("primaryGenreName").orEmpty()
+                            val norm = normalizeStyleTag(genre)
+                            if (norm.isNotEmpty() && norm !in tags && norm != "music") tags += norm
+                        }
+                    }
+                }
+            }
+        }
+        val textBlob = (snap.about + " " + snap.featuredPlaylists.joinToString(" ") { it.title }).lowercase()
+        for (kw in STYLE_KEYWORDS) {
+            if (kw in textBlob) {
+                val norm = normalizeStyleTag(kw)
+                if (norm.isNotEmpty() && norm !in tags) tags += norm
+            }
+        }
+        val lang = scriptLangTag(seed)
+        if (lang.isNotEmpty() && lang !in tags) tags += lang
+
+        val result = tags.distinct().take(3)
+        guard.run {
+            if (seedStyleCache.size > 60) seedStyleCache.clear()
+            seedStyleCache[cacheKey] = result
+        }
+        return result
+    }
+
+    private fun playlistFitsMood(mood: UpMood, title: String): Boolean {
+        val l = title.lowercase()
+        val calmConflict = listOf("party", "workout", "gym", "club", "rave", "edm", "hype", "pump", "running", "cardio", "hardstyle", "metal")
+        val hypeConflict = listOf("sleep", "lullaby", "white noise", "brown noise", "rain sound", "asmr", "meditation", "study", "classical sleep", "ambient sleep")
+        return when (mood) {
+            UpMood.SLEEP -> calmConflict.none { it in l } && "rock" !in l
+            UpMood.CHILL, UpMood.SAD, UpMood.FOCUS -> calmConflict.none { it in l }
+            UpMood.EXCITED, UpMood.PARTY -> hypeConflict.none { it in l }
+            UpMood.ALL -> true
+        }
+    }
+
+    private fun isNoiseOrLoopTrack(mood: UpMood, title: String, seconds: Int): Boolean {
+        if (seconds > 660) return true
+        val l = title.lowercase()
+        val alwaysNoise = listOf("8d audio", "1 hour", "2 hours", "10 hours", "white noise", "brown noise", "pink noise", "karaoke", "ringtone", "asmr", "rain sounds")
+        if (alwaysNoise.any { it in l }) return true
+        if (mood !in setOf(UpMood.EXCITED, UpMood.PARTY) && ("sped up" in l || "nightcore" in l)) return true
+        if (mood !in setOf(UpMood.SLEEP, UpMood.CHILL, UpMood.SAD) && "slowed" in l) return true
+        return false
+    }
+
+    private fun fetchMoodOfficialTracks(
+        seed: Song,
+        mood: UpMood,
+        styleTags: List<String>,
+        featuredPlaylists: List<InnerTube.Item>,
+    ): List<InnerTube.Track> {
         val langTag = scriptLangTag(seed)
-        val cacheKey = "${mood.id}|$langTag"
-        guard.run { moodPlaylistTracksCache[cacheKey] }?.let { return it }
+        val primaryStyle = styleTags.firstOrNull { it != langTag }.orEmpty()
+        val cacheKey = "${mood.id}|$langTag|$primaryStyle"
 
         val collected = ArrayList<InnerTube.Track>()
-        // 1) Try YouTube Music's official Moods & Genres catalog first (cached once)
-        if (langTag.isEmpty()) {
+        // 1) First check playlists featuring this seed artist whose title directly matches the requested mood
+        for (pl in featuredPlaylists) {
+            val l = pl.title.lowercase()
+            if (mood.keywords.any { kw -> kw in l } && playlistFitsMood(mood, pl.title)) {
+                val pid = pl.id.removePrefix("VL")
+                if (pid.isNotEmpty()) {
+                    runCatching { api.tracks(pid, 18) }.getOrNull()?.let { collected += it }
+                }
+            }
+        }
+
+        val cachedStyleTracks = guard.run { moodPlaylistTracksCache[cacheKey] }
+        if (cachedStyleTracks != null) {
+            return (collected + cachedStyleTracks).distinctBy { it.videoId }
+        }
+
+        val stylePlaylistTracks = ArrayList<InnerTube.Track>()
+        // 2) Style + Mood curated playlists (e.g., "pop sleep calm acoustic", "r&b chill relax mellow")
+        if (primaryStyle.isNotEmpty() || langTag.isNotEmpty()) {
+            val styledQuery = listOf(langTag, primaryStyle, mood.queryHint).filter { it.isNotEmpty() }.joinToString(" ")
+            val playlists = runCatching { api.searchItems(styledQuery, InnerTube.Kind.PLAYLIST, 5) }.getOrDefault(emptyList())
+                .filter { playlistFitsMood(mood, it.title) }
+                .sortedByDescending { pl ->
+                    val l = pl.title.lowercase()
+                    mood.keywords.count { it in l } * 2 + if (primaryStyle.isNotEmpty() && primaryStyle in l) 1 else 0
+                }
+            for (pl in playlists.take(2)) {
+                val pid = pl.id.removePrefix("VL")
+                if (pid.isNotEmpty()) {
+                    runCatching { api.tracks(pid, 20) }.getOrNull()?.let { stylePlaylistTracks += it }
+                }
+            }
+        }
+
+        // 3) YouTube Music's official Moods & Genres catalog (for general/English mood curation)
+        if (langTag.isEmpty() && stylePlaylistTracks.size < 18) {
             val catalog = guard.run { moodCatalogCache.toList() }.ifEmpty {
                 runCatching { api.moods() }.getOrDefault(emptyList()).also { list ->
                     if (list.isNotEmpty()) guard.run { moodCatalogCache.clear(); moodCatalogCache.addAll(list) }
@@ -815,61 +1046,122 @@ object Tube {
             if (matchedCatalog != null) {
                 val playlists = runCatching { api.mood(matchedCatalog.params) }.getOrDefault(emptyList())
                     .flatMap { it.items }
-                    .filter { it.kind == InnerTube.Kind.PLAYLIST }
+                    .filter { it.kind == InnerTube.Kind.PLAYLIST && playlistFitsMood(mood, it.title) }
                     .take(2)
                 for (pl in playlists) {
                     val pid = pl.id.removePrefix("VL")
                     if (pid.isNotEmpty()) {
-                        runCatching { api.tracks(pid, 20) }.getOrNull()?.let { collected += it }
+                        runCatching { api.tracks(pid, 18) }.getOrNull()?.let { stylePlaylistTracks += it }
                     }
                 }
             }
         }
-        // 2) Also search mood-curated playlists (script/language-aware) so every mood has rich distinct tracks
-        if (collected.size < 16) {
+
+        // 4) Language-aware mood playlist fallback if still under-filled
+        if (stylePlaylistTracks.size < 14) {
             val q = "$langTag ${mood.queryHint}".trim()
-            val playlists = runCatching { api.searchItems(q, InnerTube.Kind.PLAYLIST, 3) }.getOrDefault(emptyList())
+            val playlists = runCatching { api.searchItems(q, InnerTube.Kind.PLAYLIST, 4) }.getOrDefault(emptyList())
+                .filter { playlistFitsMood(mood, it.title) }
             for (pl in playlists.take(2)) {
                 val pid = pl.id.removePrefix("VL")
                 if (pid.isNotEmpty()) {
-                    runCatching { api.tracks(pid, 18) }.getOrNull()?.let { collected += it }
+                    runCatching { api.tracks(pid, 18) }.getOrNull()?.let { stylePlaylistTracks += it }
                 }
             }
         }
-        val deduped = collected.distinctBy { it.videoId }
-        if (deduped.isNotEmpty()) {
+
+        val dedupedStyle = stylePlaylistTracks.distinctBy { it.videoId }
+        if (dedupedStyle.isNotEmpty()) {
             guard.run {
-                if (moodPlaylistTracksCache.size > 24) moodPlaylistTracksCache.clear()
-                moodPlaylistTracksCache[cacheKey] = deduped
+                if (moodPlaylistTracksCache.size > 36) moodPlaylistTracksCache.clear()
+                moodPlaylistTracksCache[cacheKey] = dedupedStyle
             }
         }
-        return deduped
+        return (collected + dedupedStyle).distinctBy { it.videoId }
     }
 
-    private fun moodTitleScore(mood: UpMood, title: String): Int {
+    private fun moodTitleScore(mood: UpMood, title: String, artist: String = ""): Int {
         val l = title.lowercase()
-        val calmWords = listOf("acoustic", "piano", "lofi", "lo-fi", "ambient", "sleep", "slow", "ballad", "unplugged", "soft", "instrumental", "rain")
-        val hypeWords = listOf("remix", "club", "dance", "party", "workout", "hype", "sped up", "hyper", "bass", "dj")
+        val al = artist.lowercase()
+        val calmWords = listOf(
+            "acoustic", "piano", "lofi", "lo-fi", "ambient", "sleep", "slow", "ballad",
+            "unplugged", "soft", "instrumental", "rain", "lullaby", "stripped", "night", "moon", "dream",
+        )
+        val hypeWords = listOf(
+            "remix", "club", "dance", "party", "workout", "hype", "sped up", "hyper",
+            "bass", "dj", "rave", "bounce", "festival", "turn up", "disco", "funk",
+        )
+        val sadWords = listOf("sad", "cry", "tears", "heartbreak", "lonely", "goodbye", "broken", "hurt", "miss you", "memories", "blue", "ballad")
+        val edmArtists = listOf("alan walker", "david guetta", "tiesto", "tiësto", "calvin harris", "marshmello", "skrillex", "martin garrix", "diplo", "steve aoki", "zedd", "chainsmokers")
         return when (mood) {
-            UpMood.SLEEP, UpMood.CHILL, UpMood.SAD, UpMood.FOCUS -> {
-                val pos = if (calmWords.any { it in l }) 90 else 0
-                val neg = if (hypeWords.any { it in l }) -140 else 0
+            UpMood.SLEEP -> {
+                val pos = if (calmWords.any { it in l }) 160 else 0
+                val neg = (if (hypeWords.any { it in l }) -300 else 0) + (if (edmArtists.any { it in al }) -320 else 0)
+                pos + neg
+            }
+            UpMood.CHILL -> {
+                val pos = if (calmWords.any { it in l } || "chill" in l || "vibe" in l) 140 else 0
+                val neg = if (hypeWords.any { it in l }) -200 else 0
+                pos + neg
+            }
+            UpMood.SAD -> {
+                val pos = if (sadWords.any { it in l } || "acoustic" in l || "piano" in l) 160 else 0
+                val neg = (if (hypeWords.any { it in l }) -240 else 0) + (if (edmArtists.any { it in al }) -200 else 0)
+                pos + neg
+            }
+            UpMood.FOCUS -> {
+                val pos = if ("instrumental" in l || "piano" in l || "ambient" in l || "lo-fi" in l || "lofi" in l || "study" in l || "acoustic" in l) 200 else 0
+                val neg = (if (hypeWords.any { it in l } || "live" in l || "karaoke" in l) -260 else 0) + (if (edmArtists.any { it in al }) -220 else 0)
                 pos + neg
             }
             UpMood.EXCITED, UpMood.PARTY -> {
-                val pos = if (hypeWords.any { it in l }) 90 else 0
-                val neg = if (calmWords.any { it in l }) -140 else 0
+                val pos = if (hypeWords.any { it in l }) 150 else 0
+                val neg = if (calmWords.any { it in l } || sadWords.any { it in l }) -240 else 0
                 pos + neg
             }
             UpMood.ALL -> 0
         }
     }
 
+    private fun moodVibeScore(mood: UpMood, track: InnerTube.Track, song: Song): Int {
+        var s = moodTitleScore(mood, track.title, song.artist)
+        val ends = Automix.endsOf(song.id)
+        val bpm = ends?.head?.takeIf { it.sure >= Beat.SURE }?.bpm
+            ?: ends?.tail?.takeIf { it.sure >= Beat.SURE }?.bpm
+        if (bpm != null && bpm > 0.0) {
+            s += when (mood) {
+                UpMood.SLEEP -> when {
+                    bpm > 118.0 -> -320
+                    bpm in 40.0..98.0 -> 160
+                    else -> 0
+                }
+                UpMood.CHILL -> when {
+                    bpm > 128.0 -> -200
+                    bpm in 55.0..108.0 -> 110
+                    else -> 0
+                }
+                UpMood.SAD -> when {
+                    bpm > 125.0 -> -180
+                    bpm in 50.0..105.0 -> 100
+                    else -> 0
+                }
+                UpMood.FOCUS -> if (bpm > 132.0) -160 else 0
+                UpMood.EXCITED, UpMood.PARTY -> when {
+                    bpm in 1.0..92.0 -> -240
+                    bpm >= 112.0 -> 140
+                    else -> 0
+                }
+                UpMood.ALL -> 0
+            }
+        }
+        return s
+    }
+
     /**
      * Fetches YouTube Music's related Up Next queue for [seed] filtered by [mood], anchored to [seed]'s style
-     * neighborhood (`RDAMVM`) + YouTube `Discover` chip + similar-artist graph (for `ALL`), or mood-matched
-     * chips/searches/official mood playlists (for specific moods), keeping same-script coherence and prioritizing
-     * fresh, unheard tracks while soft-demoting liked & overplayed songs to the bottom.
+     * neighborhood (`RDAMVM` + `Discover` + YouTube/ListenBrainz/Deezer similar artists + iTunes/YouTube genre
+     * detection) for `ALL`, or style-matched mood chips/featured playlists/curated playlists/BPM-aware scoring
+     * for specific moods, keeping same-script coherence and prioritizing fresh unheard tracks.
      */
     fun moodQueue(seed: Song, mood: UpMood, max: Int = 35): List<Song> {
         val vid = if (seed.kind == "youtube") seed.id
@@ -899,8 +1191,9 @@ object Tube {
         val discoverTracks = if (discoverChip != null) fetchChipTracks(discoverChip, vid, max) else emptyList()
         val discoverIds = discoverTracks.mapTo(HashSet()) { it.videoId }
 
-        val moodChipTracks = if (matchedChip != null) fetchChipTracks(matchedChip, vid, max) else emptyList()
-        val moodChipIds = moodChipTracks.mapTo(HashSet()) { it.videoId }
+        val moodChipTracks = ArrayList<InnerTube.Track>()
+        if (matchedChip != null) moodChipTracks += fetchChipTracks(matchedChip, vid, max)
+        val moodChipIds = HashSet<String>(moodChipTracks.map { it.videoId })
         val moodSourceIds = HashSet<String>(moodChipIds)
 
         val artistLead = seed.artist.split(',', '&', '、').firstOrNull().orEmpty().trim()
@@ -916,51 +1209,83 @@ object Tube {
         val graphIds = HashSet<String>()
         val similarArtistTokens = HashSet<String>()
         val similarArtistNames = ArrayList<String>()
+        var artistSnap = ArtistGraphSnapshot(emptyList(), emptyList(), emptyList(), "")
+
         if (mood == UpMood.ALL) {
             val freshInitialCount = (discoverTracks + baseTracks).distinctBy { it.videoId }.count { t ->
                 val s = song(t)
                 s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) && fam.isFresh(s)
             }
-            if (freshInitialCount < 18) {
-                val (simNames, discovered) = discoverSimilarArtistTracks(seed, artistLead)
-                simNames.forEach {
+            if (freshInitialCount < 18 && artistLead.isNotEmpty()) {
+                artistSnap = discoverSimilarArtistTracks(seed, artistLead)
+                artistSnap.similarNames.forEach {
                     similarArtistNames += it
                     similarArtistTokens += artistTokens(it)
                 }
-                graphTracks += discovered
-                discovered.forEach { graphIds += it.videoId }
+                graphTracks += artistSnap.tracks
+                artistSnap.tracks.forEach { graphIds += it.videoId }
             }
         }
 
         val extraMoodTracks = ArrayList<InnerTube.Track>()
         val curatedMoodIds = HashSet<String>()
+        val verifiedSearchIds = HashSet<String>()
         if (mood != UpMood.ALL && freshMoodChipCount < 16) {
-            if (similarArtistNames.isEmpty() && artistLead.isNotEmpty()) {
-                val (simNames, discovered) = discoverSimilarArtistTracks(seed, artistLead)
-                simNames.forEach {
+            if (artistLead.isNotEmpty()) {
+                artistSnap = discoverSimilarArtistTracks(seed, artistLead)
+                artistSnap.similarNames.forEach {
                     similarArtistNames += it
                     similarArtistTokens += artistTokens(it)
                 }
-                graphTracks += discovered
-                discovered.forEach { graphIds += it.videoId }
+                graphTracks += artistSnap.tracks
+                artistSnap.tracks.forEach { graphIds += it.videoId }
             }
-            val hits = if (artistLead.isNotEmpty()) api.searchSongs("$artistLead ${mood.queryHint}".trim(), 8) else emptyList()
-            val simLead = similarArtistNames.firstOrNull { Search.fold(cleanYtArtist(it)) != leadFold }
-            val simHits = if (!simLead.isNullOrEmpty()) api.searchSongs("$simLead ${mood.queryHint}".trim(), 8) else emptyList()
-            val officialMoodTracks = fetchMoodOfficialTracks(seed, mood)
-            val searchHits = (hits + simHits).distinctBy { it.videoId }
-            val radioSeed = searchHits.firstOrNull { t ->
+
+            val styleTags = detectSeedStyle(seed, artistLead, artistSnap)
+            val officialMoodTracks = fetchMoodOfficialTracks(seed, mood, styleTags, artistSnap.featuredPlaylists)
+
+            // Focused 2-word mood queries across the seed artist + top 2 similar artists
+            val queryArtists = buildList {
+                if (artistLead.isNotEmpty()) add(artistLead)
+                similarArtistNames.filter { Search.fold(cleanYtArtist(it)) != leadFold }.take(2).forEach { add(it) }
+            }
+            val searchHits = ArrayList<InnerTube.Track>()
+            for (qa in queryArtists) {
+                searchHits += api.searchSongs("$qa ${mood.songHint}".trim(), 6)
+            }
+            val dedupSearchHits = searchHits.distinctBy { it.videoId }
+            for (h in dedupSearchHits) {
+                val hs = song(h)
+                if (h.videoId !in baseIds && moodVibeScore(mood, h, hs) >= 0) {
+                    verifiedSearchIds += h.videoId
+                }
+            }
+
+            val radioSeed = officialMoodTracks.firstOrNull { t ->
                 val s = song(t)
-                t.videoId != vid && t.videoId !in baseIds && matchesScript(seed, s) && fam.isFresh(s)
-            }?.videoId ?: officialMoodTracks.firstOrNull { t ->
+                t.videoId != vid && matchesScript(seed, s) && fam.isFresh(s) && moodVibeScore(mood, t, s) >= 0
+            }?.videoId ?: dedupSearchHits.firstOrNull { t ->
                 val s = song(t)
-                t.videoId != vid && matchesScript(seed, s) && fam.isFresh(s)
+                t.videoId != vid && t.videoId in verifiedSearchIds && matchesScript(seed, s) && fam.isFresh(s)
             }?.videoId
-            val radioTracks = if (radioSeed != null) api.queue("RDAMVM$radioSeed", max, radioSeed) else emptyList()
+
+            val radioTracks = if (radioSeed != null) {
+                val sub = api.queueWithChips("RDAMVM$radioSeed", max, radioSeed)
+                val subChip = if (matchedChip == null) {
+                    sub.chips.firstOrNull { c -> mood.keywords.any { kw -> kw in c.label.lowercase() } }
+                } else null
+                if (subChip != null) {
+                    val subChipTracks = fetchChipTracks(subChip, radioSeed, max)
+                    moodChipTracks += subChipTracks
+                    subChipTracks.forEach { moodChipIds += it.videoId; moodSourceIds += it.videoId }
+                }
+                sub.tracks
+            } else emptyList()
+
             (officialMoodTracks + radioTracks).forEach { curatedMoodIds += it.videoId }
             extraMoodTracks += officialMoodTracks
             extraMoodTracks += radioTracks
-            extraMoodTracks += searchHits
+            extraMoodTracks += dedupSearchHits.filter { it.videoId in verifiedSearchIds }
             extraMoodTracks.forEach { moodSourceIds += it.videoId }
         }
 
@@ -970,18 +1295,28 @@ object Tube {
                 val moodPool = (moodChipTracks + extraMoodTracks).distinctBy { it.videoId }
                 val validMoodCount = moodPool.count { t ->
                     val s = song(t)
-                    s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s)
+                    s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) && !isNoiseOrLoopTrack(mood, t.title, t.seconds)
                 }
-                if (validMoodCount >= 18) moodPool
-                else (moodPool + graphTracks + baseTracks.take(12)).distinctBy { it.videoId }
+                if (validMoodCount >= 10) moodPool
+                else (moodPool + graphTracks + baseTracks.take(10)).distinctBy { it.videoId }
             }
         }
+
+        val seedEnds = if (mood == UpMood.ALL) Automix.endsOf(seed.id) else null
+        val seedBpm = seedEnds?.head?.takeIf { it.sure >= Beat.SURE }?.bpm
+            ?: seedEnds?.tail?.takeIf { it.sure >= Beat.SURE }?.bpm
 
         val seenKeys = HashSet<String>()
         val ranked = combined
             .asSequence()
             .map { t -> t to cachedAlbum(song(t)) }
-            .filter { (_, s) -> s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) }
+            .filter { (t, s) ->
+                s.id != seed.id &&
+                    !Blocked.isBlocked(s) &&
+                    matchesScript(seed, s) &&
+                    !Similar.namesake(s.title, s.artist, seed.title, seed.artist) &&
+                    !isNoiseOrLoopTrack(mood, t.title, t.seconds)
+            }
             .distinctBy { (_, s) -> s.id }
             .filter { (_, s) ->
                 val dedup = normSongKey(s.title, s.artist)
@@ -1012,18 +1347,26 @@ object Tube {
                         if (ta.any { it in similarArtistTokens }) score += 95
                         if (ta.any { it in relatedArtists }) score += 75
                         if (t.videoId in baseIds) score += 25
+                        if (seedBpm != null && seedBpm > 0.0) {
+                            val candBpm = Automix.endsOf(s.id)?.head?.takeIf { it.sure >= Beat.SURE }?.bpm
+                            if (candBpm != null && candBpm > 0.0) {
+                                val ratio = if (candBpm > seedBpm) candBpm / seedBpm else seedBpm / candBpm
+                                if (ratio <= 1.08 || kotlin.math.abs(ratio - 2.0) <= 0.10) score += 35
+                            }
+                        }
                     } else {
                         // For specific moods, mood-matched tracks MUST outrank generic related tracks
                         when {
                             t.videoId in moodChipIds -> score += 760
-                            t.videoId in curatedMoodIds -> score += 620
-                            t.videoId in moodSourceIds -> score += 480
-                            else -> score -= 400
+                            t.videoId in curatedMoodIds -> score += 640
+                            t.videoId in verifiedSearchIds -> score += 460
+                            t.videoId in moodSourceIds -> score += 420
+                            else -> score -= 500
                         }
                         if (isSeedArtist && t.videoId in baseIds) score -= 180
                         if (ta.any { it in similarArtistTokens }) score += 55
                         if (ta.any { it in relatedArtists }) score += 45
-                        score += moodTitleScore(mood, t.title)
+                        score += moodVibeScore(mood, t, s)
                     }
                     if (isSeedArtist) score -= 45 // nudge new similar-style artists ahead of repeating the same artist
                     if (t.isExplicit) score += 30

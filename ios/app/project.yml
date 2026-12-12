@@ -16,6 +16,8 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+        excludes:
+          - "**/LICENSE.txt"
       - path: Assets.xcassets        # AppIcon: the store icon's recipe (tools/make-icon.py), at 1024
       - path: ../../app/src/main/res/font
         buildPhase: resources

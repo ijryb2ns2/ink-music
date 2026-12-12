@@ -300,6 +300,7 @@ private fun NewListPrompt(onMake: (String) -> Unit) {
 fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit) {
     val lovedIds by Loved.ids.collectAsState()
     val lovedSongsState by Loved.songs.collectAsState()
+    val lovedSort by Loved.sort.collectAsState()
     val tubeLib by Tube.library.collectAsState()
     val hereLists by HereLists.all.collectAsState()
     val who by Tube.who.collectAsState()
@@ -320,7 +321,7 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
     }
     val mine = if (kind == "local") hereLists.firstOrNull { it.id == id } else null
     val songs: List<Song> = when (kind) {
-        "loved" -> remember(lovedIds, lovedSongsState, tubeLib) { Loved.all(tubeLib?.liked.orEmpty()) }
+        "loved" -> remember(lovedIds, lovedSongsState, tubeLib, lovedSort) { Loved.sorted(Loved.all(tubeLib?.liked.orEmpty()), lovedSort) }
         "local" -> mine?.songs.orEmpty()
         else -> serverSongs.orEmpty()
     }
@@ -380,6 +381,18 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
                                     touch = 6.dp,
                                 ) {
                                     if (!sureDelete) sureDelete = true else { HereLists.delete(id); onClose() }
+                                }
+                            }
+                        }
+                        if (kind == "loved") {
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Loved.Sort.entries.forEach { s ->
+                                    Word(
+                                        s.label,
+                                        pixel(12.sp, if (lovedSort == s) Ink.ink else Ink.dim),
+                                        touch = 6.dp,
+                                    ) { Loved.setSort(s) }
                                 }
                             }
                         }

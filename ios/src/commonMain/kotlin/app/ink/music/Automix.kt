@@ -454,5 +454,10 @@ object Automix {
         record("${from.title.lowercase()} -> ${into.title.lowercase()} · ${_mode.value} ${(lengthMs / 100) / 10.0}s$suffix")
     }
 
+    fun syncStart(elapsedMs: Long) {
+        val m = _mixing.value ?: return
+        _mixing.value = m.copy(start = nowMs() - elapsedMs)
+    }
+
     fun clearFade() { _mixing.value = null }
 }

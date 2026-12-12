@@ -147,6 +147,7 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
     val who by Tube.who.collectAsState()
     val lovedIds by Loved.ids.collectAsState()
     val lovedSongsState by Loved.songs.collectAsState()
+    val lovedSort by Loved.sort.collectAsState()
     val albumUpgrades by Tube.albumUpgrades.collectAsState()
     LaunchedEffect(who, tab) {
         if (who != null) {
@@ -163,15 +164,16 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
     val stats by produceState<YearStats?>(null, heardTick, syncTick) {
         value = Here.off { YearStats.of(Heard.all()) }
     }
-    val likedSongs = remember(lovedIds, lovedSongsState, tubeLib, likedFilter, albumUpgrades) {
+    val likedSongs = remember(lovedIds, lovedSongsState, tubeLib, likedFilter, lovedSort, albumUpgrades) {
         val all = Loved.all(tubeLib?.liked.orEmpty())
             .filterNot(Blocked::isBlocked)
             .map { if (it.kind == "youtube") Tube.cachedAlbum(it) else it }
-        when (likedFilter) {
+        val filtered = when (likedFilter) {
             "youtube" -> all.filter { it.kind == "youtube" }
             "ink" -> all.filter { it.kind != "youtube" }
             else -> all
         }
+        Loved.sorted(filtered, lovedSort)
     }
     LaunchedEffect(tab, likedSongs.size) {
         if (tab == "liked" && likedSongs.isNotEmpty()) {
@@ -234,6 +236,11 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
                                 Word("all", pixel(13.sp, if (likedFilter == "all") Ink.ink else Ink.dim), touch = 6.dp) { likedFilter = "all" }
                                 Word("youtube music", pixel(13.sp, if (likedFilter == "youtube") Ink.ink else Ink.dim), touch = 6.dp) { likedFilter = "youtube" }
                                 Word("ink & server", pixel(13.sp, if (likedFilter == "ink") Ink.ink else Ink.dim), touch = 6.dp) { likedFilter = "ink" }
+                            }
+                            Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Loved.Sort.entries.forEach { s ->
+                                    Word(s.label, pixel(12.sp, if (lovedSort == s) Ink.ink else Ink.dim), touch = 6.dp) { Loved.setSort(s) }
+                                }
                             }
                             val likedDupCount = remember(lovedIds, lovedSongsState, tubeLib) {
                                 Loved.findDuplicates(tubeLib?.liked.orEmpty()).sumOf { it.extras.size }

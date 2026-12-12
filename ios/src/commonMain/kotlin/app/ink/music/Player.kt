@@ -115,6 +115,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.delay
@@ -177,20 +178,6 @@ fun Player(n: Now, onClose: () -> Unit) {
         val cover = rememberCover(n.song.cover, 1200)
         val stationColor = remember(n.song.id, n.song.kind) { if (n.song.kind == "station") Color(StationSleeve.colorOf(n.song.id)) else null }
         val accent by animateColorAsState(stationColor ?: cover?.accent ?: Ink.ink, tween(Motion.ENTER), label = "accent")
-        val frost = rememberHazeState()
-        Box(Modifier.fillMaxSize().hazeSource(frost).background(Ink.black)) { Backdrop(cover, n) }
-        val sing by Lyrics.on.collectAsState()
-        val romanOn by Lyrics.roman.collectAsState()
-        val lines = rememberLines(n.song, sing)
-        val lyric = rememberLyric(n, lines)
-        val fullScreen by PlayerLook.fullScreen.collectAsState()
-        androidx.compose.runtime.DisposableEffect(fullScreen) {
-            FullScreenBridge.set(fullScreen)
-            onDispose { FullScreenBridge.set(false) }
-        }
-        val marqueeOn by PlayerLook.marquee.collectAsState()
-        val nameSize by PlayerLook.nameSize.collectAsState()
-        val look by Looks.on.collectAsState()
         val mixing by Automix.mixing.collectAsState()
         val mixMode by Automix.mode.collectAsState()
         val mixThrough by produceState<Float?>(null, mixing, n.playing) {
@@ -203,6 +190,20 @@ fun Player(n: Now, onClose: () -> Unit) {
                 delay(33)
             }
         }
+        val frost = rememberHazeState()
+        Box(Modifier.fillMaxSize().hazeSource(frost).background(Ink.black)) { Backdrop(cover, n, mixing, mixThrough) }
+        val sing by Lyrics.on.collectAsState()
+        val romanOn by Lyrics.roman.collectAsState()
+        val lines = rememberLines(n.song, sing)
+        val lyric = rememberLyric(n, lines)
+        val fullScreen by PlayerLook.fullScreen.collectAsState()
+        androidx.compose.runtime.DisposableEffect(fullScreen) {
+            FullScreenBridge.set(fullScreen)
+            onDispose { FullScreenBridge.set(false) }
+        }
+        val marqueeOn by PlayerLook.marquee.collectAsState()
+        val nameSize by PlayerLook.nameSize.collectAsState()
+        val look by Looks.on.collectAsState()
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val wide = maxWidth >= 680.dp && maxWidth > maxHeight
             val maxW = maxWidth
@@ -1068,49 +1069,159 @@ private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing?
     }
 }
 
-/** The cover in its look across the whole page, with optional moving Canvas layered cleanly on top. */
+private data class BackdropSlot(val song: Song, val cover: Art?)
+
+/**
+ * Behind the player: two alternating fixed slots so outgoing Canvas/cover layers never rebuild mid-fade and
+ * smoothly crossfade out/in during AutoMix (locked to [mixThrough]) and manual skips.
+ */
 @Composable
-private fun Backdrop(cover: Art?, n: Now) {
+private fun Backdrop(cover: Art?, n: Now, mixing: Automix.Mixing?, mixThrough: Float?) {
     val look by Looks.on.collectAsState()
     val canvasOn by Moving.canvasOn.collectAsState()
-    var canvasShown by remember(n.song.id) { mutableStateOf(false) }
-    val dimStatic by animateFloatAsState(if (canvasShown) 0.42f else 1f, tween(600), label = "canvas-dim")
+    var activeSlot by remember { mutableIntStateOf(0) }
+    var slot0 by remember { mutableStateOf<BackdropSlot?>(BackdropSlot(n.song, cover)) }
+    var slot1 by remember { mutableStateOf<BackdropSlot?>(null) }
+    var wasAutoMix by remember { mutableStateOf(false) }
+    var lastMixProgress by remember { mutableStateOf(1f) }
+    val manualMix = remember { Animatable(1f) }
+
+    val activeMix = mixing?.takeIf { it.intoId == n.song.id }
+    val activeThrough = if (activeMix != null) mixThrough else null
+    if (activeThrough != null) lastMixProgress = activeThrough
+
+    // Update current slot cover if upgraded asynchronously on the same song, or swap slots when song changes
+    LaunchedEffect(n.song.id, cover) {
+        val current = if (activeSlot == 0) slot0 else slot1
+        if (current?.song?.id == n.song.id) {
+            val updated = BackdropSlot(n.song, cover)
+            if (activeSlot == 0) slot0 = updated else slot1 = updated
+        } else {
+            val nextSlot = 1 - activeSlot
+            val nextItem = BackdropSlot(n.song, cover)
+            if (nextSlot == 0) slot0 = nextItem else slot1 = nextItem
+            activeSlot = nextSlot
+            val isAuto = mixing?.intoId == n.song.id
+            wasAutoMix = isAuto
+            if (isAuto) {
+                lastMixProgress = mixThrough ?: 0f
+                manualMix.snapTo(lastMixProgress)
+            } else {
+                manualMix.snapTo(0f)
+                manualMix.animateTo(1f, tween(650, easing = Motion.expo))
+                if (nextSlot == 0) slot1 = null else slot0 = null
+            }
+        }
+    }
+
+    // Clean up outgoing AutoMix slot once AutoMix finishes (or finish fading smoothly if cancelled early by seek)
+    LaunchedEffect(activeMix != null, n.song.id) {
+        if (wasAutoMix && activeMix == null) {
+            val startAt = lastMixProgress.coerceIn(0f, 1f)
+            if (startAt < 0.96f) {
+                manualMix.snapTo(startAt)
+                manualMix.animateTo(1f, tween(320, easing = Motion.expo))
+            } else {
+                manualMix.snapTo(1f)
+            }
+            if (activeSlot == 0) slot1 = null else slot0 = null
+            wasAutoMix = false
+        }
+    }
+
+    val progress = (activeThrough ?: manualMix.value).coerceIn(0f, 1f)
+
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val density = LocalDensity.current.density
         val shown = maxOf(maxWidth, maxHeight).value * density
-        if (n.song.kind == "station") {
-            val stationRings by produceState<ImageBitmap?>(null, n.song.id, shown) {
+        val slots = listOf(slot0, slot1)
+        slots.forEachIndexed { idx, item ->
+            if (item == null) return@forEachIndexed
+            val isCurrent = idx == activeSlot
+            val hasBoth = slot0 != null && slot1 != null
+            val weight = when {
+                !hasBoth -> if (isCurrent) 1f else 0f
+                isCurrent -> progress
+                else -> 1f - progress
+            }.coerceIn(0f, 1f)
+            androidx.compose.runtime.key(idx) {
+                BackdropLayerContent(
+                    item = item,
+                    playing = n.playing,
+                    look = look,
+                    canvasOn = canvasOn,
+                    shown = shown,
+                    density = density,
+                    weight = weight,
+                    modifier = Modifier.fillMaxSize().zIndex(if (isCurrent) 1f else 0f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackdropLayerContent(
+    item: BackdropSlot,
+    playing: Boolean,
+    look: Look,
+    canvasOn: Boolean,
+    shown: Float,
+    density: Float,
+    weight: Float,
+    modifier: Modifier = Modifier,
+) {
+    val song = item.song
+    val cover = item.cover
+    var canvasShown by remember(song.id) { mutableStateOf(false) }
+    val dimStatic by animateFloatAsState(if (canvasShown) 0.42f else 1f, tween(600), label = "canvas-dim")
+
+    Box(modifier) {
+        if (song.kind == "station") {
+            val stationRings by produceState<ImageBitmap?>(null, song.id, shown) {
                 val cells = StationSleeve.cells(shown, density)
-                value = Here.off { StationSleeve.rings(n.song.id, cells, 1f, 0) }
+                value = Here.off { StationSleeve.rings(song.id, cells, 1f, 0) }
             }
             stationRings?.let { img ->
-                Image(img, null, Modifier.fillMaxSize().graphicsLayer { alpha = 0.28f }, contentScale = ContentScale.Crop, filterQuality = FilterQuality.None)
+                Image(
+                    img,
+                    null,
+                    Modifier.fillMaxSize().graphicsLayer { alpha = 0.28f * weight },
+                    contentScale = ContentScale.Crop,
+                    filterQuality = FilterQuality.None,
+                )
             }
-            return@BoxWithConstraints
+            return@Box
         }
-        val drawn by produceState<Pair<androidx.compose.ui.graphics.ImageBitmap, Look>?>(null, cover, look, shown) {
+        val drawn by produceState<Pair<ImageBitmap, Look>?>(null, cover, look, shown) {
             if (cover == null || look == Look.PLAIN) { value = null; return@produceState }
             Here.off { Looks.draw(cover.image, look, cover.accent, shown, density) }?.let { value = it to look }
         }
         drawn?.let { (img, shape) ->
             val fade = remember(img) { Animatable(0f) }
             LaunchedEffect(img) { fade.animateTo(shape.alpha, tween(600)) }
-            Image(img, null, Modifier.fillMaxSize().graphicsLayer { alpha = fade.value * dimStatic },
-                alignment = BiasAlignment(0f, -0.45f), contentScale = ContentScale.Crop,
-                filterQuality = if (shape.crisp) FilterQuality.None else FilterQuality.Low)
+            Image(
+                img,
+                null,
+                Modifier.fillMaxSize().graphicsLayer { alpha = fade.value * dimStatic * weight },
+                alignment = BiasAlignment(0f, -0.45f),
+                contentScale = ContentScale.Crop,
+                filterQuality = if (shape.crisp) FilterQuality.None else FilterQuality.Low,
+            )
         }
-        if ((canvasOn || look != Look.PLAIN) && n.song.kind != "station") {
+        if (canvasOn || look != Look.PLAIN) {
             CanvasBehind(
-                title = n.song.title,
-                artist = n.song.artist,
-                album = n.song.album,
-                playing = n.playing,
+                title = song.title,
+                artist = song.artist,
+                album = song.album,
+                playing = playing,
                 strength = if (look == Look.AS_IS || look == Look.PLAIN) 0.6f else look.alpha.coerceAtLeast(0.45f),
                 modifier = Modifier.fillMaxSize(),
+                mixAlpha = weight,
                 onShown = { canvasShown = true },
             )
             if (canvasShown) Box(
-                Modifier.fillMaxSize().background(
+                Modifier.fillMaxSize().graphicsLayer { alpha = weight }.background(
                     Brush.verticalGradient(
                         0f to Ink.black.copy(alpha = 0.22f),
                         0.5f to Ink.black.copy(alpha = 0.12f),

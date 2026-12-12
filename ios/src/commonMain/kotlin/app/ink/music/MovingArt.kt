@@ -533,7 +533,16 @@ fun ArtistVideo(name: String, modifier: Modifier = Modifier, onShown: () -> Unit
  * backgrounds automatically.
  */
 @Composable
-fun CanvasBehind(title: String, artist: String, album: String, playing: Boolean, strength: Float, modifier: Modifier = Modifier, onShown: () -> Unit = {}) {
+fun CanvasBehind(
+    title: String,
+    artist: String,
+    album: String,
+    playing: Boolean,
+    strength: Float,
+    modifier: Modifier = Modifier,
+    mixAlpha: Float = 1f,
+    onShown: () -> Unit = {},
+) {
     val on by Moving.on.collectAsState()
     val canvasOn by Moving.canvasOn.collectAsState()
     val pass by SpotifyHanded.pass.collectAsState()
@@ -549,5 +558,5 @@ fun CanvasBehind(title: String, artist: String, album: String, playing: Boolean,
     var ready by remember(u) { mutableStateOf(false) }
     LaunchedEffect(ready) { if (ready) onShown() }
     val come by animateFloatAsState(if (ready) 1f else 0f, if (ready) tween(700) else snap(), label = "canvas-behind")
-    VideoLoop(u, playing, alpha = come * strength, modifier = modifier) { ready = true }
+    VideoLoop(u, playing, alpha = (come * strength * mixAlpha).coerceIn(0f, 1f), modifier = modifier) { ready = true }
 }

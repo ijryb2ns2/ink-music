@@ -35,6 +35,36 @@ object Loved {
     val ids = MutableStateFlow(runCatching { JSONArray(File(Here.dir, "loved.json").readText()).let { a -> (0 until a.length()).map { a.getString(it) }.toSet() } }.getOrDefault(emptySet()))
     val songs = MutableStateFlow<List<Song>>(readSongs())
 
+    enum class Sort(val id: String, val label: String) {
+        RECENT("recent", "recent"),
+        ARTIST("artist", "artist a-z"),
+        TITLE("title", "title a-z"),
+    }
+
+    private val _sort = MutableStateFlow(Sort.entries.firstOrNull { it.id == Store.get("loved.sort") } ?: Sort.RECENT)
+    val sort: kotlinx.coroutines.flow.StateFlow<Sort> = _sort
+
+    fun setSort(s: Sort) {
+        _sort.value = s
+        Store.set("loved.sort", s.id)
+    }
+
+    fun sorted(list: List<Song>, s: Sort = _sort.value): List<Song> = when (s) {
+        Sort.RECENT -> list
+        Sort.ARTIST -> list.sortedWith(
+            compareBy<Song>(
+                { Search.fold(dupArtist(it.artist)).ifBlank { "\uFFFF" } },
+                { Search.fold(dupTitle(it.title, dupArtist(it.artist))) },
+            ),
+        )
+        Sort.TITLE -> list.sortedWith(
+            compareBy<Song>(
+                { Search.fold(dupTitle(it.title, dupArtist(it.artist))).ifBlank { "\uFFFF" } },
+                { Search.fold(dupArtist(it.artist)) },
+            ),
+        )
+    }
+
     private fun readSongs(): List<Song> = runCatching {
         val a = JSONArray(songsFile.readText())
         (0 until a.length()).mapNotNull { i -> runCatching { songFromJson(a.getJSONObject(i)) }.getOrNull() }

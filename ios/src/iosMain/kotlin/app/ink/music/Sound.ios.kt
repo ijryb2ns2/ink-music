@@ -651,7 +651,10 @@ actual object Sound {
                 preloadingId = nextSong.id
                 Here.work.launch {
                     runCatching { Tube.stream(nextSong.id) }
-                    if (preloadingId == nextSong.id) preloadingId = null
+                    scope.launch {
+                        if (preloadingId == nextSong.id) preloadingId = null
+                        checkMix()
+                    }
                 }
             } else {
                 val u = cached ?: link?.let { NSURL.URLWithString(it) }
@@ -783,14 +786,30 @@ actual object Sound {
         )
         fadeJob = scope.launch {
             var elapsed = 0L
+            var waited = 0L
             var last = nowMs()
             var bassAcross = false
             var topOpen = false
             while (elapsed < fadeMs) {
                 delay(25)
                 val now = nowMs()
-                if (player.rate > 0f) elapsed += (now - last).coerceIn(0L, 200L)
+                val dt = (now - last).coerceIn(0L, 200L)
                 last = now
+                val incomingPlaying = player.timeControlStatus == AVPlayerTimeControlStatusPlaying
+                if (elapsed == 0L && !incomingPlaying && player.rate > 0f && waited < 4_000L) {
+                    waited += dt
+                    Automix.syncStart(0L)
+                    if (!muted) {
+                        player.volume = 0f
+                        outgoing.volume = 1f
+                    }
+                    continue
+                }
+                if (incomingPlaying || (waited >= 4_000L && player.rate > 0f)) {
+                    elapsed += dt
+                } else {
+                    Automix.syncStart(elapsed)
+                }
                 val k = (elapsed.toDouble() / fadeMs).coerceIn(0.0, 1.0)
                 val (gNew0, gOld) = if (plan.v1) Automix.gainsV1(k, plan.hold, plan.matched)
                 else Automix.gains(k, plan.hold, plan.matched, plan.cold)
@@ -894,6 +913,8 @@ actual object Sound {
         if (n.kind == "station" || n.kind == "episode") return
         val needMix = Automix.mode.value != Automix.OFF
         val needBeats = Automix.mode.value == Automix.AUTOMIX
+        val wantMotion = prefetchMotion && Moving.on.value &&
+            (Moving.canvasOn.value || (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true))
         if (needBeats && targetIdx == nextIndex()) ensureVocals(n)
         if (n.kind == "youtube") {
             Here.work.launch {
@@ -912,26 +933,30 @@ actual object Sound {
                 if (needMix && link != null) {
                     AudioAnalysis.prepare(resolved, link, needBeats) { scope.launch { invalidatePlan() } }
                 }
-            }
-            if (prefetchMotion && Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true) {
-                Here.work.launch {
-                    val pack = resolveMotionPack(Tube.cachedAlbum(n))
+                if (wantMotion) {
+                    val canvasUrl = if (Moving.canvasOn.value) SpotifyHanded.canvas(resolved.title, primaryArtist(resolved.artist)) else null
+                    canvasUrl?.let { MotionFileCache.prefetch(it) }
+                    val pack = resolveMotionPack(resolved)
                     pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
                     pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
                 }
             }
         } else {
-            if (prefetchMotion && Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true) {
+            if (needMix) {
+                val link = Server.stream(n)
+                if (link != null) {
+                    Here.work.launch {
+                        AudioAnalysis.prepare(n, link, needBeats) { scope.launch { invalidatePlan() } }
+                    }
+                }
+            }
+            if (wantMotion) {
                 Here.work.launch {
+                    val canvasUrl = if (Moving.canvasOn.value) SpotifyHanded.canvas(n.title, primaryArtist(n.artist)) else null
+                    canvasUrl?.let { MotionFileCache.prefetch(it) }
                     val pack = resolveMotionPack(n)
                     pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
                     pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
-                }
-            }
-            if (needMix) {
-                val link = Server.stream(n) ?: return
-                Here.work.launch {
-                    AudioAnalysis.prepare(n, link, needBeats) { scope.launch { invalidatePlan() } }
                 }
             }
         }
@@ -945,6 +970,8 @@ actual object Sound {
         if (position() > 3_000 || index == 0) seek(0) else { index--; load() }
     }
     actual fun seek(ms: Long) {
+        if (fadeJob != null || rideJob != null) cancelFade()
+        invalidatePlan()
         player.seekToTime(CMTimeMakeWithSeconds(ms / 1000.0, 600))
         tell()
         val s = queue.getOrNull(index)

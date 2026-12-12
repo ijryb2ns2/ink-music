@@ -4,9 +4,11 @@ package app.ink.music
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -20,6 +22,8 @@ import platform.AVFoundation.AVPlayerActionAtItemEndNone
 import platform.AVFoundation.AVPlayerItemDidPlayToEndTimeNotification
 import platform.AVFoundation.AVPlayerLayer
 import platform.AVFoundation.actionAtItemEnd
+import platform.AVFoundation.allowsExternalPlayback
+import platform.AVFoundation.automaticallyWaitsToMinimizeStalling
 import platform.AVFoundation.currentItem
 import platform.AVFoundation.currentTime
 import platform.AVFoundation.muted
@@ -95,13 +99,32 @@ private class LoopHolder(val player: AVPlayer, val layer: AVPlayerLayer, val vie
 actual fun VideoLoop(url: String, playing: Boolean, alpha: Float, modifier: Modifier, onReady: () -> Unit) {
     val readyCallback by rememberUpdatedState(onReady)
     val isPlaying by rememberUpdatedState(playing)
-    key(url) {
-        val holder = remember(url) {
-            val localPath = MotionFileCache.cachedPath(url)
-            val u = if (localPath != null) NSURL.fileURLWithPath(localPath) else NSURL.URLWithString(url)
+    val mixing by Automix.mixing.collectAsState()
+    // Off-main check for local .mp4 cache; if uncached during an active AutoMix fade, download via Here.off
+    // rather than spinning up a competing remote HLS AVPlayer while audio is crossfading.
+    val resolvedSource by produceState<String?>(null, url, mixing != null) {
+        if (value != null) return@produceState
+        val local = Here.off { MotionFileCache.cachedPath(url) }
+        if (local != null) {
+            value = local
+        } else if (mixing != null) {
+            val downloaded = Here.off { MotionFileCache.videoPath(url) }
+            if (downloaded != null) value = downloaded
+        } else {
+            value = url
+            MotionFileCache.prefetch(url)
+        }
+    }
+    val playSource = resolvedSource ?: return
+    val isLocalFile = !playSource.startsWith("http")
+    key(url, isLocalFile) {
+        val holder = remember(url, isLocalFile) {
+            val u = if (isLocalFile) NSURL.fileURLWithPath(playSource) else NSURL.URLWithString(playSource)
             u ?: return@remember null
             val player = AVPlayer(uRL = u)
             player.muted = true
+            player.allowsExternalPlayback = false
+            player.automaticallyWaitsToMinimizeStalling = !isLocalFile
             player.actionAtItemEnd = AVPlayerActionAtItemEndNone
             player.preventsDisplaySleepDuringVideoPlayback = false
             val endObserver = NSNotificationCenter.defaultCenter.addObserverForName(
@@ -117,8 +140,8 @@ actual fun VideoLoop(url: String, playing: Boolean, alpha: Float, modifier: Modi
             LoopHolder(player, layer, LoopView(player, layer), endObserver)
         } ?: return@key
 
-        var fired by remember(url) { mutableStateOf(false) }
-        LaunchedEffect(url) {
+        var fired by remember(url, isLocalFile) { mutableStateOf(false) }
+        LaunchedEffect(url, isLocalFile) {
             while (!holder.layer.readyForDisplay) delay(30)
             var waited = 0
             while (waited < 400) {

@@ -327,6 +327,8 @@ fun Player(n: Now, onClose: () -> Unit) {
         Box(Modifier.fillMaxSize().hazeSource(frost).background(Ink.black)) { Backdrop(cover, n, mixing, mixThrough) }
         val sing by Lyrics.on.collectAsState()
         val romanOn by Lyrics.roman.collectAsState()
+        val transOn by Lyrics.transOn.collectAsState()
+        val translating by Lyrics.translating.collectAsState()
         val lines = rememberLines(n.song, sing)
         val lyric = rememberLyric(n, lines)
         val fullScreen by PlayerLook.fullScreen.collectAsState()
@@ -352,6 +354,8 @@ fun Player(n: Now, onClose: () -> Unit) {
                     nameSize = nameSize,
                     sing = sing,
                     romanOn = romanOn,
+                    transOn = transOn,
+                    translating = translating,
                     lines = lines,
                     lyric = lyric,
                     scrub = scrub,
@@ -416,9 +420,25 @@ fun Player(n: Now, onClose: () -> Unit) {
                         Box(Modifier.fillMaxSize().padding(horizontal = sidePad), contentAlignment = Alignment.Center) {
                             if (withLyrics && lyric != null) {
                                 Column(Modifier.widthIn(max = colMax).fillMaxSize()) {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(top = 4.dp),
+                                        horizontalArrangement = Arrangement.End,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Word("ROMAN", pixel(12.sp, if (romanOn) Ink.ink else OFF), Modifier.padding(end = 16.dp), touch = 8.dp) {
+                                            Lyrics.toggleRoman()
+                                        }
+                                        Word(
+                                            if (translating) "TRANS..." else "TRANS",
+                                            pixel(12.sp, if (transOn) Ink.ink else OFF),
+                                            touch = 8.dp,
+                                        ) {
+                                            Lyrics.toggleTrans()
+                                        }
+                                    }
                                     LyricsBlock(
                                         lyric,
-                                        Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp, bottom = if (fold) 12.dp else 20.dp),
+                                        Modifier.weight(1f).fillMaxWidth().padding(top = 6.dp, bottom = if (fold) 12.dp else 20.dp),
                                         fill = fold,
                                         onTap = if (allowFold) ({ folded = !folded }) else ({}),
                                     )
@@ -573,6 +593,8 @@ private fun WidePlayer(
     nameSize: String,
     sing: Boolean,
     romanOn: Boolean,
+    transOn: Boolean,
+    translating: Boolean,
     lines: List<Line>?,
     lyric: Lyric?,
     scrub: Scrub,
@@ -754,8 +776,11 @@ private fun WidePlayer(
                         }
                         Spacer(Modifier.weight(1f))
                         if (panel == "lyrics" && sing) {
-                            Word("ROMAN", pixel(13.sp, if (romanOn) Ink.ink else OFF), Modifier.padding(end = 20.dp), touch = 6.dp) {
+                            Word("ROMAN", pixel(13.sp, if (romanOn) Ink.ink else OFF), Modifier.padding(end = 18.dp), touch = 6.dp) {
                                 Lyrics.toggleRoman()
+                            }
+                            Word(if (translating) "TRANS..." else "TRANS", pixel(13.sp, if (transOn) Ink.ink else OFF), Modifier.padding(end = 20.dp), touch = 6.dp) {
+                                Lyrics.toggleTrans()
                             }
                         }
                         Word("STOP", pixel(13.sp, if (n.playing) SAID else OFF), touch = 6.dp) { Sound.stop(); onClose() }
@@ -1895,13 +1920,30 @@ data class Lyric(val lines: List<Line>, val index: Int, val position: Long = 0L)
 /** The song's lines while lyrics are on: empty for a song with none; null while looking, or off. */
 @Composable
 fun rememberLines(s: Song, on: Boolean): List<Line>? {
-    val lines by produceState<List<Line>?>(null, s.id, s.title, s.artist, s.duration, on) {
-        value = null
-        if (!on || s.kind == "station" || s.kind == "episode") return@produceState
+    val transMode by Lyrics.transMode.collectAsState()
+    var lastKey by remember { mutableStateOf("") }
+    val songKey = "${s.id}|${s.title}|${s.artist}|${s.duration}|$on"
+    val lines by produceState<List<Line>?>(null, s.id, s.title, s.artist, s.duration, on, transMode) {
+        if (lastKey != songKey) {
+            value = null
+            lastKey = songKey
+        }
+        if (!on || s.kind == "station" || s.kind == "episode") {
+            value = null
+            return@produceState
+        }
+        var base: List<Line>?
         while (true) {
-            value = Here.off { runCatching { Lyrics.of(s) }.getOrNull() }
-            if (value != null) break
+            base = Here.off { runCatching { Lyrics.of(s) }.getOrNull() }
+            if (base != null) break
             delay(60_000)   // out of reach: asked again in a minute
+        }
+        value = base
+        if (transMode != Lyrics.TRANS_OFF && !base.isNullOrEmpty() && base.none { it.translation.isNotBlank() }) {
+            val withTrans = Here.off { runCatching { Lyrics.translateIfNeeded(s, base, transMode) }.getOrNull() }
+            if (withTrans != null && withTrans.any { it.translation.isNotBlank() }) {
+                value = withTrans
+            }
         }
     }
     return lines
@@ -1934,6 +1976,7 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier, fill: Boolean = false, onT
     var touched by remember { mutableLongStateOf(0L) }
     val untimed = l.lines.firstOrNull()?.let { it.at < 0 } == true
     Lyrics.roman.collectAsState().value
+    Lyrics.transOn.collectAsState().value
     LaunchedEffect(touched) {
         if (touched == 0L) return@LaunchedEffect
         delay(4_000)
@@ -1966,6 +2009,7 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier, fill: Boolean = false, onT
                     lines.forEachIndexed { i, line ->
                         if (line.words.isBlank()) { if (untimed) Spacer(Modifier.height(12.dp * k)); return@forEachIndexed }
                         val ro = Lyrics.romanOf(line)
+                        val tr = Lyrics.transOf(line)
                         Column(
                             Modifier.fillMaxWidth().onPlaced { tops[i] = it.positionInParent().y.toInt() }.then(
                                 if (untimed) Modifier else Modifier.clickable(remember { MutableInteractionSource() }, indication = null,
@@ -1974,6 +2018,7 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier, fill: Boolean = false, onT
                         ) {
                             BasicText(line.words.uppercase(), style = headline((if (untimed) 20.sp else 24.sp) * k, if (untimed || i == l.index) Ink.ink else Ink.dim))
                             if (ro.isNotEmpty()) BasicText(ro.lowercase(), style = pixel(13.sp * k, Ink.mid), modifier = Modifier.padding(top = 4.dp * k))
+                            if (tr.isNotEmpty()) BasicText(tr, style = pixel(14.sp * k, if (untimed || i == l.index) Ink.ink.copy(alpha = 0.85f) else Ink.mid), modifier = Modifier.padding(top = 4.dp * k))
                         }
                     }
                 }
@@ -2008,6 +2053,9 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier, fill: Boolean = false, onT
                         else FadeText(it.words.uppercase(), headline(size * k), from = Ink.dim)
                         Lyrics.romanOf(it).takeIf { u -> u.isNotEmpty() }?.let { u ->
                             BasicText(u.lowercase(), style = pixel(15.sp * k, Ink.mid), modifier = Modifier.padding(top = 8.dp * k))
+                        }
+                        Lyrics.transOf(it).takeIf { u -> u.isNotEmpty() }?.let { u ->
+                            BasicText(u, style = pixel(17.sp * k, Ink.ink.copy(alpha = 0.88f)), modifier = Modifier.padding(top = 8.dp * k))
                         }
                         Spacer(Modifier.height(18.dp * k))
                     }

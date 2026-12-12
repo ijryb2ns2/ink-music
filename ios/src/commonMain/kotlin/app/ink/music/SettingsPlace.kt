@@ -162,6 +162,7 @@ private fun SettingsIndex(opened: Long) {
     val canvasOn by Moving.canvasOn.collectAsState()
     val lockScreenArt by Moving.lockScreen.collectAsState()
     val lessMotion by Moves.less.collectAsState()
+    val transMode by Lyrics.transMode.collectAsState()
     val quality by SoundPrefs.quality.collectAsState()
     val softPause by SoundPrefs.softPause.collectAsState()
     val mixMode by Automix.mode.collectAsState()
@@ -199,6 +200,7 @@ private fun SettingsIndex(opened: Long) {
             coverLook?.let { "cover ${it.word}" },
             if (movingOn && canvasOn) "canvas" else if (movingOn) "moving art" else "still covers",
             if (lockScreenArt) "lock screen" else null,
+            if (transMode != Lyrics.TRANS_OFF) "trans ($transMode)" else null,
             if (lessMotion) "moving less" else null,
         ).joinToString(" · "),
         "look",
@@ -399,6 +401,7 @@ private fun LookPart(opened: Long) {
     val nameSize by PlayerLook.nameSize.collectAsState()
     val fullScreen by PlayerLook.fullScreen.collectAsState()
     val lyricsSize by PlayerLook.lyricsSize.collectAsState()
+    val transMode by Lyrics.transMode.collectAsState()
     val movingOn by Moving.on.collectAsState()
     val canvasOn by Moving.canvasOn.collectAsState()
     val artistVideo by Moving.artistVideo.collectAsState()
@@ -454,6 +457,14 @@ private fun LookPart(opened: Long) {
         }
         SettingRow("LYRICS SIZE", lyricsSize, rowOpen, "how big the sung lines are on the player") {
             Pick(PlayerLook.SIZES.map { it to (it == lyricsSize) }) { PlayerLook.setLyricsSize(PlayerLook.SIZES[it]) }
+        }
+        SettingRow(
+            "LYRICS TRANSLATION",
+            transMode,
+            rowOpen,
+            "traditional chinese under sung lines: prefers human translations (netease), else free on-device apple intelligence / translation",
+        ) {
+            Pick(Lyrics.TRANS_MODES.map { it to (it == transMode) }) { Lyrics.setTransMode(Lyrics.TRANS_MODES[it]) }
         }
         SettingRow("MOTION", motionChoice, rowOpen, "pages rising word by word, cascades, and soft blur bars") {
             Pick(listOf(Moves.FULL, Moves.LESS).map { it to (motionChoice == it) }) { Moves.set(if (it == 0) Moves.FULL else Moves.LESS) }

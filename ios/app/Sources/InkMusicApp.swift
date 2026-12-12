@@ -22,16 +22,33 @@ struct InkMusicApp: App {
         AudioFilterBridge.shared.driver = SwiftAudioCrossover.shared
         LockArtworkBridge.shared.driver = SwiftLockArtwork.shared
         FullScreenBridge.shared.driver = FullScreenState.shared
+        LyricTranslationBridge.shared.driver = SwiftLyricTranslator.shared
     }
 
     var body: some Scene {
         WindowGroup {
             Screens()
+                .attachLyricTranslation(SwiftLyricTranslator.shared)
                 .ignoresSafeArea()
                 .preferredColorScheme(.dark)
                 .statusBarHidden(fullScreen.hidden)
                 .persistentSystemOverlays(fullScreen.hidden ? .hidden : .automatic)
         }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func attachLyricTranslation(_ translator: SwiftLyricTranslator) -> some View {
+        #if canImport(Translation)
+        if #available(iOS 18.0, *) {
+            self.modifier(LyricTranslationModifier(translator: translator))
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
     }
 }
 

@@ -15,7 +15,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.UIKitView
 import kotlinx.cinterop.useContents
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import platform.AVFoundation.AVLayerVideoGravityResizeAspectFill
 import platform.AVFoundation.AVPlayer
 import platform.AVFoundation.AVPlayerActionAtItemEndNone
@@ -108,7 +111,7 @@ actual fun VideoLoop(url: String, playing: Boolean, alpha: Float, modifier: Modi
         if (local != null) {
             value = local
         } else if (mixing != null) {
-            val downloaded = Here.off { MotionFileCache.videoPath(url) }
+            val downloaded = withContext(Dispatchers.IO) { MotionFileCache.videoPath(url) }
             if (downloaded != null) value = downloaded
         } else {
             value = url

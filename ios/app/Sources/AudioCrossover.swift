@@ -368,6 +368,8 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                     if let raw = buffers[ch].mData {
                         state.nonInterleavedPtrs[ch] = raw.assumingMemoryBound(to: Float.self)
                         valid += 1
+                    } else {
+                        state.nonInterleavedPtrs[ch] = nil
                     }
                 }
                 if valid > 0 {

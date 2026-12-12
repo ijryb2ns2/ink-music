@@ -5,6 +5,8 @@
 #include <cstring>
 #include <vector>
 
+static constexpr int kMaxFrames = 8192;
+
 @implementation SignalsmithPitchNode {
     signalsmith::stretch::SignalsmithStretch<float> _stretch;
     double _sampleRate;
@@ -14,7 +16,6 @@
     std::vector<std::vector<float>> _outScratch;
     std::vector<float *> _inPtrs;
     std::vector<float *> _outPtrs;
-    static constexpr int kMaxFrames = 8192;
 }
 
 - (instancetype)initWithSampleRate:(double)sampleRate channels:(int)channels {

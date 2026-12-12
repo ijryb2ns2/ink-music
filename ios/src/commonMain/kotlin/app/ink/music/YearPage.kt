@@ -235,7 +235,10 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
                                 Word("youtube music", pixel(13.sp, if (likedFilter == "youtube") Ink.ink else Ink.dim), touch = 6.dp) { likedFilter = "youtube" }
                                 Word("ink & server", pixel(13.sp, if (likedFilter == "ink") Ink.ink else Ink.dim), touch = 6.dp) { likedFilter = "ink" }
                             }
-                            Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                            val likedDupCount = remember(lovedIds, lovedSongsState, tubeLib) {
+                                Loved.findDuplicates(tubeLib?.liked.orEmpty()).sumOf { it.extras.size }
+                            }
+                            Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (likedSongs.isNotEmpty()) {
                                     Word("play all ${likedSongs.size}", pixel(12.sp, Ink.ink), touch = 6.dp) { Sound.play(likedSongs, 0) }
                                     Word("shuffle", pixel(12.sp, Ink.mid), touch = 6.dp) { Sound.play(likedSongs.shuffled(), 0) }
@@ -251,6 +254,11 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
                                         }
                                     }
                                 }
+                                Word(
+                                    if (likedDupCount > 0) "duplicates ($likedDupCount)" else "duplicates",
+                                    pixel(12.sp, if (likedDupCount > 0) Ink.ink else Ink.mid),
+                                    touch = 6.dp,
+                                ) { Pages.open(Page.Duplicates) }
                             }
                         }
                     }

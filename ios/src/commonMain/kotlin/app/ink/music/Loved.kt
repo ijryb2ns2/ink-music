@@ -97,6 +97,113 @@ object Loved {
             }
         }
     }
+
+    data class DuplicateGroup(val key: String, val keep: Song, val extras: List<Song>)
+
+    private val stripTagRe = Regex(
+        """\s*(?:[\[(][^)\]]*(?:official|music video|video|m/v|mv|audio|lyrics?|lyric|ver\.|version|performance|visualizer|4k|hd|uhd|hq|topic|remaster(?:ed)?|explicit|clean|censored|radio\s*edit|extended|deluxe|bonus|feat\.?|ft\.?|中字|歌詞|純享|動態|高音質|音頻)[^)\]]*[\])]|【[^】]*(?:mv|m/v|audio|official|lyrics?|topic|中字|歌詞|純享|動態|高音質|音頻|官方)[^】]*】|「[^」]*(?:mv|audio|official|歌詞|中字)[^」]*」)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val featTailRe = Regex("""\s+(?:feat\.?|ft\.?|featuring)\s+.*$""", RegexOption.IGNORE_CASE)
+    private val cleanMarkRe = Regex("""(?:[\[(]\s*(?:clean(?:\s+(?:version|edit))?|censored|radio\s*edit)\s*[\])]|\bclean\s+(?:version|edit)\b)""", RegexOption.IGNORE_CASE)
+    private val nonSquareRe = Regex("""=w(\d+)-h(\d+)""")
+
+    private fun dupArtist(raw: String): String =
+        raw.split(',', '&', '、').firstOrNull().orEmpty()
+            .replace(Regex("""\s*-\s*Topic$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s+Official$""", RegexOption.IGNORE_CASE), "")
+            .replace(featTailRe, "")
+            .trim()
+
+    private fun dupTitle(raw: String, artist: String): String {
+        var t = raw
+            .replace(stripTagRe, "")
+            .replace(featTailRe, "")
+            .replace(Regex("""\s*\|\s*(?:official|music\s*video|mv|m/v|audio|lyrics?).*$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s*[-–]\s*(?:official\s*(?:music\s*)?video|official\s*audio|lyric\s*video|m/v|mv|\d{4}\s*remaster(?:ed)?|remaster(?:ed)?)\s*$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (" - " in t && artist.isNotEmpty() && Search.fold(t.substringBefore(" - ")).contains(Search.fold(artist))) {
+            t = t.substringAfter(" - ").trim()
+        }
+        return t.ifBlank { raw.trim() }
+    }
+
+    private fun duplicateKey(s: Song): String {
+        val a = dupArtist(s.artist)
+        val t = dupTitle(s.title, a)
+        return Search.fold(a) + "/" + Search.fold(t)
+    }
+
+    private fun isSquareCover(url: String?): Boolean {
+        if (url.isNullOrBlank() || "i.ytimg.com" in url) return false
+        val m = nonSquareRe.find(url) ?: return true
+        val w = m.groupValues[1].toIntOrNull() ?: return true
+        val h = m.groupValues[2].toIntOrNull() ?: return true
+        return w > 0 && h > 0 && w == h
+    }
+
+    private fun keepScore(s: Song): Int {
+        var score = 0
+        if (isSquareCover(s.cover)) score += 40
+        if (!cleanMarkRe.containsMatchIn(s.title)) score += 30
+        if (s.album.isNotBlank()) score += 20
+        if (s.albumId.startsWith("MPREb") || s.kind == "server") score += 15
+        if (dupTitle(s.title, dupArtist(s.artist)) == s.title.trim()) score += 15
+        if (s.duration > 0L) score += 5
+        return score
+    }
+
+    /** Finds groups of loved songs that represent the same track under different IDs (MV vs album, server vs YouTube, clean vs explicit). */
+    fun findDuplicates(tubeLiked: List<Song> = Tube.library.value?.liked.orEmpty()): List<DuplicateGroup> {
+        val allLoved = all(tubeLiked).filterNot(Blocked::isBlocked)
+        val byKey = allLoved.groupBy(::duplicateKey).filterKeys { !it.startsWith("/") && !it.endsWith("/") }
+        val groups = ArrayList<DuplicateGroup>()
+        for ((key, list) in byKey) {
+            if (list.size < 2) continue
+            // Split further only if durations clearly differ by > 30 s (avoids merging radio edit vs 7-min extended club mix)
+            val clusters = ArrayList<MutableList<Song>>()
+            for (item in list.sortedByDescending(::keepScore)) {
+                val match = clusters.firstOrNull { cluster ->
+                    val ref = cluster.first()
+                    ref.duration <= 0L || item.duration <= 0L || kotlin.math.abs(ref.duration - item.duration) <= 30_000L
+                }
+                if (match != null) match += item else clusters += mutableListOf(item)
+            }
+            clusters.filter { it.size >= 2 }.forEach { cluster ->
+                val ranked = cluster.sortedByDescending(::keepScore)
+                groups += DuplicateGroup(key, ranked.first(), ranked.drop(1))
+            }
+        }
+        return groups
+    }
+
+    /** Removes duplicate copies from Loved and unlikes/unstars those redundant IDs on YouTube Music / Server while keeping the chosen copy. */
+    fun unlikeExtras(extras: List<Song>) {
+        if (extras.isEmpty()) return
+        val removeIds = extras.map { it.id }.toSet()
+        ids.value = ids.value - removeIds
+        songs.value = songs.value.filter { it.id !in removeIds }
+        keep()
+        val remainingKeys = all(Tube.library.value?.liked.orEmpty().filterNot { it.id in removeIds })
+            .mapTo(HashSet()) { Sync.songKey(it.title, it.artist) }
+        extras.forEach { s ->
+            val syncKey = Sync.songKey(s.title, s.artist)
+            if (syncKey !in remainingKeys) {
+                runCatching { Together.kept.putLove(syncKey, false, nowMs(), Together.wire(s)) }
+            }
+        }
+        Here.work.launch {
+            Tube.library.value = Tube.library.value?.let { lib ->
+                lib.copy(liked = lib.liked.filterNot { it.id in removeIds })
+            }
+            extras.forEach { s ->
+                when (s.kind) {
+                    "youtube" -> runCatching { Tube.api.like(s.id, false) }
+                    "server" -> Server.star(s.id, false)
+                }
+            }
+        }
+    }
 }
 
 /** The desktop bar's heart (waybar/heart/make-hearts.py), 7 x 6 on Silkscreen's grid. */

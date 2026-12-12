@@ -324,6 +324,9 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
         "local" -> mine?.songs.orEmpty()
         else -> serverSongs.orEmpty()
     }
+    val dupExtraCount = remember(kind, lovedIds, lovedSongsState, tubeLib) {
+        if (kind == "loved") Loved.findDuplicates(tubeLib?.liked.orEmpty()).sumOf { it.extras.size } else 0
+    }
     val shownName = mine?.name ?: title
     val now by Sound.now.collectAsState()
 
@@ -353,6 +356,13 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
                             if (songs.isNotEmpty()) {
                                 Word("PLAY", headline(20.sp), touch = 6.dp) { Sound.play(songs, 0) }
                                 Word("SHUFFLE", headline(20.sp, Ink.mid), touch = 6.dp) { Sound.play(songs.shuffled(), 0) }
+                            }
+                            if (kind == "loved") {
+                                Word(
+                                    if (dupExtraCount > 0) "DUPLICATES ($dupExtraCount)" else "DUPLICATES",
+                                    pixel(12.sp, if (dupExtraCount > 0) Ink.ink else Ink.mid),
+                                    touch = 6.dp,
+                                ) { Pages.open(Page.Duplicates) }
                             }
                             if (kind == "local" && who != null && songs.isNotEmpty()) {
                                 Word("SAVE TO YT MUSIC", pixel(12.sp, Ink.mid), touch = 6.dp) {
@@ -403,6 +413,144 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
                             if (kind == "local") {
                                 Word("x", pixel(12.sp, Ink.dim), touch = 8.dp) { HereLists.remove(id, i) }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Duplicate loved-song finder & cleaner: detects tracks duplicated across different IDs (MV vs official album,
+ * Clean vs Explicit, Server vs YouTube Music), pre-selects the best version to keep, and syncs unlikes back.
+ */
+@Composable
+fun DuplicatesPage(onClose: () -> Unit) {
+    val lovedIds by Loved.ids.collectAsState()
+    val lovedSongsState by Loved.songs.collectAsState()
+    val tubeLib by Tube.library.collectAsState()
+    val who by Tube.who.collectAsState()
+    val account by Server.account.collectAsState()
+    val scope = rememberCoroutineScope()
+    var syncing by remember { mutableStateOf(false) }
+    var sureAll by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(who, account) {
+        if (who != null) Here.off { Tube.refreshLiked() }
+        if (account != null) runCatching { Loved.liked(Server.starredSongs()) }
+    }
+
+    val groups = remember(lovedIds, lovedSongsState, tubeLib) {
+        Loved.findDuplicates(tubeLib?.liked.orEmpty())
+    }
+    val totalExtras = remember(groups) { groups.sumOf { it.extras.size } }
+
+    fun songMeta(s: Song): String = listOfNotNull(
+        s.artist.lowercase().takeIf { it.isNotBlank() },
+        s.album.lowercase().takeIf { it.isNotBlank() },
+        if (s.kind == "youtube") "youtube" else "server",
+        s.duration.takeIf { it > 0L }?.let(::clock),
+    ).joinToString(" · ")
+
+    Box(Modifier.fillMaxSize().background(Ink.black).clickable(remember { MutableInteractionSource() }, indication = null) {}) {
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                BasicText("DUPLICATE CLEANUP", style = pixel(12.sp, Ink.mid), modifier = Modifier.weight(1f))
+                Pixel(CLOSE, "close", Ink.mid, onClick = onClose)
+            }
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 120.dp)) {
+                item(key = "head") {
+                    Column(Modifier.padding(bottom = 16.dp)) {
+                        BasicText("DUPLICATES", style = headline(40.sp))
+                        BasicText(
+                            if (totalExtras == 0) "no duplicate loved songs found across ink, youtube music, or your server"
+                            else "${groups.size} ${if (groups.size == 1) "song" else "songs"} with $totalExtras extra ${if (totalExtras == 1) "copy" else "copies"} (mv vs album, clean vs explicit, server vs youtube)",
+                            style = pixel(12.sp, Ink.mid),
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (totalExtras > 0) {
+                                Word(
+                                    if (sureAll) "TAP AGAIN: REMOVE ALL $totalExtras" else "REMOVE ALL $totalExtras",
+                                    pixel(12.sp, if (sureAll) RED else Ink.ink),
+                                    touch = 6.dp,
+                                ) {
+                                    if (!sureAll) {
+                                        sureAll = true
+                                    } else {
+                                        val allExtras = groups.flatMap { it.extras }
+                                        Loved.unlikeExtras(allExtras)
+                                        sureAll = false
+                                        status = "removed $totalExtras duplicates & synced"
+                                    }
+                                }
+                            }
+                            if (who != null || account != null) {
+                                Word(if (syncing) "syncing" else "refresh", pixel(12.sp, if (syncing) Ink.dim else Ink.mid), touch = 6.dp) {
+                                    if (syncing) return@Word
+                                    syncing = true
+                                    scope.launch {
+                                        if (who != null) Here.off { Tube.refreshLiked() }
+                                        if (account != null) runCatching { Loved.liked(Server.starredSongs()) }
+                                        syncing = false
+                                    }
+                                }
+                            }
+                        }
+                        status?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 8.dp)) }
+                    }
+                }
+                if (groups.isEmpty()) {
+                    item(key = "empty") {
+                        BasicText("your loved list has no overlapping songs", style = pixel(12.sp, Ink.dim), modifier = Modifier.padding(top = 10.dp))
+                    }
+                } else {
+                    items(groups, key = { "${it.key}:${it.keep.id}" }) { g ->
+                        Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+                            // Keep row
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(listOf(g.keep), 0) })
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Cover(g.keep.cover, 200, g.keep.album.ifEmpty { g.keep.title }, Modifier.size(44.dp))
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    BasicText(g.keep.title.uppercase(), style = headline(16.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    BasicText(songMeta(g.keep), style = pixel(11.sp, Ink.mid), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                BasicText("KEEP", style = pixel(11.sp, Ink.ink), modifier = Modifier.padding(start = 8.dp))
+                            }
+                            // Extra duplicate rows
+                            g.extras.forEach { extra ->
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(listOf(extra), 0) })
+                                        .padding(start = 18.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Cover(extra.cover, 200, extra.album.ifEmpty { extra.title }, Modifier.size(38.dp))
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        BasicText(extra.title.uppercase(), style = headline(14.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        BasicText(songMeta(extra), style = pixel(10.sp, Ink.dim), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    Word("use this", pixel(11.sp, Ink.mid), Modifier.padding(end = 10.dp), touch = 6.dp) {
+                                        Loved.unlikeExtras(listOf(g.keep))
+                                        status = "kept ${extra.title.lowercase()} & removed duplicate"
+                                    }
+                                    Word("remove", pixel(11.sp, RED), touch = 6.dp) {
+                                        Loved.unlikeExtras(listOf(extra))
+                                        status = "removed duplicate & synced"
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
                         }
                     }
                 }

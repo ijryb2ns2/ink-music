@@ -71,6 +71,7 @@ sealed class Page {
     data class LocalList(val id: String, val name: String) : Page()
     data class ServerList(val id: String, val name: String) : Page()
     data object Loved : Page()
+    data object Duplicates : Page()
 }
 
 /** The pages pushed over the places (back closes the top one), the pairing page, the place shown. */
@@ -187,6 +188,7 @@ fun Places() {
                     is Page.LocalList -> PageFrost { ListDetailPage("local", p.id, p.name) { Pages.close() } }
                     is Page.ServerList -> PageFrost { ListDetailPage("server", p.id, p.name) { Pages.close() } }
                     Page.Loved -> PageFrost { ListDetailPage("loved", "loved", "loved") { Pages.close() } }
+                    Page.Duplicates -> PageFrost { DuplicatesPage { Pages.close() } }
                 }
             }
         }

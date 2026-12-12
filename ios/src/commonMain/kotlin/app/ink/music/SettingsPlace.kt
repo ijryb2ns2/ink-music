@@ -614,6 +614,49 @@ private fun ListeningPart(opened: Long) {
             }
         }
 
+        val lovedIds by Loved.ids.collectAsState()
+        val lovedSongsState by Loved.songs.collectAsState()
+        val tubeLib by Tube.library.collectAsState()
+        val dupGroups = remember(lovedIds, lovedSongsState, tubeLib) { Loved.findDuplicates(tubeLib?.liked.orEmpty()) }
+        val dupExtraCount = remember(dupGroups) { dupGroups.sumOf { it.extras.size } }
+        SettingRow(
+            "DUPLICATES",
+            if (dupExtraCount == 0) "none" else "$dupExtraCount ${if (dupExtraCount == 1) "extra" else "extras"}",
+            rowOpen,
+            "find and remove overlapping loved songs across youtube music and your server (mv vs album, clean vs explicit)",
+        ) {
+            var sureRemoveAll by remember { mutableStateOf(false) }
+            var dupStatus by remember { mutableStateOf<String?>(null) }
+            if (dupExtraCount == 0) {
+                BasicText("no duplicate loved songs found", style = pixel(13.sp, Ink.dim))
+            } else {
+                BasicText(
+                    "${dupGroups.size} ${if (dupGroups.size == 1) "song has" else "songs have"} $dupExtraCount duplicate ${if (dupExtraCount == 1) "copy" else "copies"}",
+                    style = pixel(12.sp, Ink.mid),
+                    modifier = Modifier.padding(bottom = 10.dp),
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Word("review duplicates ->", pixel(13.sp, Ink.ink), touch = 8.dp) { Pages.open(Page.Duplicates) }
+                if (dupExtraCount > 0) {
+                    Word(
+                        if (sureRemoveAll) "tap again to remove $dupExtraCount" else "remove all $dupExtraCount",
+                        pixel(13.sp, if (sureRemoveAll) RED else Ink.mid),
+                        touch = 8.dp,
+                    ) {
+                        if (!sureRemoveAll) {
+                            sureRemoveAll = true
+                        } else {
+                            Loved.unlikeExtras(dupGroups.flatMap { it.extras })
+                            sureRemoveAll = false
+                            dupStatus = "removed $dupExtraCount duplicates & synced"
+                        }
+                    }
+                }
+            }
+            dupStatus?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 8.dp)) }
+        }
+
         val lbAcc = lb
         SettingRow(
             "LISTENBRAINZ",

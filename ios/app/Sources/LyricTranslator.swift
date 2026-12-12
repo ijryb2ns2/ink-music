@@ -118,22 +118,37 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
         }
 
         let sem = DispatchSemaphore(value: 0)
-        var output: [String]?
+        let partialLock = NSLock()
+        var partial = Array(repeating: "", count: lines.count)
 
-        Task.detached(priority: .utility) {
-            output = await self.runFoundationModelsChunks(title: title, artist: artist, lines: lines)
+        let task = Task.detached(priority: .utility) {
+            await self.runFoundationModelsChunks(title: title, artist: artist, lines: lines) { idx, text in
+                partialLock.lock()
+                if idx >= 0 && idx < partial.count {
+                    partial[idx] = text
+                }
+                partialLock.unlock()
+            }
             sem.signal()
         }
 
-        let waitResult = sem.wait(timeout: .now() + 45)
+        let waitResult = sem.wait(timeout: .now() + 75)
         if waitResult == .timedOut {
-            return nil
+            task.cancel()
         }
-        return output
+        partialLock.lock()
+        let snapshot = partial
+        partialLock.unlock()
+        return snapshot.contains(where: { !$0.isEmpty }) ? snapshot : nil
     }
 
     @available(iOS 26.0, *)
-    private func runFoundationModelsChunks(title: String, artist: String, lines: [String]) async -> [String]? {
+    private func runFoundationModelsChunks(
+        title: String,
+        artist: String,
+        lines: [String],
+        onLine: @escaping (Int, String) -> Void
+    ) async {
         let chunkSize = 14
         var finalLines = Array(repeating: "", count: lines.count)
         let instructions = """
@@ -148,7 +163,7 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
 
         var chorusGlossary: [String: String] = [:]
         var start = 0
-        while start < lines.count {
+        while start < lines.count && !Task.isCancelled {
             let end = min(start + chunkSize, lines.count)
             await translateFoundationModelsRange(
                 title: title,
@@ -158,12 +173,11 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
                 end: end,
                 instructions: instructions,
                 chorusGlossary: &chorusGlossary,
-                finalLines: &finalLines
+                finalLines: &finalLines,
+                onLine: onLine
             )
             start = end
         }
-
-        return finalLines.contains(where: { !$0.isEmpty }) ? finalLines : nil
     }
 
     @available(iOS 26.0, *)
@@ -175,9 +189,10 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
         end: Int,
         instructions: String,
         chorusGlossary: inout [String: String],
-        finalLines: inout [String]
+        finalLines: inout [String],
+        onLine: @escaping (Int, String) -> Void
     ) async {
-        guard start < end else { return }
+        guard start < end, !Task.isCancelled else { return }
         let contextStart = max(0, start - 3)
         let contextEnd = min(lines.count, end + 2)
 
@@ -216,6 +231,7 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
                 let clean = polishLyricsLine(toTraditionalChinese(text: text))
                 if !clean.isEmpty && !isBlockedOrCensored(clean, original: lines[idx]) {
                     finalLines[idx] = clean
+                    onLine(idx, clean)
                     let key = lines[idx].trimmingCharacters(in: .whitespacesAndNewlines)
                     if !key.isEmpty && chorusGlossary[key] == nil {
                         chorusGlossary[key] = clean
@@ -226,15 +242,15 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
             // Isolate guardrail-flagged lines by binary splitting down to single lines,
             // so unaffected lines in the chunk still get natural FoundationModels translation.
             let count = end - start
-            if count > 1 {
+            if count > 1 && !Task.isCancelled {
                 let mid = start + count / 2
                 await translateFoundationModelsRange(
                     title: title, artist: artist, lines: lines, start: start, end: mid,
-                    instructions: instructions, chorusGlossary: &chorusGlossary, finalLines: &finalLines
+                    instructions: instructions, chorusGlossary: &chorusGlossary, finalLines: &finalLines, onLine: onLine
                 )
                 await translateFoundationModelsRange(
                     title: title, artist: artist, lines: lines, start: mid, end: end,
-                    instructions: instructions, chorusGlossary: &chorusGlossary, finalLines: &finalLines
+                    instructions: instructions, chorusGlossary: &chorusGlossary, finalLines: &finalLines, onLine: onLine
                 )
             }
         }
@@ -287,18 +303,41 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
     #if canImport(Translation)
     @available(iOS 18.0, *)
     private func translateWithSystemTranslation(lines: [String], fullContext: [String]) -> [String]? {
+        let joined = fullContext.joined(separator: "\n")
         let recognizer = NLLanguageRecognizer()
-        recognizer.processString(fullContext.joined(separator: "\n"))
+        recognizer.processString(joined)
         let detected = recognizer.dominantLanguage
         if detected == .traditionalChinese || detected == .simplifiedChinese {
             return nil
         }
 
-        let sourceLang: Locale.Language? = detected.flatMap { lang in
-            lang == .undetermined ? nil : Locale.Language(identifier: lang.rawValue)
+        let hypotheses = recognizer.languageHypotheses(withMaximum: 2)
+        let topConfidence = detected.flatMap { hypotheses[$0] } ?? 0.0
+        let primaryLang: Locale.Language? = if let lang = detected, lang != .undetermined, topConfidence >= 0.65 {
+            Locale.Language(identifier: lang.rawValue)
+        } else {
+            nil
         }
-        let targetLang = Locale.Language(identifier: "zh-Hant")
 
+        // Try detected source first; if it fails (e.g., mixed K-Pop/J-Pop or unsupported tag), retry with auto-detect / English
+        var candidates: [Locale.Language?] = [primaryLang]
+        if primaryLang != nil { candidates.append(nil) }
+        let latinCount = joined.unicodeScalars.filter { (65...90).contains($0.value) || (97...122).contains($0.value) }.count
+        if latinCount >= 12 && primaryLang?.languageCode?.identifier != "en" {
+            candidates.append(Locale.Language(identifier: "en"))
+        }
+
+        for src in candidates {
+            if let result = runSystemTranslationOnce(lines: lines, sourceLang: src) {
+                return result
+            }
+        }
+        return nil
+    }
+
+    @available(iOS 18.0, *)
+    private func runSystemTranslationOnce(lines: [String], sourceLang: Locale.Language?) -> [String]? {
+        let targetLang = Locale.Language(identifier: "zh-Hant")
         let sem = DispatchSemaphore(value: 0)
         pendingLock.lock()
         pendingLines = lines
@@ -313,7 +352,7 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
             }
         }
 
-        let waitResult = sem.wait(timeout: .now() + 60)
+        let waitResult = sem.wait(timeout: .now() + 45)
 
         pendingLock.lock()
         let out = pendingResult

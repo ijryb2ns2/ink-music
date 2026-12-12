@@ -8,6 +8,15 @@ data class Now(val song: Song, val playing: Boolean, val position: Long, val dur
     companion object { const val REPEAT_OFF = 0; const val REPEAT_ALL = 1; const val REPEAT_ONE = 2 }
 }
 
+data class MoodStatus(
+    val mood: Tube.UpMood,
+    val state: State,
+    val count: Int = 0,
+    val seq: Long = 0L,
+) {
+    enum class State { LOADING, READY, EMPTY }
+}
+
 /** The iPhone's player (AVFoundation): a queue of songs, the lock screen and Control Center kept to it. */
 expect object Sound {
     val now: StateFlow<Now?>
@@ -19,6 +28,7 @@ expect object Sound {
     /** Active mood filter for Up Next radio (`Tube.UpMood`), null when using default queue. */
     val queueMood: StateFlow<Tube.UpMood?>
     val moodLoading: StateFlow<Boolean>
+    val moodStatus: StateFlow<MoodStatus?>
     fun setQueueMood(mood: Tube.UpMood)
     fun play(songs: List<Song>, index: Int)
     fun toggle()

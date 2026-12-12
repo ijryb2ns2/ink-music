@@ -70,10 +70,15 @@ object Lyrics {
         if (mode != TRANS_OFF) {
             lastActiveTransMode = mode
             Store.set("lyrics.trans.last", mode)
+            // Re-enabling translation always clears negative caches so tapping TRANS retries immediately
+            transGuard.run { transNegCache.clear() }
         }
         _transMode.value = mode
         _transOn.value = mode != TRANS_OFF
         Store.set("lyrics.trans", mode)
+        if (mode != TRANS_OFF) {
+            _transGeneration.value += 1
+        }
     }
 
     fun toggleTrans() {
@@ -86,6 +91,26 @@ object Lyrics {
     fun invalidateTranslationNegCache() {
         transGuard.run { transNegCache.clear() }
         _transGeneration.value += 1
+    }
+
+    fun hasHumanCache(s: Song): Boolean {
+        val k = keysFor(s)
+        val v5 = cachedSourceOf(File("${k.base}.v5.zh"))
+        if (v5 == "netease" || v5 == "qq") return true
+        val v4 = cachedSourceOf(File("${k.base}.v4.zh"))
+        return v4 == "netease"
+    }
+
+    fun needsTranslation(s: Song, lines: List<Line>): Boolean {
+        val mode = _transMode.value
+        if (mode == TRANS_OFF || lines.isEmpty()) return false
+        if (isMostlyChinese(lines)) return false
+        if (needsUpgrade(s)) return true
+        val totalWords = lines.count { it.words.isNotBlank() }
+        if (totalWords == 0) return false
+        val translated = lines.count { it.words.isNotBlank() && it.translation.isNotBlank() }
+        if (mode == TRANS_HUMAN) return translated == 0
+        return translated == 0 || (translated * 4 < totalWords && !hasHumanCache(s))
     }
 
     fun needsUpgrade(s: Song): Boolean {
@@ -117,7 +142,9 @@ object Lyrics {
     private val dir get() = File(Here.dir, "lyrics")
     private val retry = HashMap<String, Long>()
     private val transGuard = Guard()
-    private val transNegCache = HashSet<String>()
+    private val transNegCache = HashMap<String, Long>()
+    private val perSongTransLocks = HashMap<String, Guard>()
+    private const val TRANS_FAIL_TTL_MS = 30_000L
     private const val MISS_TTL_MS = 12 * 3_600_000L
 
     private val tagRe = Regex(
@@ -337,6 +364,13 @@ object Lyrics {
     fun translateIfNeeded(s: Song, lines: List<Line>, mode: String): List<Line> {
         if (mode == TRANS_OFF || lines.isEmpty()) return lines
         val k = keysFor(s)
+        val perSongLock = transGuard.run { perSongTransLocks.getOrPut(k.key) { Guard() } }
+        return perSongLock.run {
+            translateIfNeededLocked(s, k, lines, mode)
+        }
+    }
+
+    private fun translateIfNeededLocked(s: Song, k: SongKeys, lines: List<Line>, mode: String): List<Line> {
         val zhFile = File("${k.base}.v5.zh")
         val zhLegacy = File("${k.base}.v4.zh")
 
@@ -360,7 +394,8 @@ object Lyrics {
         if ((v5Source == "model" || v5Source == "ai") && mode == TRANS_HUMAN) return lines
 
         val cacheKey = "${k.key}|$mode|${if (AiLyricist.isConfigured) 1 else 0}|${if (AiLyricist.preferAi.value) 1 else 0}"
-        if (transGuard.run { cacheKey in transNegCache }) return lines
+        val blockedUntil = transGuard.run { transNegCache[cacheKey] ?: 0L }
+        if (blockedUntil > nowMs()) return lines
 
         var working = lines
         var sourceTag = "model"
@@ -394,7 +429,7 @@ object Lyrics {
                 saveTranslationCache(zhFile, sourceTag, working)
                 return working
             }
-            transGuard.run { transNegCache.add(cacheKey) }
+            transGuard.run { transNegCache[cacheKey] = nowMs() + TRANS_FAIL_TTL_MS }
             return lines
         }
 
@@ -479,7 +514,7 @@ object Lyrics {
         }
 
         if (working.none { it.translation.isNotBlank() }) {
-            transGuard.run { transNegCache.add(cacheKey) }
+            transGuard.run { transNegCache[cacheKey] = nowMs() + TRANS_FAIL_TTL_MS }
             return lines
         }
 

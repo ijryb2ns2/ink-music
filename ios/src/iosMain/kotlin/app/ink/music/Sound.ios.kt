@@ -82,6 +82,9 @@ actual object Sound {
     actual val queueMood: StateFlow<Tube.UpMood?> = _queueMood
     private val _moodLoading = MutableStateFlow(false)
     actual val moodLoading: StateFlow<Boolean> = _moodLoading
+    private val _moodStatus = MutableStateFlow<MoodStatus?>(null)
+    actual val moodStatus: StateFlow<MoodStatus?> = _moodStatus
+    private var moodStatusSeq = 0L
     private var moodJob: Job? = null
     private var queue: List<Song>
         get() = _songs.value
@@ -240,6 +243,7 @@ actual object Sound {
         moodJob?.cancel()
         _queueMood.value = mood
         _moodLoading.value = true
+        _moodStatus.value = MoodStatus(mood, MoodStatus.State.LOADING, 0, ++moodStatusSeq)
         moodJob = scope.launch {
             val fresh = Here.off { runCatching { Tube.moodQueue(seed, mood, max = 35) }.getOrDefault(emptyList()) }
             if (_queueMood.value != mood || queue.getOrNull(index)?.id != seed.id) {
@@ -247,24 +251,28 @@ actual object Sound {
                 return@launch
             }
             _moodLoading.value = false
-            if (fresh.isNotEmpty()) {
-                val kept = queue.take(index + 1)
-                val keptIds = kept.mapTo(HashSet()) { it.id }
-                val upcoming = fresh.filter { it.id !in keptIds }
-                if (upcoming.isNotEmpty()) {
-                    queue = kept + upcoming
-                    ordered = null
-                    shuffled = false
-                    // Release any stale preloaded item on the spare deck ONLY if not mid-crossfade
-                    if (fadeJob == null && preloadedId != null && preloadedId != queue.getOrNull(nextIndex())?.id) {
-                        outgoing.pause()
-                        outgoing.replaceCurrentItemWithPlayerItem(null)
-                    }
-                    invalidatePlan()
-                    ahead()
-                    checkMix()
-                    tell()
+            val kept = queue.take(index + 1)
+            val keptIds = kept.mapTo(HashSet()) { it.id }
+            val upcoming = fresh.filter { it.id !in keptIds }
+            if (upcoming.isNotEmpty()) {
+                queue = kept + upcoming
+                ordered = null
+                shuffled = false
+                // Release any stale preloaded item on the spare deck ONLY if not mid-crossfade
+                if (fadeJob == null && preloadedId != null && preloadedId != queue.getOrNull(nextIndex())?.id) {
+                    outgoing.pause()
+                    outgoing.replaceCurrentItemWithPlayerItem(null)
+                    preloadedId = null
+                    preloadedUrl = null
+                    preloadedStartMs = 0L
                 }
+                invalidatePlan()
+                ahead()
+                checkMix()
+                tell()
+                _moodStatus.value = MoodStatus(mood, MoodStatus.State.READY, upcoming.size, ++moodStatusSeq)
+            } else {
+                _moodStatus.value = MoodStatus(mood, MoodStatus.State.EMPTY, 0, ++moodStatusSeq)
             }
         }
     }
@@ -306,6 +314,7 @@ actual object Sound {
         moodJob?.cancel(); moodJob = null
         _queueMood.value = null
         _moodLoading.value = false
+        _moodStatus.value = null
         cancelFade()
         player.pause()
         done()
@@ -440,6 +449,7 @@ actual object Sound {
         moodJob?.cancel(); moodJob = null
         _queueMood.value = null
         _moodLoading.value = false
+        _moodStatus.value = null
         cancelFade()
         queue = songs; this.index = index.coerceIn(0, songs.size - 1)
         shuffled = false; ordered = null

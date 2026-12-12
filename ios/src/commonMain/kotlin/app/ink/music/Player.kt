@@ -174,44 +174,109 @@ private fun moodSprite(m: Tube.UpMood): List<String> = when (m) {
     Tube.UpMood.PARTY -> MOOD_PARTY
 }
 
+private val MOOD_OK = listOf("....#", "...##", "#.##.", ".##..", "..#..")
+private val MOOD_NONE = listOf(".#.", ".#.", ".#.", "...", ".#.")
+
 /**
  * Airy pixel mood selector for Up Next radio: picks YouTube Music mood/vibe queues (all, sleep, chill, excited,
- * sad, focus, party) with clear monochrome pixel sprites and uncrowded short labels.
+ * sad, focus, party) with clear monochrome pixel sprites, uncrowded short labels, and a pixel-style
+ * switching -> switched status strip right beneath.
  */
 @Composable
 fun MoodBar(song: Song?, modifier: Modifier = Modifier) {
     if (song == null || song.kind == "station" || song.kind == "episode") return
     val active by Sound.queueMood.collectAsState()
     val loading by Sound.moodLoading.collectAsState()
+    val status by Sound.moodStatus.collectAsState()
     val chosen = active ?: Tube.UpMood.ALL
     val scroll = rememberScrollState()
-    Row(
-        modifier.horizontalScroll(scroll),
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Tube.UpMood.entries.forEach { m ->
-            val on = chosen == m && active != null
-            val col = if (on) Ink.ink else OFF
-            val text = if (on && loading) "${m.label.uppercase()}..." else m.label.uppercase()
-            Column(
-                Modifier
-                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.setQueueMood(m) })
-                    .padding(horizontal = 2.dp, vertical = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Sprite(moodSprite(m), col, 2.dp)
-                    Spacer(Modifier.width(5.dp))
-                    BasicText(text, style = pixel(11.sp, col), maxLines = 1)
-                }
-                Spacer(Modifier.height(3.dp))
-                Box(
+    var shownStatus by remember { mutableStateOf<MoodStatus?>(null) }
+    var pulseFrame by remember { mutableIntStateOf(0) }
+    LaunchedEffect(status?.seq, status?.state) {
+        val st = status
+        if (st == null) {
+            shownStatus = null
+            return@LaunchedEffect
+        }
+        shownStatus = st
+        if (st.state == MoodStatus.State.LOADING) {
+            while (true) {
+                delay(240)
+                pulseFrame = (pulseFrame + 1) % 3
+            }
+        } else {
+            delay(2_800)
+            if (shownStatus?.seq == st.seq) shownStatus = null
+        }
+    }
+    Column(modifier) {
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(scroll),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Tube.UpMood.entries.forEach { m ->
+                val on = chosen == m && active != null
+                val col = if (on) Ink.ink else OFF
+                val text = if (on && loading) "${m.label.uppercase()}..." else m.label.uppercase()
+                Column(
                     Modifier
-                        .width(if (on) 18.dp else 0.dp)
-                        .height(1.5.dp)
-                        .background(if (on) Ink.ink else Color.Transparent),
-                )
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.setQueueMood(m) })
+                        .padding(horizontal = 2.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Sprite(moodSprite(m), col, 2.dp)
+                        Spacer(Modifier.width(5.dp))
+                        BasicText(text, style = pixel(11.sp, col), maxLines = 1)
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Box(
+                        Modifier
+                            .width(if (on) 18.dp else 0.dp)
+                            .height(1.5.dp)
+                            .background(if (on) Ink.ink else Color.Transparent),
+                    )
+                }
+            }
+        }
+        AnimatedVisibility(
+            visible = shownStatus != null,
+            enter = fadeIn(tween(Motion.ENTER, easing = Motion.expo)) + expandVertically(tween(Motion.ENTER, easing = Motion.expo)),
+            exit = fadeOut(tween(Motion.EXIT, easing = Motion.expo)) + shrinkVertically(tween(Motion.EXIT, easing = Motion.expo)),
+        ) {
+            val st = shownStatus ?: return@AnimatedVisibility
+            val label = when (st.state) {
+                MoodStatus.State.LOADING -> "TUNING ${st.mood.label.uppercase()}..."
+                MoodStatus.State.READY -> "${st.mood.label.uppercase()} READY · ${st.count} TRACKS"
+                MoodStatus.State.EMPTY -> "NO ${st.mood.label.uppercase()} TRACKS FOUND"
+            }
+            val tone = when (st.state) {
+                MoodStatus.State.LOADING -> Ink.ink.copy(alpha = 0.85f)
+                MoodStatus.State.READY -> Ink.ink
+                MoodStatus.State.EMPTY -> Ink.mid
+            }
+            Row(
+                Modifier
+                    .padding(top = 4.dp)
+                    .border(1.dp, if (st.state == MoodStatus.State.READY) Ink.ink.copy(alpha = 0.45f) else Ink.line)
+                    .background(Ink.black.copy(alpha = 0.65f))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                when (st.state) {
+                    MoodStatus.State.LOADING -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                            for (i in 0..2) {
+                                Box(Modifier.size(4.dp).background(if (i == pulseFrame) Ink.ink else Ink.dim))
+                            }
+                        }
+                    }
+                    MoodStatus.State.READY -> Sprite(MOOD_OK, Ink.ink, 1.5.dp)
+                    MoodStatus.State.EMPTY -> Sprite(MOOD_NONE, Ink.mid, 1.5.dp)
+                }
+                Spacer(Modifier.width(7.dp))
+                BasicText(label, style = pixel(10.sp, tone), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -336,6 +401,7 @@ fun Player(n: Now, onClose: () -> Unit) {
         val sing by Lyrics.on.collectAsState()
         val romanOn by Lyrics.roman.collectAsState()
         val transOn by Lyrics.transOn.collectAsState()
+        val transMode by Lyrics.transMode.collectAsState()
         val translating by Lyrics.translating.collectAsState()
         val lines = rememberLines(n.song, sing)
         val lyric = rememberLyric(n, lines)
@@ -363,6 +429,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                     sing = sing,
                     romanOn = romanOn,
                     transOn = transOn,
+                    transMode = transMode,
                     translating = translating,
                     lines = lines,
                     lyric = lyric,
@@ -437,11 +504,19 @@ fun Player(n: Now, onClose: () -> Unit) {
                                             Lyrics.toggleRoman()
                                         }
                                         Word(
-                                            if (translating) "TRANS..." else "TRANS",
+                                            when {
+                                                translating -> "TRANS..."
+                                                transMode == Lyrics.TRANS_HUMAN -> "TRANS · HUMAN"
+                                                else -> "TRANS"
+                                            },
                                             pixel(12.sp, if (transOn) Ink.ink else OFF),
                                             touch = 8.dp,
                                         ) {
-                                            Lyrics.toggleTrans()
+                                            if (transOn && !translating && lines != null && Lyrics.needsTranslation(n.song, lines)) {
+                                                Lyrics.invalidateTranslationNegCache()
+                                            } else {
+                                                Lyrics.toggleTrans()
+                                            }
                                         }
                                     }
                                     LyricsBlock(
@@ -602,6 +677,7 @@ private fun WidePlayer(
     sing: Boolean,
     romanOn: Boolean,
     transOn: Boolean,
+    transMode: String,
     translating: Boolean,
     lines: List<Line>?,
     lyric: Lyric?,
@@ -784,8 +860,21 @@ private fun WidePlayer(
                             Word("ROMAN", pixel(13.sp, if (romanOn) Ink.ink else OFF), Modifier.padding(end = 18.dp), touch = 6.dp) {
                                 Lyrics.toggleRoman()
                             }
-                            Word(if (translating) "TRANS..." else "TRANS", pixel(13.sp, if (transOn) Ink.ink else OFF), Modifier.padding(end = 20.dp), touch = 6.dp) {
-                                Lyrics.toggleTrans()
+                            Word(
+                                when {
+                                    translating -> "TRANS..."
+                                    transMode == Lyrics.TRANS_HUMAN -> "TRANS · HUMAN"
+                                    else -> "TRANS"
+                                },
+                                pixel(13.sp, if (transOn) Ink.ink else OFF),
+                                Modifier.padding(end = 20.dp),
+                                touch = 6.dp,
+                            ) {
+                                if (transOn && !translating && lines != null && Lyrics.needsTranslation(n.song, lines)) {
+                                    Lyrics.invalidateTranslationNegCache()
+                                } else {
+                                    Lyrics.toggleTrans()
+                                }
                             }
                         }
                         Word("STOP", pixel(13.sp, if (n.playing) SAID else OFF), touch = 6.dp) { Sound.stop(); onClose() }
@@ -1930,8 +2019,8 @@ fun rememberLines(s: Song, on: Boolean): List<Line>? {
     val transMode by Lyrics.transMode.collectAsState()
     val transGen by Lyrics.transGeneration.collectAsState()
     var lastKey by remember { mutableStateOf("") }
-    val songKey = "${s.id}|${s.title}|${s.artist}|${s.duration}|$on"
-    val lines by produceState<List<Line>?>(null, s.id, s.title, s.artist, s.duration, on, transMode, transGen) {
+    val songKey = "${s.id}|${s.title}|${s.artist}|$on"
+    val lines by produceState<List<Line>?>(null, s.id, s.title, s.artist, on, transMode, transGen) {
         if (lastKey != songKey) {
             value = null
             lastKey = songKey
@@ -1947,7 +2036,7 @@ fun rememberLines(s: Song, on: Boolean): List<Line>? {
             delay(60_000)   // out of reach: asked again in a minute
         }
         value = base
-        if (transMode != Lyrics.TRANS_OFF && !base.isNullOrEmpty() && (base.none { it.translation.isNotBlank() } || Lyrics.needsUpgrade(s))) {
+        if (transMode != Lyrics.TRANS_OFF && !base.isNullOrEmpty() && Lyrics.needsTranslation(s, base)) {
             val withTrans = Here.off { runCatching { Lyrics.translateIfNeeded(s, base, transMode) }.getOrNull() }
             if (withTrans != null && withTrans.any { it.translation.isNotBlank() }) {
                 value = withTrans

@@ -25,22 +25,28 @@ import platform.AVFoundation.AVPlayer
 import platform.AVFoundation.AVPlayerActionAtItemEndNone
 import platform.AVFoundation.AVPlayerItem
 import platform.AVFoundation.AVPlayerItemDidPlayToEndTimeNotification
+import platform.AVFoundation.AVPlayerItemFailedToPlayToEndTimeNotification
 import platform.AVFoundation.AVPlayerItemPlaybackStalledNotification
 import platform.AVFoundation.AVPlayerItemStatusFailed
+import platform.AVFoundation.AVPlayerItemStatusReadyToPlay
 import platform.AVFoundation.AVPlayerLayer
+import platform.AVFoundation.AVPlayerTimeControlStatusPlaying
 import platform.AVFoundation.actionAtItemEnd
 import platform.AVFoundation.allowsExternalPlayback
 import platform.AVFoundation.automaticallyWaitsToMinimizeStalling
 import platform.AVFoundation.currentItem
 import platform.AVFoundation.currentTime
+import platform.AVFoundation.duration
 import platform.AVFoundation.muted
 import platform.AVFoundation.pause
 import platform.AVFoundation.play
 import platform.AVFoundation.presentationSize
 import platform.AVFoundation.preventsDisplaySleepDuringVideoPlayback
+import platform.AVFoundation.rate
 import platform.AVFoundation.replaceCurrentItemWithPlayerItem
 import platform.AVFoundation.seekToTime
 import platform.AVFoundation.status
+import platform.AVFoundation.timeControlStatus
 import platform.CoreGraphics.CGRectGetHeight
 import platform.CoreGraphics.CGRectGetWidth
 import platform.CoreGraphics.CGRectMake
@@ -127,6 +133,7 @@ private class LoopHolder(
     var onWake: () -> Unit,
 ) {
     var shouldPlay: Boolean = false
+    var wakeSettling: Boolean = false
     private val observers = mutableListOf<Any>()
 
     init {
@@ -134,8 +141,10 @@ private class LoopHolder(
         val q = NSOperationQueue.mainQueue
         observers += nc.addObserverForName(AVPlayerItemDidPlayToEndTimeNotification, null, q) { note ->
             if (note?.`object` === player.currentItem && shouldPlay) {
-                player.seekToTime(CMTimeMakeWithSeconds(0.0, 600))
-                player.play()
+                val zero = CMTimeMake(0, 1)
+                player.seekToTime(CMTimeMakeWithSeconds(0.0, 600), toleranceBefore = zero, toleranceAfter = zero) { finished ->
+                    if (finished && shouldPlay) player.play()
+                }
             }
         }
         observers += nc.addObserverForName(AVPlayerItemPlaybackStalledNotification, null, q) { note ->
@@ -143,8 +152,15 @@ private class LoopHolder(
                 player.play()
             }
         }
+        observers += nc.addObserverForName(AVPlayerItemFailedToPlayToEndTimeNotification, null, q) { note ->
+            if (note?.`object` === player.currentItem && shouldPlay) {
+                forceReloadItem()
+            }
+        }
         observers += nc.addObserverForName(UIApplicationDidEnterBackgroundNotification, null, q) { _ ->
-            // Hide immediately when entering background/lock so stale black surfaces never obscure album art
+            // Pause & hide immediately when entering background/lock so stale black surfaces never obscure album art
+            wakeSettling = true
+            player.pause()
             view.surfaceReady = false
             view.applyVisibility()
             onSurfaceChanged(false)
@@ -159,6 +175,10 @@ private class LoopHolder(
     }
 
     fun recoverSurfaceAndResume(rebindLayer: Boolean) {
+        wakeSettling = true
+        view.surfaceReady = false
+        view.applyVisibility()
+        onSurfaceChanged(false)
         if (rebindLayer) {
             // Re-binding layer.player forces CoreAnimation to recreate the VideoToolbox render surface after lock/background
             CATransaction.begin()
@@ -179,21 +199,22 @@ private class LoopHolder(
             val zero = CMTimeMake(0, 1)
             player.seekToTime(t, toleranceBefore = zero, toleranceAfter = zero)
         }
-        if (!layer.readyForDisplay) {
-            view.surfaceReady = false
-            view.applyVisibility()
-            onSurfaceChanged(false)
-        }
         onWake()
     }
 
     fun forceReloadItem() {
+        wakeSettling = true
+        view.surfaceReady = false
+        view.applyVisibility()
+        onSurfaceChanged(false)
         val prevSec = CMTimeGetSeconds(player.currentTime()).takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
         val fresh = AVPlayerItem(uRL = sourceUrl)
         player.replaceCurrentItemWithPlayerItem(fresh)
         if (prevSec > 0.05) {
             val zero = CMTimeMake(0, 1)
-            player.seekToTime(CMTimeMakeWithSeconds(prevSec, 600), toleranceBefore = zero, toleranceAfter = zero)
+            player.seekToTime(CMTimeMakeWithSeconds(prevSec, 600), toleranceBefore = zero, toleranceAfter = zero) { finished ->
+                if (finished && shouldPlay) player.play()
+            }
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -208,7 +229,11 @@ private class LoopHolder(
         if (item == null || item.status == AVPlayerItemStatusFailed) {
             player.replaceCurrentItemWithPlayerItem(AVPlayerItem(uRL = sourceUrl))
         }
-        if (shouldPlay) player.play() else player.pause()
+        if (shouldPlay) {
+            if (player.rate == 0f) player.play()
+        } else {
+            player.pause()
+        }
     }
 
     fun release() {
@@ -234,20 +259,22 @@ actual fun VideoLoop(
     val readyCallback by rememberUpdatedState(onReadyChange)
     val isPlaying by rememberUpdatedState(playing)
     val mixing by Automix.mixing.collectAsState()
-    // Off-main check for local .mp4 cache; if uncached during an active AutoMix fade, download via Here.off
-    // rather than spinning up a competing remote HLS AVPlayer while audio is crossfading.
+    // Off-main check for local .mp4 cache; start fast with HLS if uncached (outside AutoMix), and promote cleanly
+    // to local .mp4 once downloaded so long sessions never hit HLS segment lease expiry.
     val resolvedSource by produceState<String?>(null, url, mixing != null) {
-        if (value != null) return@produceState
         val local = Here.off { MotionFileCache.cachedPath(url) }
         if (local != null) {
             value = local
-        } else if (mixing != null) {
+            return@produceState
+        }
+        if (mixing != null) {
             val downloaded = withContext(Dispatchers.IO) { MotionFileCache.videoPath(url) }
             if (downloaded != null) value = downloaded
-        } else {
-            value = url
-            MotionFileCache.prefetch(url)
+            return@produceState
         }
+        value = url
+        val downloaded = withContext(Dispatchers.IO) { MotionFileCache.videoPath(url) }
+        if (downloaded != null) value = downloaded
     }
     val playSource = resolvedSource ?: return
     val isLocalFile = !playSource.startsWith("http")
@@ -279,7 +306,7 @@ actual fun VideoLoop(
         LaunchedEffect(url, isLocalFile, wakeGen) {
             holder.onSurfaceChanged = { readyCallback(it) }
             var waited = 0
-            while (!holder.layer.readyForDisplay && waited < 600) {
+            while ((!holder.layer.readyForDisplay || holder.player.currentItem?.status != AVPlayerItemStatusReadyToPlay) && waited < 900) {
                 delay(30)
                 waited += 30
             }
@@ -287,29 +314,79 @@ actual fun VideoLoop(
             if (!holder.layer.readyForDisplay && wakeGen > 0) {
                 holder.forceReloadItem()
                 var reloadWait = 0
-                while (!holder.layer.readyForDisplay && reloadWait < 1_500) {
+                while ((!holder.layer.readyForDisplay || holder.player.currentItem?.status != AVPlayerItemStatusReadyToPlay) && reloadWait < 1_500) {
                     delay(30)
                     reloadWait += 30
                 }
             }
             if (holder.layer.readyForDisplay) {
+                val startPts = CMTimeGetSeconds(holder.player.currentTime()).let { if (it.isNaN()) 0.0 else it }
                 var frameWait = 0
-                while (frameWait < 400) {
+                while (frameWait < 550) {
                     val (vw, vh) = holder.player.currentItem?.presentationSize?.useContents { width to height } ?: (0.0 to 0.0)
-                    val pts = CMTimeGetSeconds(holder.player.currentTime())
-                    if (vw > 0.0 && vh > 0.0 && (!isPlaying || pts > 0.03)) break
+                    val pts = CMTimeGetSeconds(holder.player.currentTime()).let { if (it.isNaN()) 0.0 else it }
+                    val moved = if (holder.wakeSettling && isPlaying) {
+                        kotlin.math.abs(pts - startPts) > 0.03 || frameWait >= 150
+                    } else {
+                        !isPlaying || pts > 0.03
+                    }
+                    if (vw > 0.0 && vh > 0.0 && moved) break
                     delay(25)
                     frameWait += 25
                 }
+                holder.wakeSettling = false
                 holder.view.surfaceReady = true
                 holder.view.setNeedsLayout()
                 holder.view.layoutIfNeeded()
                 holder.view.applyVisibility()
                 readyCallback(true)
             } else {
+                holder.wakeSettling = false
                 holder.view.surfaceReady = false
                 holder.view.applyVisibility()
                 readyCallback(false)
+            }
+
+            // Watchdog: keep looping reliably if iOS pauses/stalls HLS or misses an end-of-item notification
+            var prevPts = -1.0
+            var stalledTicks = 0
+            while (true) {
+                delay(1_200)
+                if (!isPlaying) {
+                    stalledTicks = 0
+                    continue
+                }
+                val item = holder.player.currentItem
+                if (item == null || item.status == AVPlayerItemStatusFailed) {
+                    holder.forceReloadItem()
+                    stalledTicks = 0
+                    continue
+                }
+                val dur = CMTimeGetSeconds(item.duration).let { if (it.isNaN() || it <= 0.0) 0.0 else it }
+                val pts = CMTimeGetSeconds(holder.player.currentTime()).let { if (it.isNaN()) 0.0 else it }
+                if (dur > 0.5 && pts >= dur - 0.12) {
+                    val zero = CMTimeMake(0, 1)
+                    holder.player.seekToTime(CMTimeMakeWithSeconds(0.0, 600), toleranceBefore = zero, toleranceAfter = zero) { finished ->
+                        if (finished && holder.shouldPlay) holder.player.play()
+                    }
+                    stalledTicks = 0
+                    prevPts = 0.0
+                    continue
+                }
+                val moving = holder.player.timeControlStatus == AVPlayerTimeControlStatusPlaying &&
+                    holder.player.rate > 0f &&
+                    (prevPts < 0.0 || kotlin.math.abs(pts - prevPts) > 0.02)
+                if (!moving) {
+                    stalledTicks++
+                    holder.player.play()
+                    if (stalledTicks >= 3) {
+                        holder.forceReloadItem()
+                        stalledTicks = 0
+                    }
+                } else {
+                    stalledTicks = 0
+                }
+                prevPts = pts
             }
         }
 
@@ -325,7 +402,7 @@ actual fun VideoLoop(
             update = { view ->
                 holder.shouldPlay = playing
                 view.targetAlpha = alpha.toDouble()
-                if (holder.layer.readyForDisplay && !view.surfaceReady) {
+                if (!holder.wakeSettling && holder.layer.readyForDisplay && !view.surfaceReady) {
                     view.surfaceReady = true
                 } else if (!holder.layer.readyForDisplay && view.surfaceReady) {
                     view.surfaceReady = false

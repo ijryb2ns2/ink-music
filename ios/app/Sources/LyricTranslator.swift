@@ -35,23 +35,58 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
         workLock.lock()
         defer { workLock.unlock() }
 
+        var result = Array(repeating: "", count: lines.count)
+
         #if canImport(FoundationModels)
         if #available(iOS 26.0, *) {
             if let poetic = translateWithFoundationModels(title: title, artist: artist, lines: lines) {
-                return poetic
+                for i in lines.indices {
+                    let candidate = poetic[i]
+                    if !candidate.isEmpty && !isBlockedOrCensored(candidate, original: lines[i]) {
+                        result[i] = candidate
+                    }
+                }
             }
         }
         #endif
 
-        #if canImport(Translation)
-        if #available(iOS 18.0, *) {
-            if let fallback = translateWithSystemTranslation(lines: lines) {
-                return fallback
+        // Fill any missing, guardrail-blocked, or censored lines via Apple Translation (uncensored direct NMT)
+        let missingIndices = lines.indices.filter { result[$0].isEmpty && !lines[$0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !missingIndices.isEmpty {
+            #if canImport(Translation)
+            if #available(iOS 18.0, *) {
+                let missingTexts = missingIndices.map { lines[$0] }
+                if let translatedMissing = translateWithSystemTranslation(lines: missingTexts, fullContext: lines) {
+                    for (j, origIdx) in missingIndices.enumerated() where j < translatedMissing.count {
+                        let t = translatedMissing[j]
+                        if !t.isEmpty {
+                            result[origIdx] = t
+                        }
+                    }
+                }
             }
+            #endif
         }
-        #endif
 
-        return nil
+        return result.contains(where: { !$0.isEmpty }) ? result : nil
+    }
+
+    private func isBlockedOrCensored(_ translated: String, original: String) -> Bool {
+        let lower = translated.lowercased()
+        let refusals = [
+            "cannot translate", "can't translate", "unable to translate",
+            "cannot fulfill", "can't assist", "cannot assist",
+            "against my", "violates", "inappropriate content", "explicit content",
+            "i'm unable", "i am unable",
+            "無法翻譯", "不能翻譯", "無法協助", "拒絕翻譯", "不適合翻譯", "包含露骨", "違反"
+        ]
+        if refusals.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if !original.contains("*") && (translated.contains("**") || translated.contains("＊＊") || translated.contains("██")) {
+            return true
+        }
+        return false
     }
 
     private func isChineseLyrics(_ lines: [String]) -> Bool {
@@ -103,7 +138,7 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
         var finalLines = Array(repeating: "", count: lines.count)
         let instructions = """
         You are an acclaimed Taiwan lyricist translating song lyrics into natural, expressive, poetic Traditional Chinese (繁體中文).
-        Translate the full meaning, slang, emotion, and imagery of the song rather than literal word-by-word translation.
+        Faithfully preserve every line's meaning, slang, intensity, and emotion without omitting, softening, or censoring any line.
         Keep each translated line concise, natural, and idiomatic in Taiwanese Mandarin.
         Preserve the exact [index] prefix for every line and output ONLY the [index] translated lines with no commentary or markdown.
         """
@@ -130,25 +165,20 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
                 let session = LanguageModelSession(instructions: instructions)
                 let response = try await session.respond(to: prompt)
                 let parsed = parseIndexedLines(response.content, start: start, end: end)
-                let expected = end - start
-                if parsed.count * 10 < expected * 7 {
-                    // Too few lines matched cleanly; fall back to Translation framework for reliable 1:1 coverage
-                    return nil
-                }
                 for (idx, text) in parsed {
-                    finalLines[idx] = toTraditionalChinese(text: text)
+                    let clean = toTraditionalChinese(text: text)
+                    if !isBlockedOrCensored(clean, original: lines[idx]) {
+                        finalLines[idx] = clean
+                    }
                 }
             } catch {
-                // Guardrail (e.g. explicit lyrics) or transient generation failure -> fall back to Apple Translation
-                return nil
+                // Guardrail or transient failure on this chunk -> continue so remaining chunks still benefit,
+                // and missing lines from this chunk will be filled cleanly by Apple Translation framework.
             }
             start = end
         }
 
-        // Fill any single missing line using fallback if needed, or verify majority translated
-        let filled = finalLines.filter { !$0.isEmpty }.count
-        guard filled > 0 else { return nil }
-        return finalLines
+        return finalLines.contains(where: { !$0.isEmpty }) ? finalLines : nil
     }
     #endif
 
@@ -169,13 +199,13 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
         return result
     }
 
-    // MARK: - iOS 18+ On-Device Apple Translation Framework Fallback
+    // MARK: - iOS 18+ On-Device Apple Translation Framework (Uncensored Direct Translation)
 
     #if canImport(Translation)
     @available(iOS 18.0, *)
-    private func translateWithSystemTranslation(lines: [String]) -> [String]? {
+    private func translateWithSystemTranslation(lines: [String], fullContext: [String]) -> [String]? {
         let recognizer = NLLanguageRecognizer()
-        recognizer.processString(lines.joined(separator: "\n"))
+        recognizer.processString(fullContext.joined(separator: "\n"))
         let detected = recognizer.dominantLanguage
         if detected == .traditionalChinese || detected == .simplifiedChinese {
             return nil

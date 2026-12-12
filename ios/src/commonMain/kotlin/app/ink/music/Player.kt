@@ -25,6 +25,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -152,13 +154,13 @@ private fun fmtSpeed(rate: Float): String {
     return "$whole.${frac}x"
 }
 
-private val MOOD_ALL = listOf("...#...", "..###..", ".#####.", "#######", ".#####.", "..###..", "...#...")
-private val MOOD_SLEEP = listOf("..####.", ".###...", "###....", "###....", "###....", ".###...", "..####.")
-private val MOOD_CHILL = listOf(".......", "..###..", ".#####.", "#######", ".......", "##.##.#", ".##.##.")
-private val MOOD_EXCITED = listOf("...###.", "..###..", ".###...", "######.", "...###.", "..###..", ".###...")
-private val MOOD_SAD = listOf("...#...", "..###..", ".#####.", "#######", "#######", ".#####.", "..###..")
+private val MOOD_ALL = listOf("###.###", "###.###", "###.###", ".......", "###.###", "###.###", "###.###")
+private val MOOD_SLEEP = listOf("..###.#", ".###...", "###....", "###....", "###....", ".###...", "..###..")
+private val MOOD_CHILL = listOf("..#.#..", ".#.#...", ".......", "######.", "#####.#", "######.", ".####..")
+private val MOOD_EXCITED = listOf("...###.", "..###..", ".####..", "######.", "..###..", ".###...", "##.....")
+private val MOOD_SAD = listOf("..###..", ".#####.", "#######", ".......", ".#.#.#.", ".......", "#.#.#..")
 private val MOOD_FOCUS = listOf("..###..", ".#...#.", "#.....#", "#..#..#", "#.....#", ".#...#.", "..###..")
-private val MOOD_PARTY = listOf("....##.", "....###", "....#.#", "....#..", ".####..", "#####..", ".###...")
+private val MOOD_PARTY = listOf("..#####", "..#...#", "..#...#", ".##..##", "###.###", ".##..##", ".......")
 
 private fun moodSprite(m: Tube.UpMood): List<String> = when (m) {
     Tube.UpMood.ALL -> MOOD_ALL
@@ -171,8 +173,8 @@ private fun moodSprite(m: Tube.UpMood): List<String> = when (m) {
 }
 
 /**
- * Pixel-emoji mood selector for Up Next radio: picks YouTube Music mood/vibe queues (sleep, chill, excited, sad,
- * focus, party, all) with monochrome pixel sprites and zero text clutter.
+ * Airy pixel mood selector for Up Next radio: picks YouTube Music mood/vibe queues (all, sleep, chill, excited,
+ * sad, focus, party) with clear monochrome pixel sprites and uncrowded short labels.
  */
 @Composable
 fun MoodBar(song: Song?, modifier: Modifier = Modifier) {
@@ -180,32 +182,36 @@ fun MoodBar(song: Song?, modifier: Modifier = Modifier) {
     val active by Sound.queueMood.collectAsState()
     val loading by Sound.moodLoading.collectAsState()
     val chosen = active ?: Tube.UpMood.ALL
-    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Tube.UpMood.entries.forEach { m ->
-                val on = chosen == m && active != null
+    val scroll = rememberScrollState()
+    Row(
+        modifier.horizontalScroll(scroll),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Tube.UpMood.entries.forEach { m ->
+            val on = chosen == m && active != null
+            val col = if (on) Ink.ink else OFF
+            val text = if (on && loading) "${m.label.uppercase()}..." else m.label.uppercase()
+            Column(
+                Modifier
+                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.setQueueMood(m) })
+                    .padding(horizontal = 2.dp, vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Sprite(moodSprite(m), col, 2.dp)
+                    Spacer(Modifier.width(5.dp))
+                    BasicText(text, style = pixel(11.sp, col), maxLines = 1)
+                }
+                Spacer(Modifier.height(3.dp))
                 Box(
                     Modifier
-                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.setQueueMood(m) })
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Sprite(moodSprite(m), if (on) Ink.ink else OFF, 2.5.dp)
-                        if (on) {
-                            Spacer(Modifier.height(3.dp))
-                            Box(Modifier.width(10.dp).height(1.5.dp).background(Ink.ink))
-                        }
-                    }
-                }
+                        .width(if (on) 18.dp else 0.dp)
+                        .height(1.5.dp)
+                        .background(if (on) Ink.ink else Color.Transparent),
+                )
             }
         }
-        Spacer(Modifier.width(8.dp))
-        val tag = when {
-            loading -> "finding ${chosen.label}..."
-            active != null -> chosen.label.uppercase()
-            else -> "VIBE"
-        }
-        BasicText(tag, style = pixel(11.sp, if (active != null) Ink.ink else Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

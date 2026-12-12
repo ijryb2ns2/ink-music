@@ -151,7 +151,7 @@ object Lyrics {
         val better = File("$base.v3.bl")
         val miss = File("$base.v3.miss")
         val roFile = File("$base.v3.ro")
-        val zhFile = File("$base.v3.zh")
+        val zhFile = File("$base.v4.zh")
         val seconds = s.duration / 1000
         val mode = _transMode.value
 
@@ -272,7 +272,7 @@ object Lyrics {
     fun translateIfNeeded(s: Song, lines: List<Line>, mode: String): List<Line> {
         if (mode == TRANS_OFF || lines.isEmpty()) return lines
         val k = keysFor(s)
-        val zhFile = File("${k.base}.v3.zh")
+        val zhFile = File("${k.base}.v4.zh")
 
         // Check disk cache first (covers mode switches between auto <-> human only cleanly)
         val cached = applyCachedTranslation(lines, zhFile, mode)
@@ -289,55 +289,65 @@ object Lyrics {
         if (transGuard.run { cacheKey in transNegCache }) return lines
 
         // 1. Human-curated translation via NetEase `tlyric` (even when primary lyrics came from BetterLyrics / LRCLIB / YT)
+        var working = lines
+        var sourceTag = "model"
         val netease = if (cachedSource == null) askNetease(k.primaryTitle, k.artist, s.duration / 1000) else null
         if (netease != null && netease.tlyric.isNotBlank()) {
             val merged = mergeNeteaseTlyric(lines, netease.tlyric)
             if (merged.any { it.translation.isNotBlank() }) {
-                saveTranslationCache(zhFile, "netease", merged)
-                return merged
+                working = merged
+                sourceTag = "netease"
             }
         }
 
         if (mode == TRANS_HUMAN) {
+            if (working.any { it.translation.isNotBlank() }) {
+                saveTranslationCache(zhFile, "netease", working)
+                return working
+            }
             transGuard.run { transNegCache.add(cacheKey) }
             return lines
         }
 
-        // 2. On-device natural Chinese translation (iOS 26 FoundationModels -> iOS 18+ Translation)
-        val driver = LyricTranslationBridge.driver ?: return lines
-        val targets = lines.withIndex().filter { it.value.words.isNotBlank() }
-        if (targets.isEmpty()) return lines
-
-        _translating.value = true
-        val translatedTexts = try {
-            driver.translateLyrics(k.primaryTitle, k.artist, targets.map { it.value.words }, allowModel = true)
-        } finally {
-            _translating.value = false
+        // 2. On-device uncensored Chinese translation (fills all lines, or any lines NetEase skipped/masked)
+        val missingTargets = working.withIndex().filter { it.value.words.isNotBlank() && it.value.translation.isBlank() }
+        if (missingTargets.isEmpty()) {
+            if (working.any { it.translation.isNotBlank() }) saveTranslationCache(zhFile, sourceTag, working)
+            return working
         }
 
-        if (translatedTexts == null || translatedTexts.size != targets.size) {
-            transGuard.run { transNegCache.add(cacheKey) }
-            return lines
-        }
-
-        val byIdx = HashMap<Int, String>(targets.size)
-        for (j in targets.indices) {
-            val t = translatedTexts[j].trim()
-            val orig = targets[j].value.words.trim()
-            if (t.isNotBlank() && !t.equals(orig, ignoreCase = true)) {
-                byIdx[targets[j].index] = t
+        val driver = LyricTranslationBridge.driver
+        if (driver != null) {
+            _translating.value = true
+            val translatedTexts = try {
+                driver.translateLyrics(k.primaryTitle, k.artist, missingTargets.map { it.value.words }, allowModel = true)
+            } finally {
+                _translating.value = false
+            }
+            if (translatedTexts != null && translatedTexts.size == missingTargets.size) {
+                val byIdx = HashMap<Int, String>(missingTargets.size)
+                for (j in missingTargets.indices) {
+                    val t = translatedTexts[j].trim()
+                    val orig = missingTargets[j].value.words.trim()
+                    if (t.isNotBlank() && !t.equals(orig, ignoreCase = true)) {
+                        byIdx[missingTargets[j].index] = t
+                    }
+                }
+                if (byIdx.isNotEmpty()) {
+                    working = working.mapIndexed { idx, l ->
+                        byIdx[idx]?.let { zh -> l.copy(translation = zh) } ?: l
+                    }
+                }
             }
         }
-        if (byIdx.isEmpty()) {
+
+        if (working.none { it.translation.isNotBlank() }) {
             transGuard.run { transNegCache.add(cacheKey) }
             return lines
         }
 
-        val out = lines.mapIndexed { idx, l ->
-            byIdx[idx]?.let { zh -> l.copy(translation = zh) } ?: l
-        }
-        saveTranslationCache(zhFile, "model", out)
-        return out
+        saveTranslationCache(zhFile, sourceTag, working)
+        return working
     }
 
     private fun isMostlyChinese(lines: List<Line>): Boolean {
@@ -392,8 +402,11 @@ object Lyrics {
                 }
                 if (bestIdx >= 0) {
                     used.add(bestIdx)
-                    matched++
-                    l.copy(translation = cleanTrans[bestIdx].words)
+                    val zh = cleanTrans[bestIdx].words
+                    if (!isCensoredTranslation(zh, l.words)) {
+                        matched++
+                        l.copy(translation = zh)
+                    } else l
                 } else l
             }
             val minRequired = if (lines.count { it.words.isNotBlank() } <= 3) 1 else 2
@@ -406,9 +419,17 @@ object Lyrics {
         val count = minOf(origNonBlank.size, cleanTrans.size)
         val byIdx = HashMap<Int, String>(count)
         for (i in 0 until count) {
-            byIdx[origNonBlank[i].index] = cleanTrans[i].words
+            val zh = cleanTrans[i].words
+            if (!isCensoredTranslation(zh, origNonBlank[i].value.words)) {
+                byIdx[origNonBlank[i].index] = zh
+            }
         }
         return lines.mapIndexed { idx, l -> byIdx[idx]?.let { l.copy(translation = it) } ?: l }
+    }
+
+    private fun isCensoredTranslation(zh: String, orig: String): Boolean {
+        if (orig.contains('*')) return false
+        return zh.contains("**") || zh.contains("＊＊") || zh.contains("口口") || zh.contains("██")
     }
 
     private fun isNeteaseMetaLine(words: String): Boolean {

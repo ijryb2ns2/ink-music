@@ -528,7 +528,10 @@ actual object Sound {
                             scope.launch {
                                 val q = queue.toMutableList()
                                 if (index == at && q.getOrNull(at)?.id == resolved.id) {
-                                    val updated = polished.copy(id = resolved.id)
+                                    val updated = polished.copy(
+                                        id = resolved.id,
+                                        duration = resolved.duration.takeIf { it > 0 } ?: polished.duration,
+                                    )
                                     q[at] = updated
                                     queue = q
                                     if (heardOf?.id == resolved.id) heardOf = updated
@@ -732,6 +735,19 @@ actual object Sound {
             Automix.setPoint(null)
             return
         }
+        // Early-warm next YouTube stream + AudioAnalysis 35 s ahead so intro/beat/key analysis finishes before cutMs
+        if (pos >= (plan.cutMs - 35_000L).coerceAtLeast(0L) && nextSong.kind == "youtube" &&
+            Tube.cachedStream(nextSong.id) == null && preloadingId != nextSong.id && preloadedId != nextSong.id
+        ) {
+            preloadingId = nextSong.id
+            Here.work.launch {
+                runCatching { Tube.stream(nextSong.id) }
+                scope.launch {
+                    if (preloadingId == nextSong.id) preloadingId = null
+                    checkMix()
+                }
+            }
+        }
         // pre-load next track on spare player 14 s ahead (local mix-cache file when available)
         if (pos >= plan.cutMs - 14_000L && preloadedId != nextSong.id) {
             val cached = AudioAnalysis.cachedPath(nextSong.id)?.let { NSURL.fileURLWithPath(it) }
@@ -905,6 +921,7 @@ actual object Sound {
         fadeJob = scope.launch {
             var elapsed = 0L
             var waited = 0L
+            var syncedOnce = false
             var last = nowMs()
             while (elapsed < fadeMs) {
                 delay(25)
@@ -914,7 +931,6 @@ actual object Sound {
                 val incomingPlaying = player.timeControlStatus == AVPlayerTimeControlStatusPlaying
                 if (elapsed == 0L && !incomingPlaying && player.rate > 0f && waited < 4_000L) {
                     waited += dt
-                    Automix.syncStart(0L)
                     if (!muted) {
                         player.volume = 0f
                         outgoing.volume = 1f
@@ -922,8 +938,12 @@ actual object Sound {
                     continue
                 }
                 if (incomingPlaying || (waited >= 4_000L && player.rate > 0f)) {
+                    if (!syncedOnce) {
+                        Automix.syncStart(elapsed)
+                        syncedOnce = true
+                    }
                     elapsed += dt
-                } else {
+                } else if (syncedOnce) {
                     Automix.syncStart(elapsed)
                 }
                 val k = (elapsed.toDouble() / fadeMs).coerceIn(0.0, 1.0)
@@ -1150,9 +1170,14 @@ actual object Sound {
 
     private fun position(): Long = CMTimeGetSeconds(player.currentTime()).takeIf { !it.isNaN() }?.times(1000)?.toLong() ?: 0L
 
-    /** How long the song's known to be: its own, else the stream's once it says (an episode's feed may not). */
-    private fun length(s: Song): Long = if (s.kind == "station") 0L else s.duration.takeIf { it > 0 }
-        ?: player.currentItem?.duration?.let { CMTimeGetSeconds(it) }?.takeIf { !it.isNaN() && it > 0 }?.times(1000)?.toLong() ?: 0L
+    /** Authoritative playable duration: the active AVPlayerItem's duration once loaded, else the track metadata duration. */
+    private fun length(s: Song): Long {
+        if (s.kind == "station") return 0L
+        val itemDur = player.currentItem?.duration?.let { CMTimeGetSeconds(it) }
+            ?.takeIf { !it.isNaN() && it > 5.0 }?.times(1000)?.toLong() ?: 0L
+        if (itemDur > 0L) return itemDur
+        return s.duration.takeIf { it > 0 } ?: 0L
+    }
 
     /** Every half second while it plays: the listen counted on, an episode's place kept now and then. */
     private fun count() {

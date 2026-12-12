@@ -321,14 +321,14 @@ fun Player(n: Now, onClose: () -> Unit) {
         val accent by animateColorAsState(stationColor ?: cover?.accent ?: Ink.ink, tween(Motion.ENTER), label = "accent")
         val mixing by Automix.mixing.collectAsState()
         val mixMode by Automix.mode.collectAsState()
-        val mixThrough by produceState<Float?>(null, mixing, n.playing) {
+        val mixThrough by produceState<Float?>(null, mixing) {
             val m = mixing
             if (m == null) { value = null; return@produceState }
             while (true) {
                 val t = m.through(nowMs())
                 value = t
-                if (t == null || !n.playing) break
-                delay(33)
+                if (t == null) break
+                delay(16)
             }
         }
         val frost = rememberHazeState()
@@ -1248,13 +1248,14 @@ private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing?
     val late by produceState(false, t.song.albumId) { delay(1_500); value = true }
     val activeMix = mixing?.takeIf { it.intoId == t.song.id }
     val through = if (activeMix != null) mixThrough else null
+    val smooth = through?.let { v -> val c = v.coerceIn(0f, 1f); c * c * (3f - 2f * c) }
     val prevCover = activeMix?.fromCover?.let { rememberCover(it, 1200) }
-    val inAlpha = if (through != null) (0.25f + 0.75f * through).coerceIn(0f, 1f) else 1f
-    val inScale = if (through != null) 0.96f + 0.04f * through else 1f
+    val inAlpha = smooth ?: 1f
+    val inScale = if (smooth != null) 0.96f + 0.04f * smooth else 1f
     Box(modifier.size(side)) {
-        if (through != null && activeMix != null) {
-            val outAlpha = (1f - through).coerceIn(0f, 1f)
-            val outScale = 1f - 0.04f * through
+        if (smooth != null && activeMix != null) {
+            val outAlpha = (1f - smooth * smooth).coerceIn(0f, 1f)
+            val outScale = 1f - 0.04f * smooth
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = outAlpha; scaleX = outScale; scaleY = outScale }) {
                 if (prevCover != null) Image(prevCover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = FilterQuality.Low)
                 else NameCover(activeMix.fromAlbum.ifEmpty { activeMix.fromTitle }, side)
@@ -1422,7 +1423,7 @@ private fun BackdropLayerContent(
                 strength = if (look == Look.AS_IS || look == Look.PLAIN) 0.6f else look.alpha.coerceAtLeast(0.45f),
                 modifier = Modifier.fillMaxSize(),
                 mixAlpha = weight,
-                onShown = { canvasShown = true },
+                onShown = { canvasShown = it },
             )
             if (canvasShown) Box(
                 Modifier.fillMaxSize().graphicsLayer { alpha = weight }.background(

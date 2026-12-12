@@ -509,7 +509,7 @@ fun MovingCover(artist: String, album: String, title: String, playing: Boolean, 
     val u = url ?: return
     var ready by remember(u) { mutableStateOf(false) }
     val alpha by animateFloatAsState(if (ready) 1f else 0f, if (ready) tween(700) else snap(), label = "moving-cover")
-    VideoLoop(u, playing, alpha = alpha, modifier = modifier) { ready = true }
+    VideoLoop(u, playing, alpha = alpha, modifier = modifier) { ready = it }
 }
 
 /** Moving artist clip (Apple Music artist editorialVideo) over the artist header, always looping while on screen. */
@@ -524,7 +524,7 @@ fun ArtistVideo(name: String, modifier: Modifier = Modifier, onShown: () -> Unit
     var ready by remember(u) { mutableStateOf(false) }
     LaunchedEffect(ready) { if (ready) onShown() }
     val alpha by animateFloatAsState(if (ready) 1f else 0f, if (ready) tween(800) else snap(), label = "artist-video")
-    VideoLoop(u, playing = true, alpha = alpha, modifier = modifier) { ready = true }
+    VideoLoop(u, playing = true, alpha = alpha, modifier = modifier) { ready = it }
 }
 
 /**
@@ -541,7 +541,7 @@ fun CanvasBehind(
     strength: Float,
     modifier: Modifier = Modifier,
     mixAlpha: Float = 1f,
-    onShown: () -> Unit = {},
+    onShown: (Boolean) -> Unit = {},
 ) {
     val on by Moving.on.collectAsState()
     val canvasOn by Moving.canvasOn.collectAsState()
@@ -556,7 +556,7 @@ fun CanvasBehind(
     }
     val u = url ?: return
     var ready by remember(u) { mutableStateOf(false) }
-    LaunchedEffect(ready) { if (ready) onShown() }
+    LaunchedEffect(ready) { onShown(ready) }
     val come by animateFloatAsState(if (ready) 1f else 0f, if (ready) tween(700) else snap(), label = "canvas-behind")
-    VideoLoop(u, playing, alpha = (come * strength * mixAlpha).coerceIn(0f, 1f), modifier = modifier) { ready = true }
+    VideoLoop(u, playing, alpha = (come * strength * mixAlpha).coerceIn(0f, 1f), modifier = modifier) { ready = it }
 }

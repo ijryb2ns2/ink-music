@@ -155,6 +155,16 @@ object Tube {
         url.isNullOrBlank() || "i.ytimg.com" in url || isNonSquareGoogleThumb(url)
 
     private val featSuffixRe = Regex("""\s*(?:[\[(]\s*(?:feat\.?|ft\.?|with)\b[^)\]]*[\])]|\b(?:feat\.?|ft\.?)\s+.*)$""", RegexOption.IGNORE_CASE)
+    private val variantVersionRe = Regex("""\b(?:extended|slowed|sped\s*up|reverb|nightcore|mashup|remix|live|acoustic|karaoke|instrumental|acapella|a\s*capella|8d|loop|hour|medley|cover)\b""", RegexOption.IGNORE_CASE)
+
+    private fun variantTags(raw: String): Set<String> =
+        variantVersionRe.findAll(raw).map { it.value.lowercase().replace(Regex("""\s+"""), " ") }.toSet()
+
+    private fun sameVariant(origTitle: String, resTitle: String): Boolean {
+        val origTags = variantTags(origTitle)
+        val resTags = variantTags(resTitle)
+        return resTags.all { it in origTags }
+    }
 
     private fun baseTrackTitle(raw: String): String {
         val cleaned = cleanYtTitle(raw).ifEmpty { raw }
@@ -184,6 +194,8 @@ object Tube {
     private fun isCompatibleUpgrade(orig: Song, resolved: Song): Boolean {
         if (orig.id == resolved.id) return true
         if (orig.albumId.startsWith("MPREb") && !hasVideoMarkers(orig.title) && !isCleanTitle(orig.title)) return false
+        if (!sameVariant(orig.title, resolved.title)) return false
+        if (orig.duration > 0L && resolved.duration > 0L && kotlin.math.abs(resolved.duration - orig.duration) > 25_000L) return false
         val origTitles = trackTitleOptions(orig.title)
         val resTitles = trackTitleOptions(resolved.title)
         if (origTitles.isNotEmpty() && resTitles.isNotEmpty() && origTitles.none { it in resTitles }) return false
@@ -285,6 +297,7 @@ object Tube {
             .distinct()
 
         fun sameTrack(t: InnerTube.Track): Boolean {
+            if (!sameVariant(s.title, t.title)) return false
             val candidates = trackTitleOptions(t.title)
             return foldedTitles.any { it in candidates }
         }
@@ -295,15 +308,15 @@ object Tube {
         }
         fun sameDuration(t: InnerTube.Track): Boolean {
             if (s.duration <= 0L || t.seconds <= 0) return true
-            return kotlin.math.abs(t.seconds * 1000L - s.duration) <= 45_000L
+            return kotlin.math.abs(t.seconds * 1000L - s.duration) <= 25_000L
         }
 
         var candidate: InnerTube.Track? = null
         if (!alreadyOfficialSquare && s.albumId.startsWith("MPREb") && !isCleanTitle(s.title)) {
             val albumTracks = runCatching { api.album(s.albumId).second }.getOrDefault(emptyList())
                 .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
-            candidate = albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isVideoThumbUrl(it.art) && !isCleanTitle(it.title) }
-                ?: albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isCleanTitle(it.title) }
+            candidate = albumTracks.firstOrNull { sameTrack(it) && sameDuration(it) && !it.isVideo && !isVideoThumbUrl(it.art) && !isCleanTitle(it.title) }
+                ?: albumTracks.firstOrNull { sameTrack(it) && sameDuration(it) && !it.isVideo && !isCleanTitle(it.title) }
         }
         if (candidate == null || !candidate.isExplicit) {
             val q = if (primaryArtist.isNotEmpty()) "$primaryArtist $rawCleanTitle".trim() else rawCleanTitle
@@ -361,6 +374,7 @@ object Tube {
             .distinct()
 
         fun sameTrack(t: InnerTube.Track): Boolean {
+            if (!sameVariant(s.title, t.title)) return false
             val candidates = trackTitleOptions(t.title)
             return foldedTitles.any { it in candidates }
         }
@@ -371,15 +385,15 @@ object Tube {
         }
         fun sameDuration(t: InnerTube.Track): Boolean {
             if (s.duration <= 0L || t.seconds <= 0) return true
-            return kotlin.math.abs(t.seconds * 1000L - s.duration) <= 45_000L
+            return kotlin.math.abs(t.seconds * 1000L - s.duration) <= 25_000L
         }
 
         var candidate: InnerTube.Track? = null
         if (s.albumId.startsWith("MPREb") && !isCleanTitle(s.title)) {
             val albumTracks = runCatching { api.album(s.albumId).second }.getOrDefault(emptyList())
                 .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
-            candidate = albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isVideoThumbUrl(it.art) && !isCleanTitle(it.title) }
-                ?: albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isCleanTitle(it.title) }
+            candidate = albumTracks.firstOrNull { sameTrack(it) && sameDuration(it) && !it.isVideo && !isVideoThumbUrl(it.art) && !isCleanTitle(it.title) }
+                ?: albumTracks.firstOrNull { sameTrack(it) && sameDuration(it) && !it.isVideo && !isCleanTitle(it.title) }
         }
         if (candidate == null && !(s.albumId.startsWith("MPREb") && !hasVideoMarkers(s.title) && !isCleanTitle(s.title))) {
             val queries = buildList {

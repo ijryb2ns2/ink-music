@@ -74,8 +74,14 @@ object Automix {
         val beatPeriod: Double = 0.0,
         val echoOut: Boolean = false,
         val pitchShift: Int = 0,
+        val synced: Boolean = false,
     ) {
-        fun through(now: Long): Float? = if (length <= 0 || now >= start + length + 50) null else ((now - start).toFloat() / length).coerceIn(0f, 1f)
+        fun through(now: Long): Float? = when {
+            length <= 0 -> null
+            now >= start + length + 50 -> null
+            !synced -> 0f
+            else -> ((now - start).toFloat() / length).coerceIn(0f, 1f)
+        }
     }
 
     data class MixPoint(
@@ -117,8 +123,9 @@ object Automix {
     )
     val lengthSec: StateFlow<Int> = _lengthSec
 
-    // v1 is the default (long overlapping blends, endings faded smoothly), matching desktop Crossfade.v1
-    private val _v1 = MutableStateFlow(Store.get("transitions.v1") != "0")
+    // Adaptive V2 is the default (intro-aware phrase matching, echo-out, drop alignment, and vocal protection);
+    // users can still toggle classic long V1 blends in Settings.
+    private val _v1 = MutableStateFlow(Store.get("transitions.v1") == "1")
     val v1: StateFlow<Boolean> = _v1
 
     private val _mixing = MutableStateFlow<Mixing?>(null)
@@ -250,26 +257,53 @@ object Automix {
                     note = if (useEcho) "cold · echo-out" else "cold",
                 ).also { _point.value = it }
             }
+            val firstInVocal = vn?.firstOrNull()?.first
+            val coldIncoming = en.startsCold || (firstInVocal != null && firstInVocal - en.firstSound <= 2_500L)
+            val longIntroIncoming = !coldIncoming && (
+                (en.fullAt - en.firstSound >= 5_000L) ||
+                    (firstInVocal != null && firstInVocal - en.firstSound >= 6_000L)
+                )
+            val anchorEnd = minOf(es.lastSound, (es.fading ?: es.lastSound) + 1_500L)
             var cut = when {
                 chosen > 0 -> (es.lastSound - chosen).coerceAtLeast(es.tailFrom)
+                m == AUTOMIX && longIntroIncoming -> {
+                    val targetFade = ((firstInVocal?.minus(en.firstSound)) ?: (en.fullAt - en.firstSound))
+                        .coerceIn(7_500L, 13_000L)
+                    val desired = (anchorEnd - targetFade).coerceAtLeast(es.tailFrom)
+                    es.tail?.barNear(desired.toDouble())?.toLong()?.coerceIn(es.tailFrom, anchorEnd - 4_000L) ?: desired
+                }
+                m == AUTOMIX && coldIncoming -> {
+                    val desired = (anchorEnd - 4_200L).coerceAtLeast(es.tailFrom)
+                    es.tail?.barNear(desired.toDouble())?.toLong()?.coerceIn(es.tailFrom, anchorEnd - 2_200L) ?: desired
+                }
                 v1On && es.plain > 0 -> es.plain
                 else -> es.handover
             }
             val shift = if (m == AUTOMIX) Key.semitoneShift(es.tailKey, en.headKey) else 0
             val clash = Key.clash(es.tailKey, en.headKey) && shift == 0
             val echoMs = es.tail?.period?.let { (it * 0.5).toLong().coerceIn(220L, 460L) } ?: 375L
-            val useEcho = m == AUTOMIX && !v1On
-            var fade = (es.lastSound - cut).coerceIn(2_000L, maxOf(12_000L, chosen)).let {
-                if (clash && chosen == 0L) it.coerceAtMost(5_000L)
-                else if (useEcho && chosen == 0L) it.coerceIn(4_000L, 8_000L)
+            val useEcho = m == AUTOMIX && (!v1On || coldIncoming)
+            var fade = (es.lastSound - cut).coerceIn(2_000L, maxOf(13_000L, chosen)).let {
+                if (chosen > 0L) it
+                else if (clash) it.coerceAtMost(5_000L)
+                else if (m == AUTOMIX && coldIncoming) it.coerceIn(2_200L, 4_500L)
+                else if (m == AUTOMIX && longIntroIncoming) it.coerceIn(7_500L, 13_000L)
+                else if (useEcho) it.coerceIn(4_000L, 8_500L)
                 else it
             }
             var note = buildString {
-                append(if (clash) "key-clash" else "trimmed")
+                append(
+                    when {
+                        clash -> "key-clash"
+                        m == AUTOMIX && coldIncoming -> "cold-intro"
+                        m == AUTOMIX && longIntroIncoming -> "intro-blend"
+                        else -> "trimmed"
+                    },
+                )
                 if (useEcho) append(" · echo-out")
                 if (shift != 0) append(" · ${if (shift > 0) "+$shift" else "$shift"}st")
             }
-            if (m == AUTOMIX && !v1On && !vo.isNullOrEmpty() && !vn.isNullOrEmpty()) {
+            if (m == AUTOMIX && !vo.isNullOrEmpty() && !vn.isNullOrEmpty()) {
                 val hold0 = ((en.fullAt - en.firstSound).toDouble() / fade).coerceIn(0.0, 0.7)
                 fun check(a: Long, f: Long) = Vocals.check(vo, a.toDouble(), 1.0, vn, en.firstSound.toDouble(), f) { k -> gains(k, hold0, false, false) }
                 val was = check(cut, fade)
@@ -392,34 +426,48 @@ object Automix {
         while (b0 < next.firstSound - 60.0) b0 += bar
         while (b0 - bar >= next.firstSound - 60.0) b0 -= bar
 
-        // Incoming entry candidates: b0 (start of groove) plus bar-locked pickup before first strong bar
-        val peakHeadLoud = b.bars.take(12).maxOfOrNull { it.loud } ?: 0f
+        // Classify next song's opening: quiet/instrumental build vs cold instant hit
+        val peakHeadLoud = b.bars.take(16).maxOfOrNull { it.loud } ?: 0f
         val firstGrooveBar = if (!next.startsCold && peakHeadLoud > 0f) {
             b.bars.firstOrNull { br ->
-                br.at >= b0 + 2.0 * bar && br.at <= 24_000.0 && br.loud >= peakHeadLoud * 0.72f
+                br.at >= b0 + 2.0 * bar && br.at <= 26_000.0 && br.loud >= peakHeadLoud * 0.72f
             }?.at
         } else null
         val firstVocalMs = vn?.firstOrNull()?.first?.toDouble() ?: Double.POSITIVE_INFINITY
+        val coldIncoming = next.startsCold || (firstVocalMs.isFinite() && firstVocalMs - b0 <= 2_500.0)
+        val longIntroIncoming = !coldIncoming && (
+            (next.fullAt - b0 >= 5_500.0) ||
+                (firstGrooveBar != null && firstGrooveBar - b0 >= 6_000.0) ||
+                (firstVocalMs.isFinite() && firstVocalMs - b0 >= 6_500.0)
+            )
+
+        // Incoming entry candidates: b0 (full intro) plus bar-locked pickup before groove when intro starts quietly
         val entryCandidates = buildList {
             add(b0)
             if (firstGrooveBar != null) {
-                for (barsBefore in listOf(2.0, 1.0)) {
+                for (barsBefore in listOf(4.0, 2.0, 1.0)) {
                     val cand = b.barNear(firstGrooveBar - barsBefore * bar).coerceAtLeast(b0)
                     if (cand >= next.firstSound && cand < firstVocalMs && cand !in this) add(cand)
                 }
             }
         }.distinct()
 
-        // Outgoing phrase boundary candidates across the last 40s window
+        // Anchor outgoing phrase search near real musical energy end (e.fading) rather than dead reverb tail
         val minTailMs = maxOf((e.tailFrom + 500L).toDouble(), a.first)
-        val latest = e.lastSound - 8.0 * pa
+        val anchorEnd = minOf(e.lastSound.toDouble(), (e.fading?.toDouble() ?: e.lastSound.toDouble()) + 2.0 * pa)
+        val latest = anchorEnd - 6.0 * pa
         val outro = a.bars.withIndex().filter { (i, br) ->
-            i >= 4 && br.at in maxOf(minTailMs, e.lastSound - 52.0 * pa)..latest &&
+            i >= 4 && br.at in maxOf(minTailMs, anchorEnd - 56.0 * pa)..latest &&
                 br.loud < 0.72f * (i - 4 until i).map { a.bars[it].loud }.average()
         }.lastOrNull()?.value?.at
 
-        val defaultPhraseBars = if (v1On) 24.0 else 16.0
-        val defaultOut = (outro ?: a.barNear(e.lastSound - defaultPhraseBars * pa).let { if (it > latest) it - 4.0 * a.period else it }).let { o ->
+        val defaultPhraseBars = when {
+            coldIncoming -> 12.0
+            longIntroIncoming -> 28.0
+            v1On -> 24.0
+            else -> 20.0
+        }
+        val defaultOut = (outro ?: a.barNear(anchorEnd - defaultPhraseBars * pa).let { if (it > latest) it - 4.0 * a.period else it }).let { o ->
             val f = e.fading?.toDouble() ?: return@let o
             if (o <= f - 500.0) o else a.barNear(f - 500.0).let { if (it > f - 500.0) it - 4.0 * a.period else it }
         }.coerceAtLeast(minTailMs)
@@ -428,8 +476,8 @@ object Automix {
             add(defaultOut)
             if (outro != null && outro != defaultOut) add(outro)
             val barOut = 4.0 * pa
-            for (barsBack in listOf(12.0, 16.0, 20.0, 24.0, 28.0)) {
-                val cand = a.barNear(e.lastSound - barsBack * pa)
+            for (barsBack in listOf(8.0, 12.0, 16.0, 20.0, 24.0, 28.0, 32.0, 36.0)) {
+                val cand = a.barNear(anchorEnd - barsBack * pa)
                 if (cand in minTailMs..latest && (e.fading == null || cand <= e.fading - 500.0)) {
                     if (none { abs(it - cand) < barOut * 0.5 }) add(cand)
                 }
@@ -442,20 +490,31 @@ object Automix {
 
         fun fadeFor(o: Double, eBar: Double): Long {
             val cut = o.toLong()
+            val availMs = ((e.lastSound - cut) / speed).coerceAtLeast(3_500.0)
             var f = (if (chosen > 0) {
-                min(chosen.toDouble(), (e.lastSound - cut) / speed).toLong().coerceIn(4_000L, maxOf(4_000L, chosen))
+                min(chosen.toDouble(), availMs).toLong().coerceIn(4_000L, maxOf(4_000L, chosen))
+            } else if (coldIncoming) {
+                val targetBeats = if (fit) 16 else 12
+                min(targetBeats * b.period, availMs).toLong().coerceIn(3_800L, if (fit) 9_000L else 6_500L)
             } else {
-                min((if (fit) 28 else 20) * b.period, (e.lastSound - cut) / speed).toLong().coerceIn(5_000L, if (fit) 22_000L else 15_000L)
+                val targetBeats = if (longIntroIncoming) (if (fit) 32 else 24) else (if (fit) 28 else 20)
+                min(targetBeats * b.period, availMs).toLong().coerceIn(5_000L, if (fit) 22_000L else 15_000L)
             }).let { len ->
                 listOf(e.duration, next.duration).filter { it > 0 }.minOrNull()?.let { d -> len.coerceAtMost((d * 2 / 5).coerceAtLeast(4_000L)) } ?: len
             }
-            val bounds = (eBar + 4_000.0)..(eBar + min(if (fit) 22_000.0 else 15_000.0, (e.lastSound - cut) / speed))
-            val drop = b.bars.withIndex().firstOrNull { (j, br) ->
-                j >= 2 && j + 1 < b.bars.size && br.at >= eBar + 2.0 * bar && br.at in bounds &&
-                    (b.bars[j].loud + b.bars[j + 1].loud) >= 1.24f * (b.bars[j - 1].loud + b.bars[j - 2].loud)
-            }?.value?.at
-            if (drop != null && b.sure >= LOOSE && chosen == 0L && !v1On) {
-                f = (drop - eBar).toLong().coerceIn(4_000L, 18_000L)
+            if (chosen == 0L && b.sure >= LOOSE) {
+                val maxDropSpan = if (coldIncoming) 10_000.0 else if (fit) 22_000.0 else 16_000.0
+                val bounds = (eBar + 3_500.0)..(eBar + min(maxDropSpan, availMs))
+                val drop = b.bars.withIndex().firstOrNull { (j, br) ->
+                    j >= 2 && j + 1 < b.bars.size && br.at >= eBar + 1.5 * bar && br.at in bounds &&
+                        (b.bars[j].loud + b.bars[j + 1].loud) >= 1.22f * (b.bars[j - 1].loud + b.bars[j - 2].loud)
+                }?.value?.at
+                if (drop != null) {
+                    f = (drop - eBar).toLong().coerceIn(3_800L, maxDropSpan.toLong())
+                } else if (longIntroIncoming && firstVocalMs.isFinite() && firstVocalMs in (eBar + 4_500.0)..(eBar + min(20_000.0, availMs))) {
+                    // No sharp drum drop — finish the outgoing fade right as the incoming vocal enters
+                    f = (firstVocalMs - eBar).toLong().coerceIn(4_500L, 18_000L)
+                }
             }
             return f
         }
@@ -470,7 +529,7 @@ object Automix {
             if (o < minTailMs) continue
             for (eBar in entryCandidates) {
                 val f = fadeFor(o, eBar)
-                if (f < 4_000L) continue
+                if (f < 3_800L) continue
                 val hold0 = ((next.fullAt - eBar).coerceAtLeast(0.0) / f).coerceIn(0.0, 0.7)
                 val lyricCost = if (!vo.isNullOrEmpty() && !vn.isNullOrEmpty()) {
                     Vocals.check(vo, o, speed, vn, eBar, f) { k -> gains(k, hold0, true, false) }.cost
@@ -478,8 +537,13 @@ object Automix {
                 val specCost = spectralVocalOverlap(e, o, speed, next, eBar, f, hold0) * 1.8
                 val dropBonus = bassDropBonus(e, o)
                 val cueBonus = if (eBar > b0 + 500.0) 0.25 else 0.0
-                val defaultBonus = if (abs(o - defaultOut) < 100.0) 0.18 else 0.0
-                val totalScore = dropBonus + cueBonus + defaultBonus - lyricCost - specCost
+                val introFitBonus = when {
+                    longIntroIncoming && f >= 8_000L -> 0.22
+                    coldIncoming && f <= 7_000L -> 0.20
+                    else -> 0.0
+                }
+                val tieBonus = if (abs(o - defaultOut) < 100.0) 0.03 else 0.0
+                val totalScore = dropBonus + cueBonus + introFitBonus + tieBonus - lyricCost - specCost
                 if (totalScore > bestScore) {
                     bestScore = totalScore
                     bestOut = o
@@ -596,7 +660,7 @@ object Automix {
 
     fun syncStart(elapsedMs: Long) {
         val m = _mixing.value ?: return
-        _mixing.value = m.copy(start = nowMs() - elapsedMs)
+        _mixing.value = m.copy(start = nowMs() - elapsedMs, synced = true)
     }
 
     fun clearFade() { _mixing.value = null }

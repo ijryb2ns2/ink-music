@@ -348,7 +348,7 @@ object Automix {
         val entryMs = entryBar.toLong().coerceAtLeast(0L)
 
         // Phrase-aware outgoing cut: search the last 40s window for the strongest chorus-end / outro step-down
-        val minTailMs = maxOf(e.tailFrom + 500L, a.first)
+        val minTailMs = maxOf((e.tailFrom + 500L).toDouble(), a.first)
         val latest = e.lastSound - 8.0 * pa
         val outro = a.bars.withIndex().filter { (i, br) ->
             i >= 4 && br.at in maxOf(minTailMs, e.lastSound - 52.0 * pa)..latest &&
@@ -372,7 +372,7 @@ object Automix {
             listOf(e.duration, next.duration).filter { it > 0 }.minOrNull()?.let { d -> f.coerceAtMost((d * 2 / 5).coerceAtLeast(4_000L)) } ?: f
         }
 
-        if (cut < minTailMs) return null
+        if (cut < minTailMs.toLong()) return null
 
         val bounds = (entryBar + 4_000.0)..(entryBar + min(if (fit) 22_000.0 else 15_000.0, (e.lastSound - cut) / speed))
         val drop = b.bars.withIndex().firstOrNull { (j, br) ->
@@ -396,7 +396,7 @@ object Automix {
                 }.mapNotNull { (o, f) ->
                     val c2 = o.toLong()
                     val f2 = min(f.toDouble(), (e.lastSound - c2) / speed).toLong()
-                    (o to f2).takeIf { o <= latest + 1.0 && c2 >= minTailMs && f2 >= 4_000L }
+                    (o to f2).takeIf { o <= latest + 1.0 && c2 >= minTailMs.toLong() && f2 >= 4_000L }
                 }
                 val safe = tries.firstOrNull { (o, f) -> check(o, f).clean }
                     ?: tries.minByOrNull { (o, f) -> check(o, f).cost }?.takeIf { (o, f) -> check(o, f).cost < wasCheck.cost }

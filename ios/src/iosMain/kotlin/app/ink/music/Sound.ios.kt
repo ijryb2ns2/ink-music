@@ -283,7 +283,15 @@ actual object Sound {
             toppingUp = false
             if (!_radio.value || queue.isEmpty()) return@launch
             val have = queue.mapTo(HashSet()) { it.id }
-            val fresh = more.filter { it.id !in have && !Blocked.isBlocked(it) && Tube.matchesScript(seed, it) }
+            val haveKeys = queue.mapTo(HashSet()) {
+                Search.fold(it.title) + "|" + Search.fold(it.artist.substringBefore(","))
+            }
+            val fresh = more.filter {
+                it.id !in have &&
+                    (Search.fold(it.title) + "|" + Search.fold(it.artist.substringBefore(","))) !in haveKeys &&
+                    !Blocked.isBlocked(it) &&
+                    Tube.matchesScript(seed, it)
+            }
             if (fresh.isNotEmpty()) { queue = queue + fresh; ordered = ordered?.let { it + fresh }; invalidatePlan(); tell(); ahead() }
         }
     }

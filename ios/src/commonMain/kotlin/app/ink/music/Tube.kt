@@ -576,6 +576,8 @@ object Tube {
     private val guard = Guard()
 
     private val moodChipCache = HashMap<String, List<InnerTube.QueueChip>>()
+    private val artistGraphCache = HashMap<String, Pair<List<String>, List<InnerTube.Track>>>()
+    private val DISCOVER_KEYWORDS = listOf("discover", "explore", "new", "fresh", "探索", "發現", "新歌", "新發現")
 
     enum class UpMood(val id: String, val label: String, val keywords: List<String>, val queryHint: String) {
         ALL("all", "all", listOf("all", "similar", "familiar", "全部", "所有"), ""),
@@ -631,14 +633,151 @@ object Tube {
         return true
     }
 
+    private fun normSongKey(title: String, artist: String): String =
+        Search.fold(cleanYtTitle(title)) + "|" + Search.fold(cleanYtArtist(artist.substringBefore(",")))
+
+    private data class FamiliarityIndex(
+        val lovedIds: Set<String>,
+        val lovedKeys: Set<String>,
+        val totalById: Map<String, Int>,
+        val totalByKey: Map<String, Int>,
+        val recentById: Map<String, Int>,
+        val recentByKey: Map<String, Int>,
+    ) {
+        fun isLoved(s: Song): Boolean {
+            if (s.id in lovedIds) return true
+            if (aliasesOf(s.id).any { it in lovedIds }) return true
+            val k = normSongKey(s.title, s.artist)
+            return k != "|" && k in lovedKeys
+        }
+
+        fun totalPlays(s: Song): Int {
+            val k = normSongKey(s.title, s.artist)
+            val byId = maxOf(totalById[s.id] ?: 0, aliasesOf(s.id).maxOfOrNull { totalById[it] ?: 0 } ?: 0)
+            val byKey = if (k != "|") totalByKey[k] ?: 0 else 0
+            return maxOf(byId, byKey)
+        }
+
+        fun recentPlays(s: Song): Int {
+            val k = normSongKey(s.title, s.artist)
+            val byId = maxOf(recentById[s.id] ?: 0, aliasesOf(s.id).maxOfOrNull { recentById[it] ?: 0 } ?: 0)
+            val byKey = if (k != "|") recentByKey[k] ?: 0 else 0
+            return maxOf(byId, byKey)
+        }
+
+        fun isFresh(s: Song): Boolean = !isLoved(s) && recentPlays(s) == 0 && totalPlays(s) <= 1
+    }
+
+    private fun buildFamiliarityIndex(): FamiliarityIndex {
+        val lib = library.value
+        val lovedSongs = Loved.all(lib?.liked.orEmpty())
+        val lovedIds = HashSet<String>(Loved.ids.value)
+        val lovedKeys = HashSet<String>()
+        for (s in lovedSongs) {
+            lovedIds += s.id
+            lovedIds += aliasesOf(s.id)
+            val k = normSongKey(s.title, s.artist)
+            if (k != "|") lovedKeys += k
+        }
+        val totalById = HashMap<String, Int>()
+        val totalByKey = HashMap<String, Int>()
+        val recentById = HashMap<String, Int>()
+        val recentByKey = HashMap<String, Int>()
+        val recentCutoff = nowMs() - 30L * 86_400_000L
+        for (o in Heard.all()) {
+            val rawId = o.optString("id")
+            val yid = if (rawId.startsWith("y")) rawId.drop(1) else rawId
+            val at = o.optLong("at")
+            val title = o.optString("title")
+            val artist = o.optString("artist")
+            val k = if (title.isNotEmpty() && artist.isNotEmpty()) normSongKey(title, artist) else "|"
+            if (yid.isNotEmpty()) {
+                totalById[yid] = (totalById[yid] ?: 0) + 1
+                if (at >= recentCutoff) recentById[yid] = (recentById[yid] ?: 0) + 1
+            }
+            if (k != "|") {
+                totalByKey[k] = (totalByKey[k] ?: 0) + 1
+                if (at >= recentCutoff) recentByKey[k] = (recentByKey[k] ?: 0) + 1
+            }
+        }
+        for (h in lib?.history.orEmpty()) {
+            if (h.id.isNotEmpty()) {
+                totalById.getOrPut(h.id) { 1 }
+                recentById.getOrPut(h.id) { 1 }
+            }
+            val k = normSongKey(h.title, h.artist)
+            if (k != "|") {
+                totalByKey.getOrPut(k) { 1 }
+                recentByKey.getOrPut(k) { 1 }
+            }
+        }
+        return FamiliarityIndex(lovedIds, lovedKeys, totalById, totalByKey, recentById, recentByKey)
+    }
+
+    private fun fetchChipTracks(chip: InnerTube.QueueChip, vid: String, max: Int): List<InnerTube.Track> = when {
+        chip.continuation.isNotEmpty() -> api.queueWithChips("", max, vid, continuation = chip.continuation).tracks
+        else -> {
+            val pid = chip.playlistId.ifEmpty { "RDAMVM$vid" }
+            api.queue(pid, max, vid, params = chip.params.ifEmpty { null })
+        }
+    }
+
+    /**
+     * Discovers fresh, unheard tracks in [seed]'s style neighborhood by walking similar artists (`artist.like`)
+     * and featured playlists (`artist.featured`) on YouTube Music, cached per lead artist for fast mood switching.
+     */
+    private fun discoverSimilarArtistTracks(seed: Song, artistLead: String): Pair<Set<String>, List<InnerTube.Track>> {
+        if (artistLead.isBlank()) return emptySet<String>() to emptyList()
+        val cacheKey = Search.fold(cleanYtArtist(artistLead))
+        guard.run { artistGraphCache[cacheKey] }?.let { (names, tracks) ->
+            return names.toHashSet() to tracks
+        }
+        val artistId = api.searchItems(artistLead, InnerTube.Kind.ARTIST, 3)
+            .firstOrNull { Search.fold(it.title) == cacheKey || cacheKey in Search.fold(it.title) }?.id
+            ?: api.artistByRecord(seed.title, artistLead)
+            ?: return emptySet<String>() to emptyList()
+
+        val artistPage = runCatching { api.artist(artistId) }.getOrNull() ?: return emptySet<String>() to emptyList()
+        val collected = ArrayList<InnerTube.Track>()
+        val simNames = ArrayList<String>()
+
+        // 1) Similar artists ("Fans might also like"): top tracks from up to 4 script-matching artists
+        val similarArtists = artistPage.like
+            .filter { sim -> matchesScript(seed, Song(sim.id, sim.title, sim.title, "", "", null, 0, 0, 1, kind = "youtube")) }
+            .take(4)
+        for (sim in similarArtists) {
+            simNames += sim.title
+            runCatching { api.artist(sim.id) }.getOrNull()?.let { sp ->
+                collected += sp.top.take(8)
+            }
+        }
+
+        // 2) Playlists featuring the seed artist (curated vibe/genre mixes containing new artists)
+        for (pl in artistPage.featured.take(2)) {
+            val pid = pl.id.removePrefix("VL")
+            if (pid.isNotEmpty()) {
+                runCatching { api.tracks(pid, 16) }.getOrNull()?.let { collected += it }
+            }
+        }
+
+        val deduped = collected.distinctBy { it.videoId }
+        guard.run {
+            if (artistGraphCache.size > 40) artistGraphCache.clear()
+            artistGraphCache[cacheKey] = simNames to deduped
+        }
+        return simNames.toHashSet() to deduped
+    }
+
     /**
      * Fetches YouTube Music's related Up Next queue for [seed] filtered by [mood], anchored to [seed]'s style
-     * neighborhood (`RDAMVM`) and script/language affinity so genres and languages stay cohesive.
+     * neighborhood (`RDAMVM`) + YouTube `Discover` chip + similar-artist graph, keeping same-script coherence and
+     * strongly prioritizing fresh, unheard tracks while soft-demoting liked & overplayed songs to the bottom.
      */
     fun moodQueue(seed: Song, mood: UpMood, max: Int = 35): List<Song> {
         val vid = if (seed.kind == "youtube") seed.id
         else api.searchSongs("${seed.artist} ${seed.title}", 1).firstOrNull()?.videoId ?: return emptyList()
 
+        val fam = buildFamiliarityIndex()
         val base = api.queueWithChips("RDAMVM$vid", max, vid)
         if (base.chips.isNotEmpty()) guard.run { moodChipCache[vid] = base.chips }
         val chips = guard.run { moodChipCache[vid] } ?: base.chips
@@ -650,58 +789,137 @@ object Tube {
             baseTracks.forEach { t -> addAll(t.artists.flatMap(::artistTokens)) }
         }
 
+        val discoverChip = chips.firstOrNull { chip ->
+            val l = chip.label.lowercase()
+            DISCOVER_KEYWORDS.any { kw -> kw in l }
+        }
         val matchedChip = if (mood == UpMood.ALL) null else chips.firstOrNull { chip ->
             val l = chip.label.lowercase()
             mood.keywords.any { kw -> kw in l }
         }
 
-        val rawTracks: List<InnerTube.Track> = when {
-            mood == UpMood.ALL -> baseTracks
-            matchedChip != null && matchedChip.continuation.isNotEmpty() -> {
-                api.queueWithChips("", max, vid, continuation = matchedChip.continuation).tracks
-            }
-            matchedChip != null -> {
-                val pid = matchedChip.playlistId.ifEmpty { "RDAMVM$vid" }
-                api.queue(pid, max, vid, params = matchedChip.params.ifEmpty { null })
-            }
-            else -> emptyList()
-        }
+        val discoverTracks = if (discoverChip != null && (mood == UpMood.ALL || matchedChip == null || matchedChip.label != discoverChip.label)) {
+            fetchChipTracks(discoverChip, vid, max)
+        } else emptyList()
+        val discoverIds = discoverTracks.mapTo(HashSet()) { it.videoId }
+
+        val moodChipTracks = if (matchedChip != null) fetchChipTracks(matchedChip, vid, max) else emptyList()
+        val moodSourceIds = HashSet<String>(moodChipTracks.map { it.videoId })
 
         val artistLead = seed.artist.split(',', '&', '、').firstOrNull().orEmpty().trim()
-        val combined = if (mood == UpMood.ALL) rawTracks else {
-            val filteredChip = rawTracks.filter { matchesScript(seed, song(it)) }
-            if (filteredChip.size >= 10) filteredChip else {
-                val hits = api.searchSongs("$artistLead ${mood.queryHint}".trim(), 12)
-                val radioSeed = hits.firstOrNull { it.videoId != vid && matchesScript(seed, song(it)) }?.videoId
-                val radioTracks = if (radioSeed != null) api.queue("RDAMVM$radioSeed", max, radioSeed) else emptyList()
-                (filteredChip + radioTracks + hits + baseTracks.take(10)).distinctBy { it.videoId }
+        val leadFold = Search.fold(cleanYtArtist(artistLead))
+
+        // Start with chip / Discover / base tracks; check how many fresh script-matching candidates we already have
+        val initialPool = when (mood) {
+            UpMood.ALL -> (discoverTracks + baseTracks).distinctBy { it.videoId }
+            else -> moodChipTracks
+        }
+        val freshInitialCount = initialPool.count { t ->
+            val s = song(t)
+            s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) && fam.isFresh(s)
+        }
+
+        // Expand with similar-artist graph (`artist.like` + `artist.featured`) whenever fresh tracks are sparse
+        val graphTracks = ArrayList<InnerTube.Track>()
+        val graphIds = HashSet<String>()
+        val similarArtistTokens = HashSet<String>()
+        val similarArtistNames = ArrayList<String>()
+        if (freshInitialCount < 18) {
+            val (simNames, discovered) = discoverSimilarArtistTracks(seed, artistLead)
+            simNames.forEach {
+                similarArtistNames += it
+                similarArtistTokens += artistTokens(it)
             }
+            graphTracks += discovered
+            discovered.forEach { graphIds += it.videoId }
+        }
+
+        // If a specific mood was requested and fresh mood-filtered tracks are still sparse, pull mood searches
+        // (anchored on the seed artist & top similar artist) and seed radio from a *fresh* track, never a liked one
+        val extraMoodTracks = ArrayList<InnerTube.Track>()
+        val freshMoodCount = (moodChipTracks + graphTracks).count { t ->
+            val s = song(t)
+            s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) && fam.isFresh(s)
+        }
+        if (mood != UpMood.ALL && freshMoodCount < 16) {
+            val hits = api.searchSongs("$artistLead ${mood.queryHint}".trim(), 12)
+            val simLead = similarArtistNames.firstOrNull { Search.fold(cleanYtArtist(it)) != leadFold }
+            val simHits = if (simLead != null) api.searchSongs("$simLead ${mood.queryHint}".trim(), 8) else emptyList()
+            val allHits = (hits + simHits).distinctBy { it.videoId }
+            val radioSeed = allHits.firstOrNull { t ->
+                val s = song(t)
+                t.videoId != vid && matchesScript(seed, s) && fam.isFresh(s)
+            }?.videoId ?: allHits.firstOrNull { t -> t.videoId != vid && matchesScript(seed, song(t)) }?.videoId
+            val radioTracks = if (radioSeed != null) api.queue("RDAMVM$radioSeed", max, radioSeed) else emptyList()
+            extraMoodTracks += allHits
+            extraMoodTracks += radioTracks
+            extraMoodTracks.forEach { moodSourceIds += it.videoId }
+        }
+
+        val combined = when (mood) {
+            UpMood.ALL -> (discoverTracks + graphTracks + baseTracks).distinctBy { it.videoId }
+            else -> (moodChipTracks + extraMoodTracks + discoverTracks + graphTracks + baseTracks.take(12)).distinctBy { it.videoId }
         }
 
         val seenKeys = HashSet<String>()
-        return combined
+        val ranked = combined
             .asSequence()
             .map { t -> t to cachedAlbum(song(t)) }
             .filter { (_, s) -> s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) }
+            .distinctBy { (_, s) -> s.id }
+            .filter { (_, s) ->
+                val dedup = normSongKey(s.title, s.artist)
+                dedup == "|" || seenKeys.add(dedup)
+            }
             .sortedWith(
                 compareByDescending<Pair<InnerTube.Track, Song>> { (t, s) ->
-                    var score = 0
+                    val loved = fam.isLoved(s)
+                    val totalPlays = fam.totalPlays(s)
+                    val recentPlays = fam.recentPlays(s)
+                    val fatigued = recentPlays >= 2 || totalPlays >= 4
+
+                    // Dominant freshness tier (soft-demote: fresh new tracks always rank first,
+                    // loved or overplayed songs are heavily demoted to the bottom as fallback only)
+                    var score = when {
+                        !loved && totalPlays == 0 -> 600
+                        !loved && recentPlays == 0 && totalPlays <= 2 -> 380
+                        !loved && !fatigued -> 140
+                        loved && !fatigued -> -400
+                        !loved && fatigued -> -720
+                        else -> -950
+                    }
+
                     val ta = t.artists.flatMap(::artistTokens)
-                    if (ta.any { it in relatedArtists }) score += 120
-                    if (t.videoId in baseIds) score += 70
+                    val isSeedArtist = leadFold.isNotEmpty() && leadFold in ta
+                    if (t.videoId in discoverIds || t.videoId in graphIds) score += 110
+                    if (ta.any { it in similarArtistTokens }) score += 95
+                    if (ta.any { it in relatedArtists }) score += 75
+                    if (t.videoId in moodSourceIds) score += 80
+                    if (t.videoId in baseIds) score += 25
+                    if (isSeedArtist) score -= 45 // nudge new similar-style artists ahead of repeating the same artist
                     if (t.isExplicit) score += 30
-                    if (isCleanTitle(s.title) || isCleanTitle(t.title)) score -= 200
+                    if (isCleanTitle(s.title) || isCleanTitle(t.title)) score -= 220
                     score
                 },
             )
             .map { it.second }
-            .filter { s ->
-                val dedup = Search.fold(cleanYtTitle(s.title)) + "|" + Search.fold(cleanYtArtist(s.artist.substringBefore(",")))
-                seenKeys.add(dedup)
-            }
-            .distinctBy { it.id }
-            .take(max)
             .toList()
+
+        // Diversity pass: max 2 tracks per lead artist in the primary wave, remainder appended in order
+        val perArtist = HashMap<String, Int>()
+        val primary = ArrayList<Song>(ranked.size)
+        val overflow = ArrayList<Song>()
+        for (s in ranked) {
+            val ak = Search.fold(cleanYtArtist(s.artist.substringBefore(","))).ifEmpty { s.id }
+            val count = perArtist[ak] ?: 0
+            if (count < 2) {
+                perArtist[ak] = count + 1
+                primary += s
+            } else {
+                overflow += s
+            }
+        }
+        return (primary + overflow).take(max)
     }
 
     fun song(t: InnerTube.Track, record: String? = null, coverFallback: String? = null): Song {

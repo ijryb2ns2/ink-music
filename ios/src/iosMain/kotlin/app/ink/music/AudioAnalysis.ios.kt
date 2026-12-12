@@ -51,8 +51,8 @@ object AudioFilterBridge {
 }
 
 /**
- * Downloads audio files into a bounded LRU cache (`mix-cache/`) and decodes the head 20 s + tail 25 s
- * at 22,050 Hz mono PCM via AVAssetReader, feeding Automix silence/cold/fade/beat/key analysis.
+ * Downloads audio files into a bounded LRU cache (`mix-cache/`) and decodes the head 32 s + tail 40 s
+ * at 22,050 Hz mono PCM via AVAssetReader, feeding Automix silence/cold/fade/beat/key/phrase analysis.
  */
 object AudioAnalysis {
     private const val RATE = 22_050
@@ -180,12 +180,12 @@ object AudioAnalysis {
     }
 
     private fun computeEnds(path: String, fallbackDurationMs: Long, needBeats: Boolean): Automix.Ends? {
-        val tailDecoded = decodeSlice(path, -25.0, 25.0) ?: return null
+        val tailDecoded = decodeSlice(path, -40.0, 40.0) ?: return null
         val endPcm = tailDecoded.first
         val dur = tailDecoded.second.takeIf { it > 0L } ?: fallbackDurationMs
         if (dur < 18_000L || endPcm.size < RATE) return null
-        val start = (dur - 25_000L).coerceAtLeast(0L)
-        val headPcm = decodeSlice(path, 0.0, 20.0)?.first
+        val start = (dur - 40_000L).coerceAtLeast(0L)
+        val headPcm = decodeSlice(path, 0.0, 32.0)?.first
         val end = levels(endPcm)
         val window = 50L
         val loud = end.maxOrNull() ?: return null
@@ -199,7 +199,7 @@ object AudioAnalysis {
             if (lastIdx < 200) return@run null
             val pw = end.map { 10.0.pow(it / 10.0) }
             val sec = (0..lastIdx - 20).map { i -> 10.0 * log10((i until i + 20).sumOf { pw[it] } / 20.0 + 1e-12) }
-            val body = sec.take(300).sorted().let { it[(it.size * 0.8).toInt().coerceAtMost(it.size - 1)] }
+            val body = sec.take(500).sorted().let { it[(it.size * 0.8).toInt().coerceAtMost(it.size - 1)] }
             val from = sec.indices.firstOrNull { i -> (i until sec.size).all { sec[it] < body - 4.0 } } ?: return@run null
             if (sec.last() > body - 10.0 || sec.size - from < 60) null else start + from * window
         }

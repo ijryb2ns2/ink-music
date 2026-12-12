@@ -73,6 +73,8 @@ object Tube {
     private val albumMap = HashMap<String, Song>()
     private val rawAliases = HashMap<String, MutableSet<String>>()
     private val albumTried = HashSet<String>()
+    private val explicitIds = HashSet<String>()
+    private val explicitChecked = HashSet<String>()
     private val videoThumbIds = HashSet<String>()
 
     private fun loadAlbumMapLocked() {
@@ -257,19 +259,21 @@ object Tube {
         return found.copy(track = s.track, disc = s.disc)
     }
 
-    /** True only if this YouTube track looks like a music video / clean edit / non-album upload that may swap to an official audio track ID. */
+    /** True if this YouTube track looks like a music video / clean edit / non-album upload OR an unverified non-explicit track that may have an Explicit studio version. */
     fun needsAudioUpgrade(s: Song): Boolean {
         if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return false
-        if (s.albumId.startsWith("MPREb") && !hasVideoMarkers(s.title) && !isCleanTitle(s.title)) return false
         val cached = guard.run { loadAlbumMapLocked(); albumMap[s.id]?.takeIf { isCompatibleUpgrade(s, it) } }
-        if (cached != null && isOfficialSquare(cached)) return false
-        if (guard.run { s.id in albumTried }) return false
-        return isVideoThumbUrl(s.cover) || hasVideoMarkers(s.title) || isCleanTitle(s.title) || guard.run { s.id in videoThumbIds }
+        if (cached != null && isOfficialSquare(cached) && (cached.id in explicitIds || cached.id in explicitChecked)) return false
+        val isCleanAlbumOrUnchecked = s.id !in explicitIds && s.id !in explicitChecked
+        if (s.albumId.startsWith("MPREb") && !hasVideoMarkers(s.title) && !isCleanTitle(s.title) && !isCleanAlbumOrUnchecked) return false
+        if (guard.run { s.id in albumTried && s.id in explicitChecked }) return false
+        return isVideoThumbUrl(s.cover) || hasVideoMarkers(s.title) || isCleanTitle(s.title) || guard.run { s.id in videoThumbIds } || isCleanAlbumOrUnchecked
     }
 
     /** Fast audio-only upgrade (YouTube album/song lookup only, skipping Apple Music / CoverArtArchive art searches). */
     fun preferAlbumAudio(s: Song): Song {
         if (!needsAudioUpgrade(s)) return cachedAlbum(s)
+        val alreadyOfficialSquare = s.albumId.startsWith("MPREb") && !hasVideoMarkers(s.title) && !isCleanTitle(s.title) && !isVideoThumbUrl(s.cover) && guard.run { s.id !in videoThumbIds }
         val rawCleanTitle = cleanYtTitle(s.title).ifEmpty { s.title }
         val cleanArtist = cleanYtArtist(s.artist)
         val primaryArtist = cleanArtist.substringBefore(", ").substringBefore(" feat.").substringBefore(" ft.").trim()
@@ -295,21 +299,27 @@ object Tube {
         }
 
         var candidate: InnerTube.Track? = null
-        if (s.albumId.startsWith("MPREb") && !isCleanTitle(s.title)) {
+        if (!alreadyOfficialSquare && s.albumId.startsWith("MPREb") && !isCleanTitle(s.title)) {
             val albumTracks = runCatching { api.album(s.albumId).second }.getOrDefault(emptyList())
                 .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
             candidate = albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isVideoThumbUrl(it.art) && !isCleanTitle(it.title) }
                 ?: albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isCleanTitle(it.title) }
         }
-        if (candidate == null) {
+        if (candidate == null || !candidate.isExplicit) {
             val q = if (primaryArtist.isNotEmpty()) "$primaryArtist $rawCleanTitle".trim() else rawCleanTitle
             if (q.length >= 3) {
                 val hits = runCatching { api.searchSongs(q, 8) }.getOrDefault(emptyList())
                     .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
-                candidate = hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
-                    ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) }
+                val explicitHit = hits.firstOrNull { t -> t.isExplicit && !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) }
+                if (explicitHit != null) {
+                    candidate = explicitHit
+                } else if (!alreadyOfficialSquare && candidate == null) {
+                    candidate = hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+                        ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) }
+                }
             }
         }
+        guard.run { explicitChecked += s.id }
         val resolved = candidate?.let { song(it, s.album.ifBlank { null }, s.cover) }
             ?.takeIf { !it.cover.isNullOrBlank() && isCompatibleUpgrade(s, it) }
             ?: return s
@@ -317,6 +327,7 @@ object Tube {
             loadAlbumMapLocked()
             albumMap[s.id] = resolved
             albumMap[resolved.id] = resolved
+            explicitChecked += resolved.id
             if (!isVideoThumbUrl(resolved.cover)) videoThumbIds.remove(resolved.id)
             saveAlbumMapLocked()
         }
@@ -576,25 +587,76 @@ object Tube {
         PARTY("party", "party", listOf("party", "dance", "feel good", "happy", "club", "派對", "舞曲", "開心"), "party dance feel good"),
     }
 
+    private data class ScriptProfile(
+        val thai: Boolean,
+        val hangul: Boolean,
+        val kana: Boolean,
+        val han: Boolean,
+        val cyrillic: Boolean,
+        val arabic: Boolean,
+        val indic: Boolean,
+    ) {
+        val pureLatin get() = !thai && !hangul && !kana && !han && !cyrillic && !arabic && !indic
+    }
+
+    private fun scriptOf(text: String): ScriptProfile {
+        var thai = false; var hangul = false; var kana = false; var han = false
+        var cyrillic = false; var arabic = false; var indic = false
+        for (ch in text) {
+            when (ch.code) {
+                in 0x0E00..0x0E7F -> thai = true
+                in 0xAC00..0xD7AF, in 0x1100..0x11FF -> hangul = true
+                in 0x3040..0x30FF -> kana = true
+                in 0x4E00..0x9FFF, in 0x3400..0x4DBF -> han = true
+                in 0x0400..0x04FF -> cyrillic = true
+                in 0x0600..0x06FF -> arabic = true
+                in 0x0900..0x0DFF -> indic = true
+            }
+        }
+        return ScriptProfile(thai, hangul, kana, han, cyrillic, arabic, indic)
+    }
+
+    /** Prevents radio/mood queues from jumping abruptly across unrelated languages (e.g., English -> Thai). */
+    fun matchesScript(seed: Song, candidate: Song): Boolean {
+        val s = scriptOf("${seed.title} ${seed.artist}")
+        val c = scriptOf("${candidate.title} ${candidate.artist}")
+        if (s.pureLatin) return c.pureLatin
+        if (c.thai && !s.thai) return false
+        if (c.cyrillic && !s.cyrillic) return false
+        if (c.arabic && !s.arabic) return false
+        if (c.indic && !s.indic) return false
+        if (c.hangul && !s.hangul) return false
+        if (c.kana && !s.kana) return false
+        if (c.han && !s.han && !s.kana) return false
+        return true
+    }
+
     /**
-     * Fetches YouTube Music's related Up Next queue for [seed] filtered by [mood], matching live YT Music
-     * `subHeaderChipCloud` chips when present and falling back cleanly to mood-seeded YT radio / search.
+     * Fetches YouTube Music's related Up Next queue for [seed] filtered by [mood], anchored to [seed]'s style
+     * neighborhood (`RDAMVM`) and script/language affinity so genres and languages stay cohesive.
      */
     fun moodQueue(seed: Song, mood: UpMood, max: Int = 35): List<Song> {
         val vid = if (seed.kind == "youtube") seed.id
         else api.searchSongs("${seed.artist} ${seed.title}", 1).firstOrNull()?.videoId ?: return emptyList()
-        val chips = guard.run { moodChipCache[vid] } ?: run {
-            val base = api.queueWithChips("RDAMVM$vid", max, vid)
-            if (base.chips.isNotEmpty()) guard.run { moodChipCache[vid] = base.chips }
-            if (mood == UpMood.ALL) return base.tracks.map { song(it) }.filter { it.id != seed.id && !Blocked.isBlocked(it) }
-            base.chips
+
+        val base = api.queueWithChips("RDAMVM$vid", max, vid)
+        if (base.chips.isNotEmpty()) guard.run { moodChipCache[vid] = base.chips }
+        val chips = guard.run { moodChipCache[vid] } ?: base.chips
+
+        val baseTracks = base.tracks
+        val baseIds = baseTracks.mapTo(HashSet()) { it.videoId }
+        val relatedArtists = buildSet {
+            addAll(artistTokens(seed.artist))
+            baseTracks.forEach { t -> addAll(t.artists.flatMap(::artistTokens)) }
         }
+
         val matchedChip = if (mood == UpMood.ALL) null else chips.firstOrNull { chip ->
             val l = chip.label.lowercase()
             mood.keywords.any { kw -> kw in l }
         }
+
         val rawTracks: List<InnerTube.Track> = when {
-            mood == UpMood.ALL -> api.queue("RDAMVM$vid", max, vid)
+            mood == UpMood.ALL -> baseTracks
             matchedChip != null && matchedChip.continuation.isNotEmpty() -> {
                 api.queueWithChips("", max, vid, continuation = matchedChip.continuation).tracks
             }
@@ -602,25 +664,53 @@ object Tube {
                 val pid = matchedChip.playlistId.ifEmpty { "RDAMVM$vid" }
                 api.queue(pid, max, vid, params = matchedChip.params.ifEmpty { null })
             }
-            else -> {
-                val artistLead = seed.artist.split(',', '&', '、').firstOrNull().orEmpty().trim()
+            else -> emptyList()
+        }
+
+        val artistLead = seed.artist.split(',', '&', '、').firstOrNull().orEmpty().trim()
+        val combined = if (mood == UpMood.ALL) rawTracks else {
+            val filteredChip = rawTracks.filter { matchesScript(seed, song(it)) }
+            if (filteredChip.size >= 10) filteredChip else {
                 val hits = api.searchSongs("$artistLead ${mood.queryHint}".trim(), 12)
-                val radioSeed = hits.firstOrNull { it.videoId != vid }?.videoId
+                val radioSeed = hits.firstOrNull { it.videoId != vid && matchesScript(seed, song(it)) }?.videoId
                 val radioTracks = if (radioSeed != null) api.queue("RDAMVM$radioSeed", max, radioSeed) else emptyList()
-                if (radioTracks.size >= 5) radioTracks else hits
+                (filteredChip + radioTracks + hits + baseTracks.take(10)).distinctBy { it.videoId }
             }
         }
-        return rawTracks
-            .map { cachedAlbum(song(it)) }
-            .filter { it.id != seed.id && !Blocked.isBlocked(it) }
+
+        val seenKeys = HashSet<String>()
+        return combined
+            .asSequence()
+            .map { t -> t to cachedAlbum(song(t)) }
+            .filter { (_, s) -> s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) }
+            .sortedWith(
+                compareByDescending<Pair<InnerTube.Track, Song>> { (t, s) ->
+                    var score = 0
+                    val ta = t.artists.flatMap(::artistTokens)
+                    if (ta.any { it in relatedArtists }) score += 120
+                    if (t.videoId in baseIds) score += 70
+                    if (t.isExplicit) score += 30
+                    if (isCleanTitle(s.title) || isCleanTitle(t.title)) score -= 200
+                    score
+                },
+            )
+            .map { it.second }
+            .filter { s ->
+                val dedup = Search.fold(cleanYtTitle(s.title)) + "|" + Search.fold(cleanYtArtist(s.artist.substringBefore(",")))
+                seenKeys.add(dedup)
+            }
             .distinctBy { it.id }
             .take(max)
+            .toList()
     }
 
     fun song(t: InnerTube.Track, record: String? = null, coverFallback: String? = null): Song {
         val cover = t.art ?: coverFallback
-        if (t.isVideo || isVideoThumbUrl(cover)) guard.run { videoThumbIds += t.videoId }
-        t.rawVideoId?.let { raw -> guard.run { recordAliasLocked(t.videoId, raw) } }
+        guard.run {
+            if (t.isVideo || isVideoThumbUrl(cover)) videoThumbIds += t.videoId
+            if (t.isExplicit) explicitIds += t.videoId
+            t.rawVideoId?.let { raw -> recordAliasLocked(t.videoId, raw) }
+        }
         return Song(t.videoId, t.title, t.artists.joinToString(", "), t.album ?: record.orEmpty(),
             t.albumId.orEmpty(), cover, t.seconds * 1000L, 0, 1, kind = "youtube")
     }

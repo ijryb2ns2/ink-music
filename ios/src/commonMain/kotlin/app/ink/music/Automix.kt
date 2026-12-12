@@ -323,8 +323,8 @@ object Automix {
         val b = next.head ?: return null
         val pa = listOf(1.0, 2.0, 0.5).map { a.period * it }.minByOrNull { abs(it / b.period - 1.0) }!!
         val speed = pa / b.period
-        if (speed > 1.08 || speed < 0.97) return null
-        val needed = if (abs(speed - 1.0) <= 0.02) LOOSE else SURE
+        if (speed > 1.12 || speed < 0.90) return null
+        val needed = if (abs(speed - 1.0) <= 0.03) LOOSE else SURE
         if (a.sure < needed || b.sure < needed) return null
 
         val bar = 4.0 * b.period
@@ -332,72 +332,91 @@ object Automix {
         while (b0 < next.firstSound - 60.0) b0 += bar
         while (b0 - bar >= next.firstSound - 60.0) b0 -= bar
 
+        // Phrase-aware incoming entry: if the track opens with quiet ambience before its beat kicks in,
+        // cue 2 bars before that first strong bar (still bar-locked) rather than fading over dead air.
+        val peakHeadLoud = b.bars.take(12).maxOfOrNull { it.loud } ?: 0f
+        val firstGrooveBar = if (!next.startsCold && peakHeadLoud > 0f) {
+            b.bars.firstOrNull { br ->
+                br.at >= b0 + 2.0 * bar && br.at <= 24_000.0 && br.loud >= peakHeadLoud * 0.72f
+            }?.at
+        } else null
+        val firstVocalMs = vn?.firstOrNull()?.first?.toDouble() ?: Double.POSITIVE_INFINITY
+        var entryBar = b0
+        if (firstGrooveBar != null && firstGrooveBar - 2.0 * bar >= next.firstSound && firstGrooveBar - 2.0 * bar < firstVocalMs) {
+            entryBar = b.barNear(firstGrooveBar - 2.0 * bar).coerceAtLeast(b0)
+        }
+        val entryMs = entryBar.toLong().coerceAtLeast(0L)
+
+        // Phrase-aware outgoing cut: search the last 40s window for the strongest chorus-end / outro step-down
+        val minTailMs = maxOf(e.tailFrom + 500L, a.first)
         val latest = e.lastSound - 8.0 * pa
         val outro = a.bars.withIndex().filter { (i, br) ->
-            i >= 4 && br.at in (e.lastSound - 36.0 * pa)..latest &&
-                br.loud < 0.67f * (i - 4 until i).map { a.bars[it].loud }.average()
+            i >= 4 && br.at in maxOf(minTailMs, e.lastSound - 52.0 * pa)..latest &&
+                br.loud < 0.72f * (i - 4 until i).map { a.bars[it].loud }.average()
         }.lastOrNull()?.value?.at
 
-        val a0 = (outro ?: a.barNear(e.lastSound - 16.0 * pa).let { if (it > latest) it - 4.0 * a.period else it }).let { o ->
+        val defaultPhraseBars = if (v1On) 24.0 else 16.0
+        val a0 = (outro ?: a.barNear(e.lastSound - defaultPhraseBars * pa).let { if (it > latest) it - 4.0 * a.period else it }).let { o ->
             val f = e.fading?.toDouble() ?: return@let o
             if (o <= f - 500.0) o else a.barNear(f - 500.0).let { if (it > f - 500.0) it - 4.0 * a.period else it }
-        }
+        }.coerceAtLeast(minTailMs)
 
         var out = a0
-        var cut = (a0 - speed * b0).toLong()
+        var cut = out.toLong()
         val fit = Key.fit(e.tailKey, next.headKey)
         var fade = (if (chosen > 0) {
             min(chosen.toDouble(), (e.lastSound - cut) / speed).toLong().coerceIn(4_000L, maxOf(4_000L, chosen))
         } else {
-            min((if (fit) 24 else 16) * b.period, (e.lastSound - cut) / speed).toLong().coerceIn(4_000L, if (fit) 20_000L else 14_000L)
+            min((if (fit) 28 else 20) * b.period, (e.lastSound - cut) / speed).toLong().coerceIn(5_000L, if (fit) 22_000L else 15_000L)
         }).let { f ->
             listOf(e.duration, next.duration).filter { it > 0 }.minOrNull()?.let { d -> f.coerceAtMost((d * 2 / 5).coerceAtLeast(4_000L)) } ?: f
         }
 
-        if (cut < e.duration - 25_000L + 500L || cut < a.first) return null
+        if (cut < minTailMs) return null
 
-        val bounds = 4_000.0..min(if (fit) 20_000.0 else 14_000.0, (e.lastSound - cut) / speed)
+        val bounds = (entryBar + 4_000.0)..(entryBar + min(if (fit) 22_000.0 else 15_000.0, (e.lastSound - cut) / speed))
         val drop = b.bars.withIndex().firstOrNull { (j, br) ->
-            j >= 2 && j + 1 < b.bars.size && br.at >= b0 + 2.0 * bar && br.at in bounds &&
-                (b.bars[j].loud + b.bars[j + 1].loud) >= 1.26f * (b.bars[j - 1].loud + b.bars[j - 2].loud)
+            j >= 2 && j + 1 < b.bars.size && br.at >= entryBar + 2.0 * bar && br.at in bounds &&
+                (b.bars[j].loud + b.bars[j + 1].loud) >= 1.24f * (b.bars[j - 1].loud + b.bars[j - 2].loud)
         }?.value?.at
         if (drop != null && b.sure >= LOOSE && chosen == 0L && !v1On) {
-            fade = drop.toLong()
+            fade = (drop - entryBar).toLong().coerceIn(4_000L, 18_000L)
         }
 
         if (!vo.isNullOrEmpty() && !vn.isNullOrEmpty()) {
-            val hold0 = ((next.fullAt - b0) / fade).coerceIn(0.0, 0.7)
-            fun check(o: Double, f: Long) = Vocals.check(vo, o - speed * b0, speed, vn, 0.0, f) { k -> gains(k, hold0, true, false) }
+            val hold0 = ((next.fullAt - entryBar).coerceAtLeast(0.0) / fade).coerceIn(0.0, 0.7)
+            fun check(o: Double, f: Long) = Vocals.check(vo, o, speed, vn, entryBar, f) { k -> gains(k, hold0, true, false) }
             val wasCheck = check(out, fade)
             if (!wasCheck.clean) {
                 val step = (4.0 * b.period).toLong().coerceAtLeast(1_000L)
                 val tries = buildList {
                     var f = fade - step
                     while (f >= 4_000L) { add(out to f); f -= step }
-                    for (k in listOf(-1, 1, -2)) add(out + k * 4.0 * a.period to fade)
+                    for (k in listOf(-2, -1, 1, -3)) add(out + k * 4.0 * a.period to fade)
                 }.mapNotNull { (o, f) ->
-                    val c2 = (o - speed * b0).toLong()
+                    val c2 = o.toLong()
                     val f2 = min(f.toDouble(), (e.lastSound - c2) / speed).toLong()
-                    (o to f2).takeIf { o <= latest + 1.0 && c2 >= e.duration - 25_000L + 500L && c2 >= a.first && f2 >= 4_000L }
+                    (o to f2).takeIf { o <= latest + 1.0 && c2 >= minTailMs && f2 >= 4_000L }
                 }
                 val safe = tries.firstOrNull { (o, f) -> check(o, f).clean }
                     ?: tries.minByOrNull { (o, f) -> check(o, f).cost }?.takeIf { (o, f) -> check(o, f).cost < wasCheck.cost }
                 if (safe != null) {
                     out = safe.first
-                    cut = (out - speed * b0).toLong()
+                    cut = out.toLong()
                     fade = safe.second
                 }
             }
         }
 
         val clash = Key.clash(e.tailKey, next.headKey)
-        val hold = ((next.fullAt - b0) / fade).coerceIn(0.0, 0.7)
+        val hold = ((next.fullAt - entryBar).coerceAtLeast(0.0) / fade).coerceIn(0.0, 0.7)
         val speedStr = ((speed * 1000.0).roundToLong() / 1000.0).toString()
         val bpmA = ((a.bpm * 10.0).roundToLong() / 10.0)
         val bpmB = ((b.bpm * 10.0).roundToLong() / 10.0)
         val keys = listOfNotNull(e.tailKey?.camelot, next.headKey?.camelot).takeIf { it.size == 2 }?.joinToString("->")
         val note = buildString {
             append("beat ${bpmA}->${bpmB}bpm ${speedStr}x")
+            if (entryMs > 1_000L) append(" · cue ${(entryMs / 100) / 10.0}s")
             if (keys != null) append(" · $keys")
             if (clash) append(" · clash-filter")
         }
@@ -406,7 +425,7 @@ object Automix {
             cutMs = cut,
             duration = e.duration,
             fadeMs = fade,
-            startMs = 0L,
+            startMs = entryMs,
             speed = speed,
             filter = clash,
             hold = hold,
@@ -415,7 +434,7 @@ object Automix {
             matched = true,
             bpmFrom = a.bpm,
             bpmTo = b.bpm,
-            beatFirst = b0,
+            beatFirst = entryBar,
             beatPeriod = b.period,
             camelotFrom = e.tailKey?.camelot,
             camelotTo = next.headKey?.camelot,

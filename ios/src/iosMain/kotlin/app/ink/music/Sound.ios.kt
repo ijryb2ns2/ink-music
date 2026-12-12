@@ -277,18 +277,13 @@ actual object Sound {
         scope.launch {
             val more = Here.off {
                 runCatching {
-                    if (activeMood != null && activeMood != Tube.UpMood.ALL) {
-                        Tube.moodQueue(seed, activeMood, max = 30)
-                    } else {
-                        val id = if (seed.kind == "youtube") seed.id else Tube.api.searchSongs("${seed.artist} ${seed.title}", 1).firstOrNull()?.videoId
-                        id?.let { Tube.api.queue("RDAMVM$it", 30, it) }.orEmpty().map { Tube.song(it) }
-                    }
+                    Tube.moodQueue(seed, activeMood ?: Tube.UpMood.ALL, max = 30)
                 }.getOrDefault(emptyList())
             }
             toppingUp = false
             if (!_radio.value || queue.isEmpty()) return@launch
             val have = queue.mapTo(HashSet()) { it.id }
-            val fresh = more.filter { it.id !in have && !Blocked.isBlocked(it) }
+            val fresh = more.filter { it.id !in have && !Blocked.isBlocked(it) && Tube.matchesScript(seed, it) }
             if (fresh.isNotEmpty()) { queue = queue + fresh; ordered = ordered?.let { it + fresh }; invalidatePlan(); tell(); ahead() }
         }
     }
@@ -457,6 +452,7 @@ actual object Sound {
         outgoing.replaceCurrentItemWithPlayerItem(null)
         outgoing.volume = if (muted) 0f else 1f
         player.volume = if (muted) 0f else 1f
+        if (player.rate > 0f) playAtSpeed(player)
         AudioFilterBridge.driver?.setCutoffs(0, 10f, 20000f)
         AudioFilterBridge.driver?.setCutoffs(1, 10f, 20000f)
         Automix.clearFade()
@@ -826,7 +822,8 @@ actual object Sound {
         }
         if (plan.matched) {
             AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
-            if (plan.speed != 1.0) players[outSlot].rate = (_speed.value * plan.speed.toFloat()).coerceIn(0.5f, 2.0f)
+            // Start outgoing at its natural tempo (zero sudden pitch snap) and match incoming to outgoing's BPM
+            players[outSlot].rate = _speed.value.coerceIn(0.5f, 2.0f)
         } else if (plan.filter) {
             AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
         }
@@ -834,7 +831,11 @@ actual object Sound {
         preloadedUrl = null
         preloadedStartMs = 0L
         preloadingId = null
-        playAtSpeed(incoming)
+        if (plan.matched && plan.speed != 1.0) {
+            playAtSpeed(incoming, mult = (1.0 / plan.speed).toFloat())
+        } else {
+            playAtSpeed(incoming)
+        }
 
         active = nextSlot
         index = nextIdx
@@ -872,8 +873,6 @@ actual object Sound {
             var elapsed = 0L
             var waited = 0L
             var last = nowMs()
-            var bassAcross = false
-            var topOpen = false
             while (elapsed < fadeMs) {
                 delay(25)
                 val now = nowMs()
@@ -895,6 +894,18 @@ actual object Sound {
                     Automix.syncStart(elapsed)
                 }
                 val k = (elapsed.toDouble() / fadeMs).coerceIn(0.0, 1.0)
+
+                // Apple Music-style dual-deck tempo glide: lock beats from k=0, smoothly glide both decks to new song's BPM
+                if (plan.matched && plan.speed != 1.0 && player.rate > 0f) {
+                    val glideT = ((k - 0.15) / 0.70).coerceIn(0.0, 1.0)
+                    val glide = 0.5 - 0.5 * kotlin.math.cos(kotlin.math.PI * glideT)
+                    val curRatio = plan.speed.pow(glide)
+                    val outRate = (speedAtStart * curRatio).toFloat().coerceIn(0.5f, 2.0f)
+                    val inRate = (speedAtStart * (curRatio / plan.speed)).toFloat().coerceIn(0.5f, 2.0f)
+                    if (outgoing.rate > 0f) outgoing.rate = outRate
+                    player.rate = inRate
+                }
+
                 val (gNew0, gOld) = if (plan.v1) Automix.gainsV1(k, plan.hold, plan.matched)
                 else Automix.gains(k, plan.hold, plan.matched, plan.cold)
                 val ride = ride0 + (1.0 - ride0) * (elapsed.toDouble() / (fadeMs + 4_000.0)).coerceIn(0.0, 1.0)
@@ -914,27 +925,39 @@ actual object Sound {
                     outgoing.volume = (gOld * keep).coerceIn(0.0, 1.0).toFloat()
                 }
                 if (plan.matched) {
-                    if (!bassAcross && k >= 0.5) {
-                        bassAcross = true
-                        AudioFilterBridge.driver?.setCutoffs(outSlot, 200f, 20000f)
-                        AudioFilterBridge.driver?.setCutoffs(nextSlot, 10f, 20000f)
+                    if (plan.v1) {
+                        // V1: smooth equal-energy bass swap (k=0.25..0.72) + warm high rolloff (k=0.58..1.0)
+                        val swap = ((k - 0.25) / 0.47).coerceIn(0.0, 1.0)
+                        val outHp = (10.0 * (22.0).pow(swap)).toFloat()
+                        val inHp = (220.0 * (10.0 / 220.0).pow(swap)).toFloat()
+                        val outLp = if (k >= 0.58) {
+                            val hi = ((k - 0.58) / 0.42).coerceIn(0.0, 1.0)
+                            (20_000.0 * (1_400.0 / 20_000.0).pow(hi)).toFloat()
+                        } else 20_000f
+                        AudioFilterBridge.driver?.setCutoffs(outSlot, outHp, outLp)
+                        AudioFilterBridge.driver?.setCutoffs(nextSlot, inHp, 20_000f)
+                    } else {
+                        // V2: airy entry with tucked bass, crisp phrase bass handoff around k=0.48, warm outgoing tail
+                        val swap = ((k - 0.42) / 0.20).coerceIn(0.0, 1.0)
+                        val inHp = (230.0 * (10.0 / 230.0).pow(swap)).toFloat()
+                        val inLp = (4_500.0 * (20_000.0 / 4_500.0).pow((k / 0.50).coerceIn(0.0, 1.0))).toFloat()
+                        val outHp = (10.0 * (23.0).pow(swap)).toFloat()
+                        val outLp = if (k >= 0.38) {
+                            val hi = ((k - 0.38) / 0.62).coerceIn(0.0, 1.0)
+                            (20_000.0 * (900.0 / 20_000.0).pow(hi)).toFloat()
+                        } else 20_000f
+                        AudioFilterBridge.driver?.setCutoffs(outSlot, outHp, outLp)
+                        AudioFilterBridge.driver?.setCutoffs(nextSlot, inHp, inLp)
                     }
-                    if (!topOpen && !plan.v1) {
-                        val f = (2_500.0 * 8.0.pow((k / 0.5).coerceIn(0.0, 1.0))).coerceAtMost(20_000.0).toFloat()
-                        AudioFilterBridge.driver?.setCutoffs(nextSlot, if (bassAcross) 10f else 200f, f)
-                        if (k >= 0.5) topOpen = true
-                    }
-                }
-                if (plan.filter) {
-                    val outLp = (20_000.0 * (300.0 / 20_000.0).pow(k)).toFloat()
-                    AudioFilterBridge.driver?.setCutoffs(outSlot, if (bassAcross) 200f else 10f, outLp)
-                    if (!plan.matched) {
-                        val inHp = (20.0 * 8.0.pow((1.0 - k / 0.5).coerceIn(0.0, 1.0))).toFloat()
-                        AudioFilterBridge.driver?.setCutoffs(nextSlot, inHp, 20000f)
-                        if (!bassAcross && k >= 0.5) bassAcross = true
-                    }
+                } else if (plan.filter) {
+                    val outLp = (20_000.0 * (1_000.0 / 20_000.0).pow(k)).toFloat()
+                    val outHp = (10.0 * (18.0).pow((k / 0.6).coerceIn(0.0, 1.0))).toFloat()
+                    val inHp = (180.0 * (10.0 / 180.0).pow((k / 0.55).coerceIn(0.0, 1.0))).toFloat()
+                    AudioFilterBridge.driver?.setCutoffs(outSlot, outHp, outLp)
+                    AudioFilterBridge.driver?.setCutoffs(nextSlot, inHp, 20_000f)
                 }
             }
+            if (player.rate > 0f) playAtSpeed(player)
             outgoing.pause()
             outgoing.rate = 1f
             outgoing.replaceCurrentItemWithPlayerItem(null)

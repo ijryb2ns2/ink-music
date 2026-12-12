@@ -230,7 +230,7 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
             }
         }
 
-        let waitResult = sem.wait(timeout: .now() + 25)
+        let waitResult = sem.wait(timeout: .now() + 60)
 
         pendingLock.lock()
         let out = pendingResult
@@ -262,6 +262,7 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
 
         var translated = Array(repeating: "", count: lines.count)
         do {
+            try await session.prepareTranslation()
             let responses = try await session.translations(from: requests)
             for item in responses {
                 if let cid = item.clientIdentifier, let idx = Int(cid), idx >= 0, idx < lines.count {

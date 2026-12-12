@@ -80,7 +80,7 @@ fun App() {
         Together.open()
         Here.off { Tube.warm() }
         if (account != null) {
-            runCatching { Loved.liked(Server.starredSongs()) }
+            Server.starredSongsOrNull()?.let { Loved.reconcileServer(it) }
             runCatching { Server.readPlaylists() }
         }
     }

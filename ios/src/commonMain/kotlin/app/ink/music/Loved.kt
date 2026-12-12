@@ -75,17 +75,122 @@ object Loved {
         runCatching { Keep.write(songsFile, JSONArray(songs.value.map(::songToJson)).toString()) }
     }
 
-    /** Your YouTube Music likes or server starred songs read in. */
+    private val pendingLock = Guard()
+    private val pending = HashMap<String, Pair<Boolean, Long>>()
+    private const val PENDING_TTL_MS = 30_000L
+
+    private fun prunePending(now: Long) {
+        val expired = pending.entries.filter { now - it.value.second > PENDING_TTL_MS }.map { it.key }
+        expired.forEach { pending.remove(it) }
+    }
+
+    fun isLoved(s: Song?, currentIds: Set<String> = ids.value): Boolean {
+        if (s == null) return false
+        if (s.id in currentIds) return true
+        if (s.kind == "youtube") {
+            val aliases = Tube.aliasesOf(s.id)
+            if (aliases.any { it in currentIds }) return true
+        }
+        return false
+    }
+
+    /** Your YouTube Music likes or server starred songs read in (additive). */
     fun liked(moreSongs: List<Song>) {
         if (moreSongs.isEmpty()) return
-        val moreIds = moreSongs.map { it.id }.toSet()
-        val merged = (moreSongs + songs.value).distinctBy { it.id }
+        val now = nowMs()
+        val filtered = pendingLock.run {
+            prunePending(now)
+            moreSongs.filter { s -> pending[s.id]?.first != false }
+        }
+        if (filtered.isEmpty()) return
+        val moreIds = filtered.map { it.id }.toSet()
+        val merged = (filtered + songs.value).distinctBy { it.id }
         val changed = !ids.value.containsAll(moreIds) || merged.size != songs.value.size
         if (changed) {
             ids.value = ids.value + moreIds
             songs.value = merged
             keep()
         }
+    }
+
+    /**
+     * Two-way reconciliation with YouTube Music's live `VLLM` playlist: adds newly liked tracks and removes
+     * YouTube tracks that were unliked on YouTube Music, while respecting local like/unlike actions for 30 s.
+     */
+    fun reconcileTube(fresh: List<Song>) {
+        val now = nowMs()
+        val (blockedOff, keepOn) = pendingLock.run {
+            prunePending(now)
+            val off = pending.filterValues { !it.first }.keys.toSet()
+            val on = pending.filterValues { it.first }.keys.toSet()
+            off to on
+        }
+        val effectiveFresh = fresh.filter { s -> s.id !in blockedOff }
+        val freshAllIds = HashSet<String>()
+        effectiveFresh.forEach { s ->
+            freshAllIds += s.id
+            freshAllIds += Tube.aliasesOf(s.id)
+        }
+        val keptLocalYoutube = songs.value.filter { it.kind == "youtube" && it.id in keepOn && it.id !in freshAllIds }
+        val nonYoutubeSongs = songs.value.filter { it.kind != "youtube" }
+        val nextSongs = (keptLocalYoutube + effectiveFresh + nonYoutubeSongs).distinctBy { it.id }
+        val nextTubeIds = (effectiveFresh.map { it.id } + keptLocalYoutube.map { it.id }).toSet()
+        val keepNonTubeIds = ids.value.filter { id ->
+            val existing = songs.value.firstOrNull { it.id == id }
+            existing != null && existing.kind != "youtube"
+        }.toSet()
+        val nextIds = nextTubeIds + keepNonTubeIds
+        if (nextIds != ids.value || nextSongs != songs.value) {
+            ids.value = nextIds
+            songs.value = nextSongs
+            keep()
+        }
+        Tube.library.value = Tube.library.value?.let { lib ->
+            lib.copy(liked = (keptLocalYoutube + effectiveFresh).distinctBy { it.id })
+        }
+    }
+
+    /** Two-way reconciliation with Navidrome/Subsonic starred songs when the server call succeeded. */
+    fun reconcileServer(fresh: List<Song>) {
+        val now = nowMs()
+        val (blockedOff, keepOn) = pendingLock.run {
+            prunePending(now)
+            val off = pending.filterValues { !it.first }.keys.toSet()
+            val on = pending.filterValues { it.first }.keys.toSet()
+            off to on
+        }
+        val effectiveFresh = fresh.filter { it.id !in blockedOff }
+        val freshIds = effectiveFresh.mapTo(HashSet()) { it.id }
+        val keptLocalServer = songs.value.filter { it.kind == "server" && it.id in keepOn && it.id !in freshIds }
+        val nonServerSongs = songs.value.filter { it.kind != "server" }
+        val nextSongs = (keptLocalServer + effectiveFresh + nonServerSongs).distinctBy { it.id }
+        val nextServerIds = (effectiveFresh.map { it.id } + keptLocalServer.map { it.id }).toSet()
+        val keepNonServerIds = ids.value.filter { id ->
+            val existing = songs.value.firstOrNull { it.id == id }
+            existing == null || existing.kind != "server"
+        }.toSet()
+        val nextIds = nextServerIds + keepNonServerIds
+        if (nextIds != ids.value || nextSongs != songs.value) {
+            ids.value = nextIds
+            songs.value = nextSongs
+            keep()
+        }
+    }
+
+    /** Replaces an upgraded YouTube song ID in place when [Tube.preferAlbum] swaps an MV to an official album track. */
+    fun upgrade(oldId: String, resolved: Song) {
+        if (oldId == resolved.id) return
+        val curIds = ids.value
+        if (oldId !in curIds) return
+        val now = nowMs()
+        val blockedOff = pendingLock.run {
+            prunePending(now)
+            pending.filterValues { !it.first }.keys.toSet()
+        }
+        if (oldId in blockedOff || resolved.id in blockedOff) return
+        ids.value = (curIds - oldId) + resolved.id
+        songs.value = (songs.value.map { if (it.id == oldId) resolved else it }).distinctBy { it.id }
+        keep()
     }
 
     /** Unified list of loved songs (local + YouTube Music liked + cached). */
@@ -98,29 +203,52 @@ object Loved {
 
     /** Taken from a paired device via Sync. */
     fun fromSync(on: Boolean, s: Song) {
+        val now = nowMs()
+        val affected = if (s.kind == "youtube") Tube.aliasesOf(s.id) + s.id else setOf(s.id)
+        pendingLock.run { affected.forEach { pending[it] = on to now } }
         if (on) {
             ids.value = ids.value + s.id
             songs.value = (listOf(s) + songs.value.filter { it.id != s.id })
         } else {
-            ids.value = ids.value - s.id
-            songs.value = songs.value.filter { it.id != s.id }
+            ids.value = ids.value - affected
+            songs.value = songs.value.filter { it.id !in affected }
+            if (s.kind == "youtube") {
+                Tube.library.value = Tube.library.value?.let { lib ->
+                    lib.copy(liked = lib.liked.filter { it.id !in affected })
+                }
+            }
         }
         keep()
     }
 
     fun toggle(s: Song) {
-        val on = s.id !in ids.value
-        ids.value = if (on) ids.value + s.id else ids.value - s.id
-        songs.value = if (on) (listOf(s) + songs.value.filter { it.id != s.id }) else songs.value.filter { it.id != s.id }
+        val on = !isLoved(s)
+        val now = nowMs()
+        val affected = if (!on && s.kind == "youtube") Tube.aliasesOf(s.id) + s.id else setOf(s.id)
+        pendingLock.run { affected.forEach { pending[it] = on to now } }
+        ids.value = if (on) ids.value + s.id else ids.value - affected
+        songs.value = if (on) (listOf(s) + songs.value.filter { it.id != s.id }) else songs.value.filter { it.id !in affected }
         keep()
-        runCatching { Together.kept.putLove(Sync.songKey(s.title, s.artist), on, nowMs(), Together.wire(s)) }
+        if (s.kind == "youtube") {
+            Tube.library.value = Tube.library.value?.let { lib ->
+                val nextLiked = if (on) (listOf(s) + lib.liked.filter { it.id != s.id }) else lib.liked.filter { it.id !in affected }
+                lib.copy(liked = nextLiked)
+            }
+        }
+        val remainingKeys = if (on) emptySet() else all().mapTo(HashSet()) { Sync.songKey(it.title, it.artist) }
+        val syncKey = Sync.songKey(s.title, s.artist)
+        if (on || syncKey !in remainingKeys) {
+            runCatching { Together.kept.putLove(syncKey, on, now, Together.wire(s)) }
+        }
         Here.work.launch {
             when (s.kind) {
-                "youtube" -> runCatching {
-                    Tube.api.like(s.id, on)
-                    Tube.library.value = Tube.library.value?.let { lib ->
-                        val nextLiked = if (on) (listOf(s) + lib.liked.filter { it.id != s.id }) else lib.liked.filter { it.id != s.id }
-                        lib.copy(liked = nextLiked)
+                "youtube" -> if (Tube.who.value != null) {
+                    affected.forEach { vid ->
+                        val ok = runCatching { Tube.api.like(vid, on) }.getOrDefault(false)
+                        if (!ok) {
+                            delay(300)
+                            runCatching { Tube.api.like(vid, on) }
+                        }
                     }
                 }
                 "server" -> Server.star(s.id, on)
@@ -210,25 +338,35 @@ object Loved {
     /** Removes duplicate copies from Loved and unlikes/unstars those redundant IDs on YouTube Music / Server while keeping the chosen copy. */
     fun unlikeExtras(extras: List<Song>) {
         if (extras.isEmpty()) return
-        val removeIds = extras.map { it.id }.toSet()
+        val now = nowMs()
+        val removeIds = HashSet<String>()
+        extras.forEach { s ->
+            removeIds += s.id
+            if (s.kind == "youtube") removeIds += Tube.aliasesOf(s.id)
+        }
+        pendingLock.run { removeIds.forEach { pending[it] = false to now } }
         ids.value = ids.value - removeIds
         songs.value = songs.value.filter { it.id !in removeIds }
         keep()
-        val remainingKeys = all(Tube.library.value?.liked.orEmpty().filterNot { it.id in removeIds })
+        Tube.library.value = Tube.library.value?.let { lib ->
+            lib.copy(liked = lib.liked.filterNot { it.id in removeIds })
+        }
+        val remainingKeys = all(Tube.library.value?.liked.orEmpty())
             .mapTo(HashSet()) { Sync.songKey(it.title, it.artist) }
         extras.forEach { s ->
             val syncKey = Sync.songKey(s.title, s.artist)
             if (syncKey !in remainingKeys) {
-                runCatching { Together.kept.putLove(syncKey, false, nowMs(), Together.wire(s)) }
+                runCatching { Together.kept.putLove(syncKey, false, now, Together.wire(s)) }
             }
         }
         Here.work.launch {
-            Tube.library.value = Tube.library.value?.let { lib ->
-                lib.copy(liked = lib.liked.filterNot { it.id in removeIds })
-            }
             extras.forEach { s ->
                 when (s.kind) {
-                    "youtube" -> runCatching { Tube.api.like(s.id, false) }
+                    "youtube" -> if (Tube.who.value != null) {
+                        (Tube.aliasesOf(s.id) + s.id).forEach { vid ->
+                            runCatching { Tube.api.like(vid, false) }
+                        }
+                    }
                     "server" -> Server.star(s.id, false)
                 }
             }
@@ -246,7 +384,7 @@ val RED = Color(0xFFE8302A)
 @Composable
 fun Heart(song: Song?, cell: Dp = 3.dp, modifier: Modifier = Modifier, alwaysRed: Boolean = false) {
     val loved by Loved.ids.collectAsState()
-    val on = song != null && song.id in loved
+    val on = Loved.isLoved(song, loved)
     var red by remember { mutableStateOf(false) }
     var lovedAt by remember { mutableStateOf(0L) }
     LaunchedEffect(lovedAt) { if (lovedAt > 0) { red = true; delay(2_000); red = false } }
@@ -256,8 +394,8 @@ fun Heart(song: Song?, cell: Dp = 3.dp, modifier: Modifier = Modifier, alwaysRed
     val haptic = LocalHapticFeedback.current
     Box(modifier.clickable(remember { MutableInteractionSource() }, indication = null) {
         val s = song?.takeIf { it.kind == "youtube" || it.kind == "server" } ?: return@clickable
-        haptic.performHapticFeedback(if (s.id in loved) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
-        if (s.id !in loved) lovedAt = nowMs()
+        haptic.performHapticFeedback(if (on) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
+        if (!on) lovedAt = nowMs()
         Loved.toggle(s)
     }.padding(8.dp), contentAlignment = Alignment.Center) { Sprite(HEART, colour, cell) }
 }

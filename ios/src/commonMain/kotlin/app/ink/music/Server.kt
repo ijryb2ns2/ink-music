@@ -157,7 +157,9 @@ object Server {
     suspend fun playlistSongs(id: String): List<Song> =
         (call("getPlaylist", "id" to id)["playlist"]?.jsonObject?.get("entry") as? JsonArray).orEmpty().map { song(it.jsonObject) }
 
-    suspend fun starredSongs(): List<Song> = runCatching {
+    suspend fun starredSongsOrNull(): List<Song>? = runCatching {
         (call("getStarred2")["starred2"]?.jsonObject?.get("song") as? JsonArray).orEmpty().map { song(it.jsonObject) }
-    }.getOrDefault(emptyList())
+    }.getOrNull()
+
+    suspend fun starredSongs(): List<Song> = starredSongsOrNull().orEmpty()
 }

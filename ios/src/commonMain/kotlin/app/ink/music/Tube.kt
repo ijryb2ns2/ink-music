@@ -68,14 +68,23 @@ object Tube {
     val albumUpgrades = kotlinx.coroutines.flow.MutableStateFlow(0)
 
     private val albumMapFile get() = File(Here.dir, "album-versions.json")
+    private val aliasFile get() = File(Here.dir, "tube-aliases.json")
     private var albumMapLoaded = false
     private val albumMap = HashMap<String, Song>()
+    private val rawAliases = HashMap<String, MutableSet<String>>()
     private val albumTried = HashSet<String>()
     private val videoThumbIds = HashSet<String>()
 
     private fun loadAlbumMapLocked() {
         if (albumMapLoaded) return
         albumMapLoaded = true
+        runCatching { JSONObject(aliasFile.readText()) }.getOrNull()?.let { ao ->
+            ao.keys().forEach { k ->
+                val arr = ao.optJSONArray(k) ?: return@forEach
+                val set = rawAliases.getOrPut(k) { HashSet() }
+                for (i in 0 until arr.length()) arr.optString(i).takeIf(String::isNotEmpty)?.let { set += it }
+            }
+        }
         val o = runCatching { JSONObject(albumMapFile.readText()) }.getOrNull() ?: return
         o.keys().forEach { k ->
             val v = o.optJSONObject(k) ?: return@forEach
@@ -156,6 +165,39 @@ object Tube {
             !isCleanTitle(s.title) &&
             (s.albumId.isNotBlank() || "mzstatic.com" in s.cover.orEmpty() || "dzcdn.net" in s.cover.orEmpty()) &&
             guard.run { s.id !in videoThumbIds }
+
+    private fun recordAliasLocked(a: String, b: String) {
+        if (a.isBlank() || b.isBlank() || a == b) return
+        loadAlbumMapLocked()
+        val sa = rawAliases.getOrPut(a) { HashSet() }
+        val sb = rawAliases.getOrPut(b) { HashSet() }
+        if (sa.add(b) or sb.add(a)) {
+            val o = JSONObject()
+            rawAliases.entries.toList().takeLast(600).forEach { (k, v) ->
+                if (v.isNotEmpty()) o.put(k, JSONArray(v.toList()))
+            }
+            Keep.write(aliasFile, o.toString())
+        }
+    }
+
+    /** All YouTube videoIds linked to [id] via [albumMap] or MPTC [rawAliases] (original MV/clean id <-> upgraded official album id). */
+    fun aliasesOf(id: String): Set<String> = guard.run {
+        loadAlbumMapLocked()
+        val seen = HashSet<String>()
+        val queue = ArrayDeque<String>()
+        queue += id
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            if (!seen.add(cur)) continue
+            albumMap[cur]?.id?.let { if (it !in seen) queue += it }
+            albumMap.forEach { (k, v) ->
+                if (v.id == cur && k !in seen) queue += k
+                if (k == cur && v.id !in seen) queue += v.id
+            }
+            rawAliases[cur]?.forEach { if (it !in seen) queue += it }
+        }
+        seen
+    }
 
     /** Synchronous cached album-version lookup (never blocks). */
     fun cachedAlbum(s: Song): Song {
@@ -339,7 +381,7 @@ object Tube {
                 history = lib.history.map { if (it.id == s.id) resolved else it },
             )
         }
-        library.value?.liked?.let { Loved.liked(it) }
+        Loved.upgrade(s.id, resolved)
         albumUpgrades.value += 1
         return resolved.copy(track = s.track, disc = s.disc)
     }
@@ -365,15 +407,17 @@ object Tube {
             .distinctBy { it.id }.map(::list)
         val lists = runCatching { t.items("FEmusic_liked_playlists", 200) }.getOrDefault(emptyList())
             .filter { it.kind == InnerTube.Kind.PLAYLIST && it.id != "VLLM" && it.id != "VLSE" }.map(::list)
-        val liked = runCatching { t.tracks("VLLM", 500) }.getOrDefault(emptyList()).map { cachedAlbum(song(it)) }
+        val likedFetch = runCatching { t.tracks("VLLM", LIKED_MOST).map { cachedAlbum(song(it)) } }
+        val liked = likedFetch.getOrNull().orEmpty()
         val hist = runCatching { t.tracks("FEmusic_history", 100) }.getOrDefault(emptyList()).map { cachedAlbum(song(it)) }
         history.value = hist
-        Loved.liked(liked)
+        if (likedFetch.isSuccess) Loved.reconcileTube(liked)
+        val syncedLiked = if (likedFetch.isSuccess) Loved.songs.value.filter { it.kind == "youtube" } else liked
         val shelves = home.filter { s -> s.items.any { it.kind == InnerTube.Kind.RECORD } }
             .map { s -> s.title to s.items.filter { it.kind == InnerTube.Kind.RECORD }.map(::record) }.filter { it.second.isNotEmpty() }
         val savedAlbums = runCatching { t.items("FEmusic_liked_albums", 200) }.getOrDefault(emptyList())
             .filter { it.kind == InnerTube.Kind.RECORD }.map(::record)
-        upgradeSongs(hist + liked)
+        upgradeSongs(hist + syncedLiked)
         val vidRecords = shelves.flatMap { it.second }.filter { "i.ytimg.com" in it.cover.orEmpty() }
         if (vidRecords.isNotEmpty() && SoundPrefs.preferAlbumVersion.value) {
             Here.work.launch {
@@ -389,18 +433,18 @@ object Tube {
                 }
             }
         }
-        return Library(mixes, lists, liked, hist, shelves, savedAlbums).also { library.value = it }
+        return Library(mixes, lists, syncedLiked, hist, shelves, savedAlbums).also { library.value = it }
     }
 
-    /** Re-fetches YouTube Music liked songs (`VLLM`) live so new likes from YouTube Music sync immediately. */
+    /** Re-fetches YouTube Music liked songs (`VLLM`) live so likes and unlikes from YouTube Music sync both ways. */
     fun refreshLiked(): List<Song> {
         if (who.value == null) return emptyList()
         if (library.value == null) return readLibrary()?.liked.orEmpty()
-        val fresh = runCatching { api.tracks("VLLM", 500) }.getOrNull()?.map { cachedAlbum(song(it)) } ?: return library.value?.liked.orEmpty()
-        Loved.liked(fresh)
+        val fresh = runCatching { api.tracks("VLLM", LIKED_MOST) }.getOrNull()?.map { cachedAlbum(song(it)) } ?: return library.value?.liked.orEmpty()
         library.value = library.value?.copy(liked = fresh)
+        Loved.reconcileTube(fresh)
         upgradeSongs(fresh)
-        return fresh
+        return library.value?.liked.orEmpty()
     }
 
     /** Re-fetches YouTube Music listening history (`FEmusic_history`) live. */
@@ -525,6 +569,7 @@ object Tube {
 
     fun song(t: InnerTube.Track, record: String? = null): Song {
         if (t.isVideo || isVideoThumbUrl(t.art)) guard.run { videoThumbIds += t.videoId }
+        t.rawVideoId?.let { raw -> guard.run { recordAliasLocked(t.videoId, raw) } }
         return Song(t.videoId, t.title, t.artists.joinToString(", "), t.album ?: record.orEmpty(),
             t.albumId.orEmpty(), t.art, t.seconds * 1000L, 0, 1, kind = "youtube")
     }

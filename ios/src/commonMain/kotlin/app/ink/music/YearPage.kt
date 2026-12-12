@@ -158,7 +158,7 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
     }
     LaunchedEffect(account, tab) {
         if (account != null && tab == "liked") {
-            runCatching { Loved.liked(Server.starredSongs()) }
+            Server.starredSongsOrNull()?.let { Loved.reconcileServer(it) }
         }
     }
     val stats by produceState<YearStats?>(null, heardTick, syncTick) {
@@ -256,7 +256,7 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
                                         syncingLiked = true
                                         scope.launch {
                                             if (who != null) Here.off { Tube.refreshLiked() }
-                                            if (account != null) runCatching { Loved.liked(Server.starredSongs()) }
+                                            if (account != null) Server.starredSongsOrNull()?.let { Loved.reconcileServer(it) }
                                             syncingLiked = false
                                         }
                                     }

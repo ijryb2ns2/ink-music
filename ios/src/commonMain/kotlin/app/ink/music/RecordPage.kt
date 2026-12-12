@@ -298,7 +298,7 @@ fun SongRow(s: Song, number: String? = null, yours: Boolean = true, onClick: () 
                 Word("play next", pixel(13.sp), touch = 8.dp) { open = false; Sound.playNext(s) }
                 Word("add to queue", pixel(13.sp), touch = 8.dp) { open = false; Sound.add(s) }
                 val loved by Loved.ids.collectAsState()
-                if (s.kind == "youtube" || s.kind == "server") Word(if (s.id in loved) "unlove" else "love", pixel(13.sp), touch = 8.dp) { open = false; Loved.toggle(s) }
+                if (s.kind == "youtube" || s.kind == "server") Word(if (Loved.isLoved(s, loved)) "unlove" else "love", pixel(13.sp), touch = 8.dp) { open = false; Loved.toggle(s) }
             }
         }
     }

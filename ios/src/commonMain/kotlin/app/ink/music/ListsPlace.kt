@@ -312,7 +312,7 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
     LaunchedEffect(kind, who, account) {
         if (kind == "loved") {
             if (who != null) Here.off { Tube.refreshLiked() }
-            if (account != null) runCatching { Loved.liked(Server.starredSongs()) }
+            if (account != null) Server.starredSongsOrNull()?.let { Loved.reconcileServer(it) }
         }
     }
 
@@ -452,7 +452,7 @@ fun DuplicatesPage(onClose: () -> Unit) {
 
     LaunchedEffect(who, account) {
         if (who != null) Here.off { Tube.refreshLiked() }
-        if (account != null) runCatching { Loved.liked(Server.starredSongs()) }
+        if (account != null) Server.starredSongsOrNull()?.let { Loved.reconcileServer(it) }
     }
 
     val groups = remember(lovedIds, lovedSongsState, tubeLib) {
@@ -507,7 +507,7 @@ fun DuplicatesPage(onClose: () -> Unit) {
                                     syncing = true
                                     scope.launch {
                                         if (who != null) Here.off { Tube.refreshLiked() }
-                                        if (account != null) runCatching { Loved.liked(Server.starredSongs()) }
+                                        if (account != null) Server.starredSongsOrNull()?.let { Loved.reconcileServer(it) }
                                         syncing = false
                                     }
                                 }

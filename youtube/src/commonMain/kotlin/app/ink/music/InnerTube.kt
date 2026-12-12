@@ -19,7 +19,7 @@ class InnerTube(
     data class Track(
         val videoId: String, val title: String, val artists: List<String>,
         val album: String?, val albumId: String?, val seconds: Int, val art: String?,
-        val isVideo: Boolean = false, val isExplicit: Boolean = false,
+        val isVideo: Boolean = false, val isExplicit: Boolean = false, val rawVideoId: String? = null,
     )
 
     /** A record, playlist or artist as a tile or a row: its browse id ("MPREb_", "VL", "UC"). */
@@ -398,7 +398,10 @@ class InnerTube(
      * which YouTube Music itself plays there, so that's the song's.
      */
     private fun audioTrack(r: JSONObject): Track? =
-        track(r)?.let { t -> AUDIO.find(r.optJSONObject("menu")?.toString().orEmpty())?.groupValues?.get(1)?.let { t.copy(videoId = it) } ?: t }
+        track(r)?.let { t ->
+            AUDIO.find(r.optJSONObject("menu")?.toString().orEmpty())?.groupValues?.get(1)
+                ?.let { if (it != t.videoId) t.copy(videoId = it, rawVideoId = t.videoId) else t } ?: t
+        }
 
     fun album(browseId: String): Pair<String?, List<Track>> {
         val page = post("browse", JSONObject().put("browseId", browseId))

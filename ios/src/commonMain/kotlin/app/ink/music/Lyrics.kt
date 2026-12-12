@@ -59,6 +59,9 @@ object Lyrics {
     private val _translating = MutableStateFlow(false)
     val translating: StateFlow<Boolean> = _translating
 
+    private val _transGeneration = MutableStateFlow(0)
+    val transGeneration: StateFlow<Int> = _transGeneration
+
     private var lastActiveTransMode =
         Store.get("lyrics.trans.last")?.takeIf { it == TRANS_AUTO || it == TRANS_HUMAN } ?: TRANS_AUTO
 
@@ -79,6 +82,37 @@ object Lyrics {
 
     fun transOf(l: Line): String =
         if (_transOn.value && l.translation.isNotBlank() && !l.translation.equals(l.words, ignoreCase = true)) l.translation else ""
+
+    fun invalidateTranslationNegCache() {
+        transGuard.run { transNegCache.clear() }
+        _transGeneration.value += 1
+    }
+
+    fun needsUpgrade(s: Song): Boolean {
+        if (!AiLyricist.isConfigured || _transMode.value == TRANS_HUMAN || _transMode.value == TRANS_OFF) return false
+        val zhFile = File("${keysFor(s).base}.v5.zh")
+        val src = cachedSourceOf(zhFile) ?: return false
+        if (src == "model") return true
+        if (AiLyricist.preferAi.value && src != "ai") return true
+        return false
+    }
+
+    fun clearModelTranslationCache(): Int {
+        var cleared = 0
+        runCatching {
+            dir.listFiles()?.forEach { f ->
+                val name = f.getName()
+                if (name.endsWith(".v5.zh") || name.endsWith(".v4.zh")) {
+                    val src = cachedSourceOf(f)
+                    if (src != "netease" && src != "qq") {
+                        if (f.delete()) cleared++
+                    }
+                }
+            }
+        }
+        invalidateTranslationNegCache()
+        return cleared
+    }
 
     private val dir get() = File(Here.dir, "lyrics")
     private val retry = HashMap<String, Long>()
@@ -151,9 +185,15 @@ object Lyrics {
         val better = File("$base.v3.bl")
         val miss = File("$base.v3.miss")
         val roFile = File("$base.v3.ro")
-        val zhFile = File("$base.v4.zh")
+        val zhFile = File("$base.v5.zh")
+        val zhLegacy = File("$base.v4.zh")
         val seconds = s.duration / 1000
         val mode = _transMode.value
+
+        fun applyWithLegacy(lines: List<Line>): List<Line> {
+            val active = if (zhFile.exists()) zhFile else zhLegacy.takeIf { it.exists() && cachedSourceOf(it) == "netease" }
+            return if (active != null) applyCachedTranslation(lines, active, mode) else lines
+        }
 
         // 1. Word-by-word timed lyrics from Better Lyrics (only mark .bl when duration was known)
         if (!better.exists() && seconds > 0) {
@@ -178,17 +218,17 @@ object Lyrics {
                     }
                     miss.delete()
                 }
-                return applyCachedTranslation(lines, zhFile, mode)
+                return applyWithLegacy(lines)
             }
         }
 
         // 2. Cached non-empty lyrics (synced or plain)
         if (lrc.exists()) runCatching { lrc.readText() }.getOrNull()?.takeIf { it.isNotBlank() }?.let { text ->
             val parsed = withRoman(parse(text), roFile).ifEmpty { plain(txt).ifEmpty { plain(text) } }
-            return applyCachedTranslation(parsed, zhFile, mode)
+            return applyWithLegacy(parsed)
         }
         if (txt.exists()) runCatching { txt.readText() }.getOrNull()?.takeIf { it.isNotBlank() }?.let { text ->
-            return applyCachedTranslation(plain(text), zhFile, mode)
+            return applyWithLegacy(plain(text))
         }
 
         // Short backoff on unreachable, or 12h backoff on prior full miss (bypassed if duration newly arrived)
@@ -210,7 +250,7 @@ object Lyrics {
                     lrclibAnswered = true
                     if (got.first.isNotBlank()) {
                         runCatching { dir.mkdirs(); lrc.writeText(got.first); miss.delete() }
-                        return applyCachedTranslation(parse(got.first), zhFile, mode)
+                        return applyWithLegacy(parse(got.first))
                     }
                     if (bestPlain.isEmpty() && got.second.isNotBlank()) bestPlain = got.second
                 }
@@ -222,14 +262,14 @@ object Lyrics {
         if (yt != null) {
             if (yt.first.isNotEmpty()) {
                 runCatching { dir.mkdirs(); lrc.writeText(lrcOf(yt.first)); miss.delete() }
-                return applyCachedTranslation(yt.first, zhFile, mode)
+                return applyWithLegacy(yt.first)
             }
             if (bestPlain.isEmpty() && yt.second.isNotEmpty()) {
                 bestPlain = yt.second.joinToString("\n")
             }
         }
 
-        // 5. NetEase Cloud Music fallback (especially helpful for Mandarin/Cantonese/Japanese/Korean tracks + tlyric)
+        // 5. NetEase Cloud Music fallback (CJK/pop + human-curated tlyric)
         val netease = askNetease(primaryTitle, artist, seconds)
         if (netease != null) {
             if (netease.lrc.isNotBlank()) {
@@ -240,23 +280,45 @@ object Lyrics {
                     if (merged.any { it.translation.isNotBlank() }) {
                         saveTranslationCache(zhFile, "netease", merged)
                     }
-                    return applyCachedTranslation(merged, zhFile, mode)
+                    return applyWithLegacy(merged)
                 }
             }
             if (bestPlain.isEmpty() && netease.plain.isNotBlank()) bestPlain = netease.plain
         }
 
+        // 6. QQ Music fallback (large human-translated CJK/Western pop catalog)
+        val qq = if (bestPlain.isEmpty()) askQqMusic(primaryTitle, artist, seconds) else null
+        if (qq != null) {
+            if (qq.lrc.isNotBlank()) {
+                val parsed = parse(qq.lrc)
+                if (parsed.isNotEmpty()) {
+                    runCatching { dir.mkdirs(); lrc.writeText(qq.lrc); miss.delete() }
+                    val merged = mergeNeteaseTlyric(parsed, qq.tlyric)
+                    if (merged.any { it.translation.isNotBlank() }) {
+                        saveTranslationCache(zhFile, "qq", merged)
+                    }
+                    return applyWithLegacy(merged)
+                }
+            }
+            if (bestPlain.isEmpty() && qq.plain.isNotBlank()) bestPlain = qq.plain
+        }
+
         if (bestPlain.isNotBlank()) {
             runCatching { dir.mkdirs(); txt.writeText(bestPlain); miss.delete() }
             val plainLines = plain(bestPlain)
-            val merged = netease?.tlyric?.takeIf { it.isNotBlank() }?.let { mergeNeteaseTlyric(plainLines, it) } ?: plainLines
-            if (merged.any { it.translation.isNotBlank() }) {
-                saveTranslationCache(zhFile, "netease", merged)
+            val tSource = when {
+                netease?.tlyric?.isNotBlank() == true -> "netease" to netease.tlyric
+                qq?.tlyric?.isNotBlank() == true -> "qq" to qq.tlyric
+                else -> null
             }
-            return applyCachedTranslation(merged, zhFile, mode)
+            val merged = tSource?.let { mergeNeteaseTlyric(plainLines, it.second) } ?: plainLines
+            if (tSource != null && merged.any { it.translation.isNotBlank() }) {
+                saveTranslationCache(zhFile, tSource.first, merged)
+            }
+            return applyWithLegacy(merged)
         }
 
-        if (!lrclibAnswered && yt == null && netease == null) {
+        if (!lrclibAnswered && yt == null && netease == null && qq == null) {
             retry[key] = nowMs() + 60_000
             return null
         }
@@ -266,50 +328,125 @@ object Lyrics {
     }
 
     /**
-     * Fetches human translation (NetEase `tlyric`) or runs on-device translation (`FoundationModels` -> `Translation`)
-     * for [lines] when [mode] is active and no valid cached translation exists yet. Blocking; call from `Here.off`.
+     * Resolves translations with a 3-tier pipeline:
+     * 1) Human-curated translations (NetEase `tlyric`, QQ Music `trans`)
+     * 2) Whole-song AI Lyricist (`AiLyricist`: Gemini / OpenAI-compatible / Claude, when configured)
+     * 3) Upgraded on-device Apple FoundationModels (iOS 26+) / Apple Translation (iOS 18+)
+     * Blocking; call from `Here.off`.
      */
     fun translateIfNeeded(s: Song, lines: List<Line>, mode: String): List<Line> {
         if (mode == TRANS_OFF || lines.isEmpty()) return lines
         val k = keysFor(s)
-        val zhFile = File("${k.base}.v4.zh")
+        val zhFile = File("${k.base}.v5.zh")
+        val zhLegacy = File("${k.base}.v4.zh")
 
-        // Check disk cache first (covers mode switches between auto <-> human only cleanly)
-        val cached = applyCachedTranslation(lines, zhFile, mode)
-        if (cached.any { it.translation.isNotBlank() }) return cached
+        // Upgrade old on-device "model" cache automatically if user configured an AI Lyricist API key
+        val v5Source = cachedSourceOf(zhFile)
+        val upgradeFromOnDevice = AiLyricist.isConfigured && v5Source == "model"
+        val preferAiOverride = AiLyricist.isConfigured && AiLyricist.preferAi.value && v5Source != "ai" && mode != TRANS_HUMAN
+
+        if (!upgradeFromOnDevice && !preferAiOverride) {
+            val cached = applyCachedTranslation(lines, zhFile, mode)
+            if (cached.any { it.translation.isNotBlank() }) return cached
+            if (!zhFile.exists() && zhLegacy.exists() && cachedSourceOf(zhLegacy) == "netease") {
+                val legacyCached = applyCachedTranslation(lines, zhLegacy, mode)
+                if (legacyCached.any { it.translation.isNotBlank() }) return legacyCached
+            }
+        }
 
         // Don't translate songs that are already Mandarin/Cantonese Chinese
         if (isMostlyChinese(lines)) return lines
 
-        // If already cached as "model" and user switched to "human only", no need to re-query NetEase or run model
-        val cachedSource = cachedSourceOf(zhFile)
-        if (cachedSource == "model" && mode == TRANS_HUMAN) return lines
+        if ((v5Source == "model" || v5Source == "ai") && mode == TRANS_HUMAN) return lines
 
-        val cacheKey = "${k.key}|$mode"
+        val cacheKey = "${k.key}|$mode|${if (AiLyricist.isConfigured) 1 else 0}|${if (AiLyricist.preferAi.value) 1 else 0}"
         if (transGuard.run { cacheKey in transNegCache }) return lines
 
-        // 1. Human-curated translation via NetEase `tlyric` (even when primary lyrics came from BetterLyrics / LRCLIB / YT)
         var working = lines
         var sourceTag = "model"
-        val netease = if (cachedSource == null) askNetease(k.primaryTitle, k.artist, s.duration / 1000) else null
-        if (netease != null && netease.tlyric.isNotBlank()) {
-            val merged = mergeNeteaseTlyric(lines, netease.tlyric)
-            if (merged.any { it.translation.isNotBlank() }) {
-                working = merged
-                sourceTag = "netease"
+
+        fun applyHumanSources() {
+            val netease = askNetease(k.primaryTitle, k.artist, s.duration / 1000)
+            if (netease != null && netease.tlyric.isNotBlank()) {
+                val merged = mergeNeteaseTlyric(working, netease.tlyric)
+                if (merged.any { it.translation.isNotBlank() }) {
+                    working = merged
+                    sourceTag = "netease"
+                }
+            }
+            val missingRatio = working.count { it.words.isNotBlank() && it.translation.isBlank() }
+            val totalWords = working.count { it.words.isNotBlank() }.coerceAtLeast(1)
+            if (working.none { it.translation.isNotBlank() } || missingRatio * 2 > totalWords) {
+                val qq = askQqMusic(k.primaryTitle, k.artist, s.duration / 1000)
+                if (qq != null && qq.tlyric.isNotBlank()) {
+                    val mergedQq = mergeNeteaseTlyric(working, qq.tlyric)
+                    if (mergedQq.count { it.translation.isNotBlank() } > working.count { it.translation.isNotBlank() }) {
+                        working = mergedQq
+                        if (sourceTag == "model") sourceTag = "qq"
+                    }
+                }
             }
         }
 
         if (mode == TRANS_HUMAN) {
+            applyHumanSources()
             if (working.any { it.translation.isNotBlank() }) {
-                saveTranslationCache(zhFile, "netease", working)
+                saveTranslationCache(zhFile, sourceTag, working)
                 return working
             }
             transGuard.run { transNegCache.add(cacheKey) }
             return lines
         }
 
-        // 2. On-device uncensored Chinese translation (fills all lines, or any lines NetEase skipped/masked)
+        // In "prefer AI" mode, let AI Lyricist translate the whole song cohesively first
+        if (AiLyricist.isConfigured && AiLyricist.preferAi.value) {
+            _translating.value = true
+            val aiTexts = try {
+                AiLyricist.translate(k.primaryTitle, k.artist, working.map { it.words }, ::toTraditional)
+            } finally {
+                _translating.value = false
+            }
+            if (aiTexts != null && aiTexts.size == working.size) {
+                val mapped = working.mapIndexed { idx, l ->
+                    val t = aiTexts[idx].trim()
+                    if (t.isNotBlank() && !t.equals(l.words.trim(), ignoreCase = true)) l.copy(translation = t) else l
+                }
+                if (mapped.any { it.translation.isNotBlank() }) {
+                    working = mapped
+                    sourceTag = "ai"
+                }
+            }
+        }
+
+        // Otherwise (or if AI didn't run / missed lines), check human NetEase + QQ Music translations
+        if (working.none { it.translation.isNotBlank() } && (v5Source == null || v5Source == "model")) {
+            applyHumanSources()
+        }
+
+        // Fill any remaining untranslated lines with AI Lyricist (whole-song context) if configured
+        val needAiFill = AiLyricist.isConfigured && working.any { it.words.isNotBlank() && it.translation.isBlank() }
+        if (needAiFill) {
+            _translating.value = true
+            val aiTexts = try {
+                AiLyricist.translate(k.primaryTitle, k.artist, working.map { it.words }, ::toTraditional)
+            } finally {
+                _translating.value = false
+            }
+            if (aiTexts != null && aiTexts.size == working.size) {
+                var filled = 0
+                working = working.mapIndexed { idx, l ->
+                    if (l.translation.isNotBlank() || l.words.isBlank()) return@mapIndexed l
+                    val t = aiTexts[idx].trim()
+                    if (t.isNotBlank() && !t.equals(l.words.trim(), ignoreCase = true)) {
+                        filled++
+                        l.copy(translation = t)
+                    } else l
+                }
+                if (filled > 0 && sourceTag == "model") sourceTag = "ai"
+            }
+        }
+
+        // Final fallback: upgraded on-device Apple FoundationModels / Translation
         val missingTargets = working.withIndex().filter { it.value.words.isNotBlank() && it.value.translation.isBlank() }
         if (missingTargets.isEmpty()) {
             if (working.any { it.translation.isNotBlank() }) saveTranslationCache(zhFile, sourceTag, working)
@@ -434,7 +571,8 @@ object Lyrics {
 
     private fun isNeteaseMetaLine(words: String): Boolean {
         val w = words.trim()
-        return w.startsWith("作词") || w.startsWith("作詞") ||
+        return w == "//" ||
+            w.startsWith("作词") || w.startsWith("作詞") ||
             w.startsWith("作曲") || w.startsWith("编曲") || w.startsWith("編曲") ||
             w.startsWith("制作人") || w.startsWith("製作人") ||
             w.startsWith("翻译") || w.startsWith("翻譯")
@@ -473,7 +611,7 @@ object Lyrics {
         if (mode == TRANS_OFF || !zhFile.exists() || lines.isEmpty()) return lines
         val root = runCatching { JSONObject(zhFile.readText()) }.getOrNull() ?: return lines
         val source = root.optString("source")
-        if (mode == TRANS_HUMAN && source != "netease") return lines
+        if (mode == TRANS_HUMAN && source != "netease" && source != "qq") return lines
         val items = root.optJSONArray("items") ?: return lines
         if (items.length() == 0) return lines
 
@@ -634,6 +772,86 @@ object Lyrics {
         if (lrcText.isBlank()) return@runCatching NeteaseResult("", "", tlyricText)
         if (stamp.containsMatchIn(lrcText)) NeteaseResult(lrcText, "", tlyricText) else NeteaseResult("", lrcText, tlyricText)
     }.getOrNull()
+
+    /** Fallback to QQ Music public lyric API (strong coverage for Western pop/hip-hop/CJK + human `trans`). */
+    private fun askQqMusic(title: String, artist: String, seconds: Long): NeteaseResult? = runCatching {
+        val headers = mapOf(
+            "User-Agent" to "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X)",
+            "Referer" to "https://y.qq.com/",
+        )
+        val query = urlEncode("$artist $title".trim())
+        val sr = http(
+            "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&n=6&p=1&w=$query",
+            headers = headers,
+            connectMs = 4_500,
+            readMs = 5_500,
+        )
+        if (sr.code != 200) return@runCatching null
+        val sBody = unwrapJsonp(sr.text)
+        val list = JSONObject(sBody).optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list")
+            ?: return@runCatching NeteaseResult("", "", "")
+        val ft = Search.fold(title)
+        val fa = Search.fold(artist)
+        var pickedMid = ""
+        var bestDiff = Long.MAX_VALUE
+        for (i in 0 until list.length()) {
+            val o = list.optJSONObject(i) ?: continue
+            val name = Search.fold(cleanTitle(o.optString("songname")))
+            val titleOk = ft.isEmpty() || name == ft || name.contains(ft) || ft.contains(name)
+            if (!titleOk) continue
+            val singers = o.optJSONArray("singer")
+            val artistOk = fa.isEmpty() || (0 until (singers?.length() ?: 0)).any { j ->
+                val an = Search.fold(singers?.optJSONObject(j)?.optString("name").orEmpty())
+                an.isNotEmpty() && (an == fa || an.contains(fa) || fa.contains(an))
+            }
+            if (!artistOk) continue
+            val durSec = o.optLong("interval")
+            val diff = if (seconds > 0 && durSec > 0) abs(durSec - seconds) else 0L
+            if (seconds > 0 && durSec > 0 && diff > 15L) continue
+            val mid = o.optString("songmid")
+            if (mid.isNotBlank() && diff < bestDiff) {
+                bestDiff = diff
+                pickedMid = mid
+            }
+        }
+        if (pickedMid.isBlank()) return@runCatching NeteaseResult("", "", "")
+        val lr = http(
+            "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=$pickedMid&format=json&nobase64=0",
+            headers = headers,
+            connectMs = 4_500,
+            readMs = 5_500,
+        )
+        if (lr.code != 200) return@runCatching null
+        val root = JSONObject(unwrapJsonp(lr.text))
+        val rawLrc = root.optString("lyric").takeIf { it.isNotBlank() }?.let { decodeBase64Text(it) }.orEmpty()
+        val rawTrans = root.optString("trans").takeIf { it.isNotBlank() }?.let { decodeBase64Text(it) }.orEmpty()
+        val lrcText = decodeHtmlEntities(rawLrc)
+        val transText = decodeHtmlEntities(rawTrans)
+        if (lrcText.isBlank()) return@runCatching NeteaseResult("", "", transText)
+        if (stamp.containsMatchIn(lrcText)) NeteaseResult(lrcText, "", transText) else NeteaseResult("", lrcText, transText)
+    }.getOrNull()
+
+    private fun unwrapJsonp(raw: String): String {
+        val t = raw.trim()
+        val start = t.indexOf('{')
+        val end = t.lastIndexOf('}')
+        return if (start >= 0 && end > start) t.substring(start, end + 1) else t
+    }
+
+    private fun decodeBase64Text(b64: String): String = runCatching {
+        val clean = b64.replace("\n", "").replace("\r", "").trim()
+        val pad = (4 - clean.length % 4) % 4
+        unb64(clean + "=".repeat(pad)).decodeToString()
+    }.getOrDefault("")
+
+    private fun decodeHtmlEntities(text: String): String = text
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#10;", "\n")
 
     private val stamp = Regex("""\[(\d+):(\d+(?:\.\d+)?)]""")
     private val wordStamp = Regex("""<(\d+):(\d+(?:\.\d+)?)>([^<]*)""")

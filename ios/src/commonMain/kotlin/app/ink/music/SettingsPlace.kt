@@ -402,12 +402,18 @@ private fun LookPart(opened: Long) {
     val fullScreen by PlayerLook.fullScreen.collectAsState()
     val lyricsSize by PlayerLook.lyricsSize.collectAsState()
     val transMode by Lyrics.transMode.collectAsState()
+    val aiProvider by AiLyricist.provider.collectAsState()
+    val aiKey by AiLyricist.apiKey.collectAsState()
+    val aiModel by AiLyricist.model.collectAsState()
+    val aiBase by AiLyricist.baseUrl.collectAsState()
+    val aiPrefer by AiLyricist.preferAi.collectAsState()
     val movingOn by Moving.on.collectAsState()
     val canvasOn by Moving.canvasOn.collectAsState()
     val artistVideo by Moving.artistVideo.collectAsState()
     val artistDither by Moving.artistDither.collectAsState()
     val lockScreenArt by Moving.lockScreen.collectAsState()
     val motionChoice by Moves.chosen.collectAsState()
+    val scope = rememberCoroutineScope()
     val rowOpen = rememberOpened("BEHIND THE PLAYER")
 
     Column(Modifier.cascade(1, opened)) {
@@ -462,9 +468,101 @@ private fun LookPart(opened: Long) {
             "LYRICS TRANSLATION",
             transMode,
             rowOpen,
-            "traditional chinese under sung lines: prefers human translations (netease), else free on-device apple intelligence / translation",
+            "traditional chinese under sung lines: human translations (netease / qq music), whole-song ai lyricist (if set), or upgraded on-device apple translation",
         ) {
             Pick(Lyrics.TRANS_MODES.map { it to (it == transMode) }) { Lyrics.setTransMode(Lyrics.TRANS_MODES[it]) }
+            Spacer(Modifier.height(10.dp))
+            var cacheNote by remember { mutableStateOf<String?>(null) }
+            Word("re-translate ai/device cached songs", pixel(12.sp, Ink.mid), touch = 6.dp) {
+                val n = Lyrics.clearModelTranslationCache()
+                cacheNote = if (n > 0) "cleared $n cached translations" else "no machine caches to clear"
+            }
+            cacheNote?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 6.dp)) }
+        }
+        SettingRow(
+            "AI LYRICIST",
+            if (aiProvider == AiLyricist.PROVIDER_OFF) "off" else "$aiProvider · ${AiLyricist.effectiveModel(aiProvider, aiModel)}",
+            rowOpen,
+            "optional api key for natural, whole-song human-style translations on every track (google gemini has a free tier; openai / deepseek / groq / claude / local ollama supported)",
+        ) {
+            var draftProvider by remember(aiProvider) { mutableStateOf(aiProvider) }
+            var draftKey by remember(aiKey) { mutableStateOf(aiKey) }
+            var draftModel by remember(aiModel, aiProvider) { mutableStateOf(aiModel) }
+            var draftBase by remember(aiBase) { mutableStateOf(aiBase) }
+            var testing by remember { mutableStateOf(false) }
+            var status by remember { mutableStateOf<String?>(null) }
+
+            Pick(
+                AiLyricist.PROVIDERS.map { p ->
+                    val label = when (p) {
+                        AiLyricist.PROVIDER_GEMINI -> "gemini (free tier)"
+                        AiLyricist.PROVIDER_OPENAI -> "openai / compatible"
+                        else -> p
+                    }
+                    label to (p == draftProvider)
+                },
+            ) { idx ->
+                val chosen = AiLyricist.PROVIDERS[idx]
+                draftProvider = chosen
+                status = null
+                if (chosen == AiLyricist.PROVIDER_OFF) {
+                    AiLyricist.setProvider(AiLyricist.PROVIDER_OFF)
+                }
+            }
+
+            if (draftProvider != AiLyricist.PROVIDER_OFF) {
+                Spacer(Modifier.height(12.dp))
+                if (draftProvider == AiLyricist.PROVIDER_GEMINI) {
+                    Word("aistudio.google.com/apikey", pixel(12.sp, Ink.mid), touch = 6.dp) {
+                        openLink("https://aistudio.google.com/apikey")
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+                Field("api key", draftKey, { draftKey = it; status = null }, secret = true)
+                Field("model (blank = ${AiLyricist.defaultModelFor(draftProvider)})", draftModel, { draftModel = it; status = null })
+                if (draftProvider == AiLyricist.PROVIDER_OPENAI) {
+                    Field("base url (blank = ${AiLyricist.DEFAULT_OPENAI_BASE})", draftBase, { draftBase = it; status = null }, type = KeyboardType.Uri)
+                }
+                PickLabel("priority")
+                Pick(
+                    listOf(
+                        "after netease/qq" to !aiPrefer,
+                        "ai first (whole song)" to aiPrefer,
+                    ),
+                ) { AiLyricist.setPreferAi(it == 1) }
+
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Word(
+                        if (testing) "testing..." else "save & test >",
+                        pixel(13.sp, if (testing) Ink.dim else Ink.ink),
+                        touch = 8.dp,
+                    ) {
+                        if (testing) return@Word
+                        AiLyricist.saveConfig(draftProvider, draftKey, draftModel, draftBase)
+                        testing = true
+                        status = null
+                        scope.launch {
+                            val (ok, msg) = Here.off { AiLyricist.testConnection() }
+                            status = if (ok) msg else "error: $msg"
+                            testing = false
+                        }
+                    }
+                    if (aiProvider != AiLyricist.PROVIDER_OFF) {
+                        Word("disconnect", pixel(13.sp, Ink.mid), touch = 8.dp) {
+                            AiLyricist.disconnect()
+                            draftProvider = AiLyricist.PROVIDER_OFF
+                            draftKey = ""
+                            draftModel = ""
+                            draftBase = ""
+                            status = "disconnected"
+                        }
+                    }
+                }
+                status?.let {
+                    BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 8.dp))
+                }
+            }
         }
         SettingRow("MOTION", motionChoice, rowOpen, "pages rising word by word, cascades, and soft blur bars") {
             Pick(listOf(Moves.FULL, Moves.LESS).map { it to (motionChoice == it) }) { Moves.set(if (it == 0) Moves.FULL else Moves.LESS) }

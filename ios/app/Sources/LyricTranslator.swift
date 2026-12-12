@@ -138,49 +138,132 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
         var finalLines = Array(repeating: "", count: lines.count)
         let instructions = """
         You are an acclaimed Taiwan lyricist translating song lyrics into natural, expressive, poetic Traditional Chinese (繁體中文).
-        Faithfully preserve every line's meaning, slang, intensity, and emotion without omitting, softening, or censoring any line.
-        Keep each translated line concise, natural, and idiomatic in Taiwanese Mandarin.
-        Preserve the exact [index] prefix for every line and output ONLY the [index] translated lines with no commentary or markdown.
+        Rules:
+        1. Write like a human Taiwanese lyricist, never stiff translationese (avoid robotic phrasing like 「我將會」「我們是」「它讓我」「我的心正在」).
+        2. Understand multi-line sentences (enjambment) as a whole before splitting naturally back to each matching [index] line.
+        3. Keep recurring chorus/hook translations consistent with the glossary provided.
+        4. Faithfully preserve meaning, slang, intensity, and raw emotion without omitting or softening any line, and omit trailing periods.
+        5. Preserve the exact [index] prefix for every line and output ONLY the [index] translated lines with no commentary or markdown.
         """
 
+        var chorusGlossary: [String: String] = [:]
         var start = 0
         while start < lines.count {
             let end = min(start + chunkSize, lines.count)
-            let contextStart = max(0, start - 2)
-
-            var prompt = "Song: \"\(title)\" by \(artist)\n"
-            if contextStart < start {
-                prompt += "Previous lines for context only (do not output):\n"
-                for c in contextStart..<start {
-                    prompt += "- \(lines[c])\n"
-                }
-                prompt += "\n"
-            }
-            prompt += "Translate these exact lines:\n"
-            for i in start..<end {
-                prompt += "[\(i)] \(lines[i])\n"
-            }
-
-            do {
-                let session = LanguageModelSession(instructions: instructions)
-                let response = try await session.respond(to: prompt)
-                let parsed = parseIndexedLines(response.content, start: start, end: end)
-                for (idx, text) in parsed {
-                    let clean = toTraditionalChinese(text: text)
-                    if !isBlockedOrCensored(clean, original: lines[idx]) {
-                        finalLines[idx] = clean
-                    }
-                }
-            } catch {
-                // Guardrail or transient failure on this chunk -> continue so remaining chunks still benefit,
-                // and missing lines from this chunk will be filled cleanly by Apple Translation framework.
-            }
+            await translateFoundationModelsRange(
+                title: title,
+                artist: artist,
+                lines: lines,
+                start: start,
+                end: end,
+                instructions: instructions,
+                chorusGlossary: &chorusGlossary,
+                finalLines: &finalLines
+            )
             start = end
         }
 
         return finalLines.contains(where: { !$0.isEmpty }) ? finalLines : nil
     }
+
+    @available(iOS 26.0, *)
+    private func translateFoundationModelsRange(
+        title: String,
+        artist: String,
+        lines: [String],
+        start: Int,
+        end: Int,
+        instructions: String,
+        chorusGlossary: inout [String: String],
+        finalLines: inout [String]
+    ) async {
+        guard start < end else { return }
+        let contextStart = max(0, start - 3)
+        let contextEnd = min(lines.count, end + 2)
+
+        var prompt = "Song: \"\(title)\" by \(artist)\n"
+        if !chorusGlossary.isEmpty {
+            prompt += "Consistent phrasing for repeated lines:\n"
+            for (k, v) in chorusGlossary.prefix(10) {
+                prompt += "- \(k) => \(v)\n"
+            }
+            prompt += "\n"
+        }
+        if contextStart < start {
+            prompt += "Previous lines for sentence context (do not output):\n"
+            for c in contextStart..<start {
+                prompt += "- \(lines[c])\n"
+            }
+            prompt += "\n"
+        }
+        if end < contextEnd {
+            prompt += "Following lines for sentence context (do not output):\n"
+            for c in end..<contextEnd {
+                prompt += "- \(lines[c])\n"
+            }
+            prompt += "\n"
+        }
+        prompt += "Translate these exact lines:\n"
+        for i in start..<end {
+            prompt += "[\(i)] \(lines[i])\n"
+        }
+
+        do {
+            let session = LanguageModelSession(instructions: instructions)
+            let response = try await session.respond(to: prompt)
+            let parsed = parseIndexedLines(response.content, start: start, end: end)
+            for (idx, text) in parsed {
+                let clean = polishLyricsLine(toTraditionalChinese(text: text))
+                if !clean.isEmpty && !isBlockedOrCensored(clean, original: lines[idx]) {
+                    finalLines[idx] = clean
+                    let key = lines[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !key.isEmpty && chorusGlossary[key] == nil {
+                        chorusGlossary[key] = clean
+                    }
+                }
+            }
+        } catch {
+            // Isolate guardrail-flagged lines by binary splitting down to single lines,
+            // so unaffected lines in the chunk still get natural FoundationModels translation.
+            let count = end - start
+            if count > 1 {
+                let mid = start + count / 2
+                await translateFoundationModelsRange(
+                    title: title, artist: artist, lines: lines, start: start, end: mid,
+                    instructions: instructions, chorusGlossary: &chorusGlossary, finalLines: &finalLines
+                )
+                await translateFoundationModelsRange(
+                    title: title, artist: artist, lines: lines, start: mid, end: end,
+                    instructions: instructions, chorusGlossary: &chorusGlossary, finalLines: &finalLines
+                )
+            }
+        }
+    }
     #endif
+
+    private func polishLyricsLine(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+        while s.hasSuffix("。") || s.hasSuffix("，") {
+            s.removeLast()
+        }
+        let replacements: [(String, String)] = [
+            ("我將會", "我會"),
+            ("你將會", "你會"),
+            ("妳將會", "妳會"),
+            ("我們將會", "我們會"),
+            ("他們將會", "他們會"),
+            ("它將會", "它會"),
+            ("我將永遠", "我會永遠"),
+            ("你將永遠", "你會永遠"),
+        ]
+        for (bad, good) in replacements {
+            if s.contains(bad) {
+                s = s.replacingOccurrences(of: bad, with: good)
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private func parseIndexedLines(_ raw: String, start: Int, end: Int) -> [Int: String] {
         var result: [Int: String] = [:]
@@ -256,17 +339,47 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
         pendingLock.unlock()
         guard let lines, !lines.isEmpty else { return }
 
-        let requests = lines.enumerated().map { idx, text in
-            TranslationSession.Request(sourceText: text, clientIdentifier: "\(idx)")
-        }
-
         var translated = Array(repeating: "", count: lines.count)
         do {
             try await session.prepareTranslation()
-            let responses = try await session.translations(from: requests)
-            for item in responses {
-                if let cid = item.clientIdentifier, let idx = Int(cid), idx >= 0, idx < lines.count {
-                    translated[idx] = toTraditionalChinese(text: item.targetText)
+
+            // Group connected enjambment lines (2..3 lines) with newlines so Apple NMT gets full sentence context
+            let groups = buildStanzaGroups(lines)
+            let groupRequests = groups.enumerated().map { gIdx, idxs in
+                let joined = idxs.map { lines[$0] }.joined(separator: "\n")
+                return TranslationSession.Request(sourceText: joined, clientIdentifier: "g\(gIdx)")
+            }
+
+            var fallbackIndices: [Int] = []
+            let groupResponses = try await session.translations(from: groupRequests)
+            for item in groupResponses {
+                guard let cid = item.clientIdentifier, cid.hasPrefix("g"),
+                      let gIdx = Int(cid.dropFirst()), gIdx >= 0, gIdx < groups.count else { continue }
+                let idxs = groups[gIdx]
+                let parts = item.targetText
+                    .components(separatedBy: .newlines)
+                    .map { polishLyricsLine(toTraditionalChinese(text: $0)) }
+                    .filter { !$0.isEmpty }
+                if parts.count == idxs.count {
+                    for (j, origIdx) in idxs.enumerated() {
+                        translated[origIdx] = parts[j]
+                    }
+                } else {
+                    fallbackIndices.append(contentsOf: idxs)
+                }
+            }
+
+            // Fallback to single-line requests only for groups where NMT altered newline count
+            if !fallbackIndices.isEmpty {
+                let singleRequests = fallbackIndices.map { idx in
+                    TranslationSession.Request(sourceText: lines[idx], clientIdentifier: "s\(idx)")
+                }
+                let singleResponses = try await session.translations(from: singleRequests)
+                for item in singleResponses {
+                    if let cid = item.clientIdentifier, cid.hasPrefix("s"),
+                       let idx = Int(cid.dropFirst()), idx >= 0, idx < lines.count {
+                        translated[idx] = polishLyricsLine(toTraditionalChinese(text: item.targetText))
+                    }
                 }
             }
         } catch {
@@ -284,6 +397,27 @@ final class SwiftLyricTranslator: NSObject, ObservableObject, LyricTranslationDr
         let sem = pendingSemaphore
         pendingLock.unlock()
         sem?.signal()
+    }
+
+    private func buildStanzaGroups(_ lines: [String]) -> [[Int]] {
+        var groups: [[Int]] = []
+        var cur: [Int] = []
+        for idx in lines.indices {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if !cur.isEmpty { groups.append(cur); cur.removeAll() }
+                continue
+            }
+            cur.append(idx)
+            let endsSentence = trimmed.hasSuffix(".") || trimmed.hasSuffix("!") || trimmed.hasSuffix("?")
+                || trimmed.hasSuffix("。") || trimmed.hasSuffix("！") || trimmed.hasSuffix("？")
+            if cur.count >= 3 || (endsSentence && cur.count >= 2) {
+                groups.append(cur)
+                cur.removeAll()
+            }
+        }
+        if !cur.isEmpty { groups.append(cur) }
+        return groups
     }
     #endif
 }

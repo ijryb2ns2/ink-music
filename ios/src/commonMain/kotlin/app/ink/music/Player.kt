@@ -1927,9 +1927,10 @@ data class Lyric(val lines: List<Line>, val index: Int, val position: Long = 0L)
 @Composable
 fun rememberLines(s: Song, on: Boolean): List<Line>? {
     val transMode by Lyrics.transMode.collectAsState()
+    val transGen by Lyrics.transGeneration.collectAsState()
     var lastKey by remember { mutableStateOf("") }
     val songKey = "${s.id}|${s.title}|${s.artist}|${s.duration}|$on"
-    val lines by produceState<List<Line>?>(null, s.id, s.title, s.artist, s.duration, on, transMode) {
+    val lines by produceState<List<Line>?>(null, s.id, s.title, s.artist, s.duration, on, transMode, transGen) {
         if (lastKey != songKey) {
             value = null
             lastKey = songKey
@@ -1945,7 +1946,7 @@ fun rememberLines(s: Song, on: Boolean): List<Line>? {
             delay(60_000)   // out of reach: asked again in a minute
         }
         value = base
-        if (transMode != Lyrics.TRANS_OFF && !base.isNullOrEmpty() && base.none { it.translation.isNotBlank() }) {
+        if (transMode != Lyrics.TRANS_OFF && !base.isNullOrEmpty() && (base.none { it.translation.isNotBlank() } || Lyrics.needsUpgrade(s))) {
             val withTrans = Here.off { runCatching { Lyrics.translateIfNeeded(s, base, transMode) }.getOrNull() }
             if (withTrans != null && withTrans.any { it.translation.isNotBlank() }) {
                 value = withTrans

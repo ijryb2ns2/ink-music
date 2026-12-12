@@ -25,7 +25,7 @@ interface TubeJs {
  * Blocking: off the main thread.
  */
 class TubeStream(private val js: TubeJs, private val dir: File, private val signed: InnerTube? = null) {
-    data class Stream(val url: String, val mime: String, val kbps: Int, val how: String)
+    data class Stream(val url: String, val mime: String, val kbps: Int, val how: String, val durationMs: Long = 0L)
 
     private val guard = Guard()
     private var t: InnerTube? = null
@@ -119,7 +119,7 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
         val pick = aac(answer) ?: return null
         val link = pick.optString("url").ifEmpty { return null }
         if (!opens(link, pick.optString("contentLength").toLongOrNull())) return null.also { log("$videoId: visionos turned away"); guard.run { visitor = null } }
-        Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, "visionos").also { log("$videoId: visionos, itag ${pick.optInt("itag")} ${it.kbps} kbps") }
+        Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, "visionos", durationMs(answer, pick)).also { log("$videoId: visionos, itag ${pick.optInt("itag")} ${it.kbps} kbps") }
     }.onFailure { log("$videoId visionos: $it") }.getOrNull()
 
     private fun web(videoId: String): Stream? = webTried(videoId).also { s -> guard.run { webMisses = if (s != null) 0 else webMisses + 1 } }
@@ -146,7 +146,7 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
             log("$videoId: turned away ($how)")
             if (pot != null && guard.run { webMisses } >= 1) reset()
         }
-        Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, how).also { log("$videoId: itag ${pick.optInt("itag")} ${it.kbps} kbps ($how)") }
+        Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, how, durationMs(answer, pick)).also { log("$videoId: itag ${pick.optInt("itag")} ${it.kbps} kbps ($how)") }
     }.onFailure { log("$videoId: $it") }.getOrNull()
 
     /** The iOS client's link, plain (no challenges): a music video's plays through with no token. */
@@ -156,11 +156,17 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
         val body = JSONObject().put("videoId", videoId).put("context", JSONObject().put("client", client)).put("racyCheckOk", true).put("contentCheckOk", true)
         val r = http("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", "POST",
             mapOf("Content-Type" to "application/json", "User-Agent" to IOS_UA), body.toString().encodeToByteArray())
-        val pick = aac(JSONObject(r.text)) ?: return null
+        val answer = JSONObject(r.text)
+        val pick = aac(answer) ?: return null
         val link = pick.optString("url").ifEmpty { return null }
         if (!opens(link, pick.optString("contentLength").toLongOrNull())) return null.also { log("$videoId: the ios client's turned away") }
-        Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, "ios client").also { log("$videoId: ios client, ${it.kbps} kbps") }
+        Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, "ios client", durationMs(answer, pick)).also { log("$videoId: ios client, ${it.kbps} kbps") }
     }.onFailure { log("$videoId ios: $it") }.getOrNull()
+
+    private fun durationMs(answer: JSONObject, pick: JSONObject): Long =
+        pick.optString("approxDurationMs").toLongOrNull()?.takeIf { it > 0L }
+            ?: answer.optJSONObject("videoDetails")?.optString("lengthSeconds")?.toLongOrNull()?.takeIf { it > 0L }?.times(1000L)
+            ?: 0L
 
     private fun rate(f: JSONObject) = f.optInt("averageBitrate").takeIf { it > 0 } ?: f.optInt("bitrate")
 

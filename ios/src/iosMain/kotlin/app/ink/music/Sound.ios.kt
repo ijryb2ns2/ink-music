@@ -520,21 +520,31 @@ actual object Sound {
                 val link = Here.off { Tube.stream(resolved.id) }
                 if (index != at || queue.getOrNull(index)?.id != resolved.id) return@launch
                 if (link == null) { println("ink-youtube ${resolved.id}: no stream, on to the next"); if (index + 1 < queue.size) { index++; load() }; return@launch }
-                start(resolved, NSURL.URLWithString(link) ?: return@launch)
+                val readySong = if (resolved.duration <= 0L) {
+                    Tube.streamDuration(resolved.id)?.takeIf { it > 0L }?.let { d ->
+                        val withDur = resolved.copy(duration = d)
+                        val q = queue.toMutableList()
+                        if (at in q.indices) q[at] = withDur
+                        queue = q
+                        heardOf = withDur
+                        withDur
+                    } ?: resolved
+                } else resolved
+                start(readySong, NSURL.URLWithString(link) ?: return@launch)
                 if (SoundPrefs.preferAlbumVersion.value) {
                     Here.work.launch {
-                        val polished = Tube.preferAlbum(resolved)
-                        if (polished != resolved) {
+                        val polished = Tube.preferAlbum(readySong)
+                        if (polished != readySong) {
                             scope.launch {
                                 val q = queue.toMutableList()
-                                if (index == at && q.getOrNull(at)?.id == resolved.id) {
+                                if (index == at && q.getOrNull(at)?.id == readySong.id) {
                                     val updated = polished.copy(
-                                        id = resolved.id,
-                                        duration = resolved.duration.takeIf { it > 0 } ?: polished.duration,
+                                        id = readySong.id,
+                                        duration = readySong.duration.takeIf { it > 0 } ?: polished.duration,
                                     )
                                     q[at] = updated
                                     queue = q
-                                    if (heardOf?.id == resolved.id) heardOf = updated
+                                    if (heardOf?.id == readySong.id) heardOf = updated
                                     cover(updated)
                                     tell()
                                 }
@@ -1170,13 +1180,18 @@ actual object Sound {
 
     private fun position(): Long = CMTimeGetSeconds(player.currentTime()).takeIf { !it.isNaN() }?.times(1000)?.toLong() ?: 0L
 
-    /** Authoritative playable duration: the active AVPlayerItem's duration once loaded, else the track metadata duration. */
+    /**
+     * Authoritative playable duration: prefer track metadata or YouTube player `approxDurationMs`
+     * over AVPlayerItem.duration, which can report ~2x on fragmented YouTube MP4 streams.
+     */
     private fun length(s: Song): Long {
         if (s.kind == "station") return 0L
-        val itemDur = player.currentItem?.duration?.let { CMTimeGetSeconds(it) }
-            ?.takeIf { !it.isNaN() && it > 5.0 }?.times(1000)?.toLong() ?: 0L
-        if (itemDur > 0L) return itemDur
-        return s.duration.takeIf { it > 0 } ?: 0L
+        val meta = s.duration.takeIf { it > 0L }
+            ?: (if (s.kind == "youtube") Tube.streamDuration(s.id) else null)
+            ?: 0L
+        if (meta > 0L) return meta
+        return player.currentItem?.duration?.let { CMTimeGetSeconds(it) }
+            ?.takeIf { !it.isNaN() && it > 0.0 }?.times(1000)?.toLong() ?: 0L
     }
 
     /** Every half second while it plays: the listen counted on, an episode's place kept now and then. */

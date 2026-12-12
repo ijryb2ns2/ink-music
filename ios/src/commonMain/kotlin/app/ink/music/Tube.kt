@@ -964,14 +964,21 @@ object Tube {
         return perId.run {
             cachedStream(id)?.let { return@run it }
             val s = streams.stream(id) ?: return@run null
-            guard.run { found[id] = s.url to nowMs(); rates[id] = s.kbps }
+            guard.run {
+                found[id] = s.url to nowMs()
+                rates[id] = s.kbps
+                if (s.durationMs > 0L) streamDurations[id] = s.durationMs
+            }
             s.url
         }
     }
 
     private val rates = HashMap<String, Int>()
+    private val streamDurations = HashMap<String, Long>()
     /** What's heard of a song found (the player's, between its times): "aac 256" on Premium. */
     fun quality(id: String): String? = guard.run { rates[id] }?.let { "aac $it" }
+    /** Ground-truth stream duration from YouTube's player metadata (`approxDurationMs`), immune to AVAsset 2x estimates. */
+    fun streamDuration(id: String): Long? = guard.run { streamDurations[id] }
 
     /** A record's songs, in order; a playlist's; a mix's first page (a mix never ends). */
     fun songs(a: Album): List<Song> {

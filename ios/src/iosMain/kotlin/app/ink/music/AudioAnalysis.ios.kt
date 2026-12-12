@@ -112,7 +112,10 @@ object AudioAnalysis {
                 guard.run { attempts[s.id] = (attempts[s.id] ?: 0) + 1 }
                 return
             }
-            val parsed = Here.off { computeEnds(path, s.duration, needBeats) }
+            val knownDur = s.duration.takeIf { it > 0L }
+                ?: (if (s.kind == "youtube") Tube.streamDuration(s.id) else null)
+                ?: 0L
+            val parsed = Here.off { computeEnds(path, knownDur, needBeats) }
             if (parsed != null) {
                 guard.run {
                     if (endsMap.size > 40) {
@@ -191,12 +194,12 @@ object AudioAnalysis {
     }
 
     private fun computeEnds(path: String, fallbackDurationMs: Long, needBeats: Boolean): Automix.Ends? {
-        val tailDecoded = decodeSlice(path, -40.0, 40.0) ?: return null
+        val tailDecoded = decodeSlice(path, -40.0, 40.0, fallbackDurationMs) ?: return null
         val endPcm = tailDecoded.first
         val dur = tailDecoded.second.takeIf { it > 0L } ?: fallbackDurationMs
         if (dur < 18_000L || endPcm.size < RATE) return null
         val start = (dur - 40_000L).coerceAtLeast(0L)
-        val headPcm = decodeSlice(path, 0.0, 32.0)?.first
+        val headPcm = decodeSlice(path, 0.0, 32.0, dur)?.first
         val end = levels(endPcm)
         val window = 50L
         val loud = end.maxOrNull() ?: return null
@@ -282,11 +285,14 @@ object AudioAnalysis {
         }
     }
 
-    private fun decodeSlice(path: String, fromSec: Double, lengthSec: Double): Pair<FloatArray, Long>? = runCatching {
+    private fun decodeSlice(path: String, fromSec: Double, lengthSec: Double, knownDurationMs: Long = 0L): Pair<FloatArray, Long>? = runCatching {
         val url = NSURL.fileURLWithPath(path)
         val asset = AVURLAsset.URLAssetWithURL(url, mapOf(AVURLAssetPreferPreciseDurationAndTimingKey to true))
-        val durSec = CMTimeGetSeconds(asset.duration).takeIf { !it.isNaN() && it > 0.0 } ?: return null
-        val durMs = (durSec * 1000.0).toLong()
+        val rawDurSec = CMTimeGetSeconds(asset.duration).takeIf { !it.isNaN() && it > 0.0 } ?: return null
+        val rawDurMs = (rawDurSec * 1000.0).toLong()
+        // YouTube fragmented MP4 (itag 140) headers can report ~2x asset.duration in CoreMedia; clamp to known metadata duration
+        val durMs = if (knownDurationMs > 5_000L && kotlin.math.abs(rawDurMs - knownDurationMs) > 15_000L) knownDurationMs else rawDurMs
+        val durSec = durMs / 1000.0
         val track = asset.tracksWithMediaType(AVMediaTypeAudio).firstOrNull() as? AVAssetTrack ?: return null
         val reader = AVAssetReader(asset = asset, error = null)
         val startSec = if (fromSec < 0.0) (durSec + fromSec).coerceAtLeast(0.0) else fromSec.coerceIn(0.0, durSec)

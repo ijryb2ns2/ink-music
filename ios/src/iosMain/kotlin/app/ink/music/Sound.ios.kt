@@ -830,15 +830,39 @@ actual object Sound {
         }
         if (plan.matched) {
             AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
+            AudioFilterBridge.driver?.setCutoffs(
+                nextSlot,
+                if (plan.v1) 220f else 230f,
+                if (plan.v1) 20000f else 4500f,
+            )
             // Start outgoing at its natural tempo (zero sudden pitch snap) and match incoming to outgoing's BPM
             players[outSlot].rate = _speed.value.coerceIn(0.5f, 2.0f)
         } else if (plan.filter) {
             AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
+            AudioFilterBridge.driver?.setCutoffs(nextSlot, 180f, 20000f)
         }
         preloadedId = null
         preloadedUrl = null
         preloadedStartMs = 0L
         preloadingId = null
+
+        val speedAtStart = _speed.value.toDouble().coerceIn(0.5, 2.0)
+        val fadeMs = if (kotlin.math.abs(speedAtStart - 1.0) > 0.005) (plan.fadeMs / speedAtStart).toLong().coerceIn(2_000L, 25_000L) else plan.fadeMs
+        val rideDb = AudioAnalysis.rideDb(oldSong.id, nextSong.id, plan.cutMs, plan.startMs, plan.fadeMs)
+        val ride0 = 10.0.pow(rideDb / 20.0)
+        // Publish Automix.mixing BEFORE switching active slot & calling tell() so Backdrop/Sleeve/AnimatedContent
+        // enter synchronized AutoMix mode on frame 0 without triggering manual skip slide/fade animations.
+        Automix.beginFade(
+            from = oldSong,
+            into = nextSong,
+            lengthMs = fadeMs,
+            note = plan.note,
+            bpmFrom = if (plan.matched) plan.bpmFrom else 0.0,
+            bpmTo = if (plan.matched) plan.bpmTo else 0.0,
+            beatFirst = if (plan.matched) (plan.beatFirst - plan.startMs).coerceAtLeast(0.0) else 0.0,
+            beatPeriod = if (plan.matched) plan.beatPeriod else 0.0,
+        )
+
         if (plan.matched && plan.speed != 1.0) {
             playAtSpeed(incoming, mult = (1.0 / plan.speed).toFloat())
         } else {
@@ -862,21 +886,6 @@ actual object Sound {
         cover(nextSong)
         ahead()
         topUp()
-
-        val speedAtStart = _speed.value.toDouble().coerceIn(0.5, 2.0)
-        val fadeMs = if (kotlin.math.abs(speedAtStart - 1.0) > 0.005) (plan.fadeMs / speedAtStart).toLong().coerceIn(2_000L, 25_000L) else plan.fadeMs
-        val rideDb = AudioAnalysis.rideDb(oldSong.id, nextSong.id, plan.cutMs, plan.startMs, plan.fadeMs)
-        val ride0 = 10.0.pow(rideDb / 20.0)
-        Automix.beginFade(
-            from = oldSong,
-            into = nextSong,
-            lengthMs = fadeMs,
-            note = plan.note,
-            bpmFrom = if (plan.matched) plan.bpmFrom else 0.0,
-            bpmTo = if (plan.matched) plan.bpmTo else 0.0,
-            beatFirst = if (plan.matched) plan.beatFirst else 0.0,
-            beatPeriod = if (plan.matched) plan.beatPeriod else 0.0,
-        )
         fadeJob = scope.launch {
             var elapsed = 0L
             var waited = 0L

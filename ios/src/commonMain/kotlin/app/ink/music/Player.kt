@@ -3,6 +3,8 @@ package app.ink.music
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
@@ -670,10 +672,7 @@ private fun WidePlayer(
                         contentKey = { it.song.id + it.index },
                         transitionSpec = {
                             if (mixing?.intoId == targetState.song.id) {
-                                ContentTransform(
-                                    fadeIn(tween(Motion.ENTER, easing = Motion.expo)) + scaleIn(tween(Motion.ENTER, easing = Motion.expo), initialScale = 0.96f),
-                                    fadeOut(tween(Motion.EXIT, easing = Motion.expo)) + scaleOut(tween(Motion.EXIT, easing = Motion.expo), targetScale = 0.96f),
-                                )
+                                EnterTransition.None togetherWith ExitTransition.None
                             } else ContentTransform(
                                 slideInHorizontally(tween(Motion.ENTER, easing = Motion.expo)) { it / 3 * dir } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
                                 slideOutHorizontally(tween(Motion.EXIT, easing = Motion.expo)) { -it / 3 * dir } + fadeOut(tween(Motion.EXIT)),
@@ -1161,10 +1160,7 @@ private fun Song(
         contentKey = { it.song.id + it.index },
         transitionSpec = {
             if (mixing?.intoId == targetState.song.id) {
-                ContentTransform(
-                    fadeIn(tween(Motion.ENTER, easing = Motion.expo)) + scaleIn(tween(Motion.ENTER, easing = Motion.expo), initialScale = 0.96f),
-                    fadeOut(tween(Motion.EXIT, easing = Motion.expo)) + scaleOut(tween(Motion.EXIT, easing = Motion.expo), targetScale = 0.96f),
-                )
+                EnterTransition.None togetherWith ExitTransition.None
             } else ContentTransform(
                 slideInHorizontally(tween(Motion.ENTER, easing = Motion.expo)) { it / 3 * dir } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
                 slideOutHorizontally(tween(Motion.EXIT, easing = Motion.expo)) { -it / 3 * dir } + fadeOut(tween(Motion.EXIT)),

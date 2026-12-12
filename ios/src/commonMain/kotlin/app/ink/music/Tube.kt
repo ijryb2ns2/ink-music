@@ -152,6 +152,49 @@ object Tube {
     private fun isVideoThumbUrl(url: String?): Boolean =
         url.isNullOrBlank() || "i.ytimg.com" in url || isNonSquareGoogleThumb(url)
 
+    private val featSuffixRe = Regex("""\s*(?:[\[(]\s*(?:feat\.?|ft\.?|with)\b[^)\]]*[\])]|\b(?:feat\.?|ft\.?)\s+.*)$""", RegexOption.IGNORE_CASE)
+
+    private fun baseTrackTitle(raw: String): String {
+        val cleaned = cleanYtTitle(raw).ifEmpty { raw }
+        return cleaned.replace(featSuffixRe, "").trim().ifEmpty { cleaned }
+    }
+
+    private fun trackTitleOptions(raw: String): Set<String> {
+        val cleaned = cleanYtTitle(raw).ifEmpty { raw }
+        val splitSecond = if (" - " in cleaned) cleaned.substringAfter(" - ").trim() else null
+        return buildSet {
+            Search.fold(cleaned).takeIf { it.isNotEmpty() }?.let(::add)
+            Search.fold(baseTrackTitle(cleaned)).takeIf { it.isNotEmpty() }?.let(::add)
+            if (!splitSecond.isNullOrBlank()) {
+                Search.fold(splitSecond).takeIf { it.isNotEmpty() }?.let(::add)
+                Search.fold(baseTrackTitle(splitSecond)).takeIf { it.isNotEmpty() }?.let(::add)
+            }
+        }
+    }
+
+    private fun artistTokens(raw: String): List<String> =
+        cleanYtArtist(raw)
+            .split(", ", " & ", " feat. ", " ft. ", " x ", " X ")
+            .map { Search.fold(cleanYtArtist(it)) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    private fun isCompatibleUpgrade(orig: Song, resolved: Song): Boolean {
+        if (orig.id == resolved.id) return true
+        if (orig.albumId.startsWith("MPREb") && !hasVideoMarkers(orig.title) && !isCleanTitle(orig.title)) return false
+        val origTitles = trackTitleOptions(orig.title)
+        val resTitles = trackTitleOptions(resolved.title)
+        if (origTitles.isNotEmpty() && resTitles.isNotEmpty() && origTitles.none { it in resTitles }) return false
+        val origArtists = artistTokens(orig.artist)
+        val resArtists = artistTokens(resolved.artist)
+        val looksLikeUploader = " - Topic" in orig.artist || "vevo" in orig.artist.lowercase() || " - " in cleanYtTitle(orig.title)
+        if (!looksLikeUploader && origArtists.isNotEmpty() && resArtists.isNotEmpty()) {
+            val artistMatches = origArtists.any { a -> resArtists.any { b -> a == b || a.contains(b) || b.contains(a) } }
+            if (!artistMatches) return false
+        }
+        return true
+    }
+
     private fun isCleanTitle(title: String): Boolean =
         cleanVersionRe.containsMatchIn(title)
 
@@ -202,14 +245,23 @@ object Tube {
     /** Synchronous cached album-version lookup (never blocks). */
     fun cachedAlbum(s: Song): Song {
         if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return s
-        val found = guard.run { loadAlbumMapLocked(); albumMap[s.id] } ?: return s
+        val found = guard.run {
+            loadAlbumMapLocked()
+            val hit = albumMap[s.id] ?: return@run null
+            if (!isCompatibleUpgrade(s, hit)) {
+                albumMap.remove(s.id)
+                saveAlbumMapLocked()
+                null
+            } else hit
+        } ?: return s
         return found.copy(track = s.track, disc = s.disc)
     }
 
     /** True only if this YouTube track looks like a music video / clean edit / non-album upload that may swap to an official audio track ID. */
     fun needsAudioUpgrade(s: Song): Boolean {
         if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return false
-        val cached = guard.run { loadAlbumMapLocked(); albumMap[s.id] }
+        if (s.albumId.startsWith("MPREb") && !hasVideoMarkers(s.title) && !isCleanTitle(s.title)) return false
+        val cached = guard.run { loadAlbumMapLocked(); albumMap[s.id]?.takeIf { isCompatibleUpgrade(s, it) } }
         if (cached != null && isOfficialSquare(cached)) return false
         if (guard.run { s.id in albumTried }) return false
         return isVideoThumbUrl(s.cover) || hasVideoMarkers(s.title) || isCleanTitle(s.title) || guard.run { s.id in videoThumbIds }
@@ -224,24 +276,22 @@ object Tube {
         val splitParts = if (" - " in rawCleanTitle) {
             rawCleanTitle.substringBefore(" - ").trim() to rawCleanTitle.substringAfter(" - ").trim()
         } else null
-        val titleOptions = listOfNotNull(
-            rawCleanTitle.takeIf { it.isNotBlank() },
-            splitParts?.second?.takeIf { it.isNotBlank() && it != rawCleanTitle },
-        )
-        val foldedTitles = titleOptions.map { Search.fold(it) }.filter { it.isNotEmpty() }
-        val rawArtists = (cleanArtist.split(", ", " & ", " feat. ", " ft. ") + listOfNotNull(splitParts?.first))
-            .map { Search.fold(cleanYtArtist(it)) }
-            .filter { it.isNotEmpty() }
+        val foldedTitles = trackTitleOptions(s.title)
+        val rawArtists = (artistTokens(s.artist) + listOfNotNull(splitParts?.first?.let { Search.fold(cleanYtArtist(it)) }.takeIf { !it.isNullOrEmpty() }))
             .distinct()
 
         fun sameTrack(t: InnerTube.Track): Boolean {
-            val f = Search.fold(cleanYtTitle(t.title).ifEmpty { t.title })
-            return foldedTitles.any { ft -> f == ft || (ft.length >= 4 && (f.startsWith(ft) || ft.startsWith(f))) }
+            val candidates = trackTitleOptions(t.title)
+            return foldedTitles.any { it in candidates }
         }
         fun sameArtist(t: InnerTube.Track): Boolean {
             if (rawArtists.isEmpty()) return true
-            val ta = t.artists.map { Search.fold(cleanYtArtist(it)) }
+            val ta = t.artists.flatMap(::artistTokens)
             return rawArtists.any { a -> ta.any { it == a || it.contains(a) || a.contains(it) } }
+        }
+        fun sameDuration(t: InnerTube.Track): Boolean {
+            if (s.duration <= 0L || t.seconds <= 0) return true
+            return kotlin.math.abs(t.seconds * 1000L - s.duration) <= 45_000L
         }
 
         var candidate: InnerTube.Track? = null
@@ -249,19 +299,20 @@ object Tube {
             val albumTracks = runCatching { api.album(s.albumId).second }.getOrDefault(emptyList())
                 .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
             candidate = albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isVideoThumbUrl(it.art) && !isCleanTitle(it.title) }
-                ?: albumTracks.firstOrNull { sameTrack(it) && !it.art.isNullOrBlank() && !isCleanTitle(it.title) }
+                ?: albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isCleanTitle(it.title) }
         }
         if (candidate == null) {
             val q = if (primaryArtist.isNotEmpty()) "$primaryArtist $rawCleanTitle".trim() else rawCleanTitle
             if (q.length >= 3) {
                 val hits = runCatching { api.searchSongs(q, 8) }.getOrDefault(emptyList())
                     .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
-                candidate = hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
-                    ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) }
-                    ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+                candidate = hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+                    ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) }
             }
         }
-        val resolved = candidate?.takeIf { !it.art.isNullOrBlank() }?.let { song(it) } ?: return s
+        val resolved = candidate?.let { song(it, s.album.ifBlank { null }, s.cover) }
+            ?.takeIf { !it.cover.isNullOrBlank() && isCompatibleUpgrade(s, it) }
+            ?: return s
         guard.run {
             loadAlbumMapLocked()
             albumMap[s.id] = resolved
@@ -278,7 +329,7 @@ object Tube {
         if (isOfficialSquare(s)) return s
         val existing: Song? = guard.run {
             loadAlbumMapLocked()
-            val cached = albumMap[s.id]
+            val cached = albumMap[s.id]?.takeIf { isCompatibleUpgrade(s, it) }
             if (cached != null && isOfficialSquare(cached)) cached
             else if (s.id in albumTried) s
             else {
@@ -294,24 +345,22 @@ object Tube {
         val splitParts = if (" - " in rawCleanTitle) {
             rawCleanTitle.substringBefore(" - ").trim() to rawCleanTitle.substringAfter(" - ").trim()
         } else null
-        val titleOptions = listOfNotNull(
-            rawCleanTitle.takeIf { it.isNotBlank() },
-            splitParts?.second?.takeIf { it.isNotBlank() && it != rawCleanTitle },
-        )
-        val foldedTitles = titleOptions.map { Search.fold(it) }.filter { it.isNotEmpty() }
-        val rawArtists = (cleanArtist.split(", ", " & ", " feat. ", " ft. ") + listOfNotNull(splitParts?.first))
-            .map { Search.fold(cleanYtArtist(it)) }
-            .filter { it.isNotEmpty() }
+        val foldedTitles = trackTitleOptions(s.title)
+        val rawArtists = (artistTokens(s.artist) + listOfNotNull(splitParts?.first?.let { Search.fold(cleanYtArtist(it)) }.takeIf { !it.isNullOrEmpty() }))
             .distinct()
 
         fun sameTrack(t: InnerTube.Track): Boolean {
-            val f = Search.fold(cleanYtTitle(t.title).ifEmpty { t.title })
-            return foldedTitles.any { ft -> f == ft || (ft.length >= 4 && (f.startsWith(ft) || ft.startsWith(f))) }
+            val candidates = trackTitleOptions(t.title)
+            return foldedTitles.any { it in candidates }
         }
         fun sameArtist(t: InnerTube.Track): Boolean {
             if (rawArtists.isEmpty()) return true
-            val ta = t.artists.map { Search.fold(cleanYtArtist(it)) }
+            val ta = t.artists.flatMap(::artistTokens)
             return rawArtists.any { a -> ta.any { it == a || it.contains(a) || a.contains(it) } }
+        }
+        fun sameDuration(t: InnerTube.Track): Boolean {
+            if (s.duration <= 0L || t.seconds <= 0) return true
+            return kotlin.math.abs(t.seconds * 1000L - s.duration) <= 45_000L
         }
 
         var candidate: InnerTube.Track? = null
@@ -319,9 +368,9 @@ object Tube {
             val albumTracks = runCatching { api.album(s.albumId).second }.getOrDefault(emptyList())
                 .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
             candidate = albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isVideoThumbUrl(it.art) && !isCleanTitle(it.title) }
-                ?: albumTracks.firstOrNull { sameTrack(it) && !it.art.isNullOrBlank() && !isCleanTitle(it.title) }
+                ?: albumTracks.firstOrNull { sameTrack(it) && !it.isVideo && !isCleanTitle(it.title) }
         }
-        if (candidate == null) {
+        if (candidate == null && !(s.albumId.startsWith("MPREb") && !hasVideoMarkers(s.title) && !isCleanTitle(s.title))) {
             val queries = buildList {
                 if (primaryArtist.isNotEmpty()) add("$primaryArtist $rawCleanTitle".trim())
                 if (splitParts != null && splitParts.second.isNotEmpty()) add("${splitParts.first} ${splitParts.second}".trim())
@@ -330,14 +379,15 @@ object Tube {
             for (q in queries) {
                 val hits = runCatching { api.searchSongs(q, 8) }.getOrDefault(emptyList())
                     .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
-                candidate = hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
-                    ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) }
-                    ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+                candidate = hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+                    ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) }
                 if (candidate != null) break
             }
         }
 
-        var resolved = candidate?.takeIf { !it.art.isNullOrBlank() }?.let { song(it) } ?: s
+        var resolved = candidate?.let { song(it, s.album.ifBlank { null }, s.cover) }
+            ?.takeIf { !it.cover.isNullOrBlank() && isCompatibleUpgrade(s, it) }
+            ?: s
         if (!isOfficialSquare(resolved)) {
             val lookupTitle = if (resolved !== s) cleanYtTitle(resolved.title).ifEmpty { rawCleanTitle } else rawCleanTitle
             val lookupArtist = if (resolved !== s) cleanYtArtist(resolved.artist).ifEmpty { primaryArtist } else primaryArtist
@@ -567,11 +617,12 @@ object Tube {
             .take(max)
     }
 
-    fun song(t: InnerTube.Track, record: String? = null): Song {
-        if (t.isVideo || isVideoThumbUrl(t.art)) guard.run { videoThumbIds += t.videoId }
+    fun song(t: InnerTube.Track, record: String? = null, coverFallback: String? = null): Song {
+        val cover = t.art ?: coverFallback
+        if (t.isVideo || isVideoThumbUrl(cover)) guard.run { videoThumbIds += t.videoId }
         t.rawVideoId?.let { raw -> guard.run { recordAliasLocked(t.videoId, raw) } }
         return Song(t.videoId, t.title, t.artists.joinToString(", "), t.album ?: record.orEmpty(),
-            t.albumId.orEmpty(), t.art, t.seconds * 1000L, 0, 1, kind = "youtube")
+            t.albumId.orEmpty(), cover, t.seconds * 1000L, 0, 1, kind = "youtube")
     }
 
     fun record(i: InnerTube.Item): Album = Album(i.id, i.title, i.subtitle.split(" • ").getOrNull(1) ?: i.subtitle, i.art,
@@ -604,12 +655,11 @@ object Tube {
     fun songs(a: Album): List<Song> {
         val raw = when {
             a.id.startsWith("MPREb") -> api.album(a.id).second.map { t ->
-                song(t, a.title).let { s ->
+                song(t, a.title, a.cover).let { s ->
                     s.copy(
                         artist = s.artist.ifBlank { a.artist },
                         album = s.album.ifBlank { a.title },
                         albumId = s.albumId.ifBlank { a.id },
-                        cover = s.cover ?: a.cover,
                     )
                 }
             }

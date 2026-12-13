@@ -128,10 +128,16 @@ private fun EpisodeRow(show: Podcasts.Show, e: Podcasts.Episode, own: Boolean = 
         else -> ""
     }
     val by = listOf(if (own) Moment.since(e.published) else show.title, left).filter { it.isNotEmpty() }.joinToString("   ")
-    Named(e.title, by, lit) {
-        // a show's episodes play on from the one chosen, older ones after
-        val queue = if (list.isEmpty()) listOf(e) else list.drop(list.indexOf(e).coerceAtLeast(0))
-        Sound.play(queue.map { episodeSong(show, it) }, 0)
+    val epSong = remember(show.id, e.id) { episodeSong(show, e) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) {
+            Named(e.title, by, lit) {
+                // a show's episodes play on from the one chosen, older ones after
+                val queue = if (list.isEmpty()) listOf(e) else list.drop(list.indexOf(e).coerceAtLeast(0))
+                Sound.play(queue.map { episodeSong(show, it) }, 0)
+            }
+        }
+        KeepOfflineWord(listOf(epSong), size = 11.sp, compact = true, dimIdle = true, modifier = Modifier.padding(start = 10.dp))
     }
 }
 

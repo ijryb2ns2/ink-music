@@ -584,6 +584,26 @@ actual object Sound {
         heardOf = s; heardAt = nowMs(); heardMs = 0; tickAt = 0
         resumed = nowMs()
         if (s.kind == "youtube") {
+            val offlinePath = Offline.filePath(s)
+            if (offlinePath != null) {
+                val ready = Offline.songMeta(s.id)?.let { meta ->
+                    s.copy(
+                        album = s.album.ifBlank { meta.album },
+                        albumId = s.albumId.ifBlank { meta.albumId },
+                        cover = s.cover ?: meta.cover,
+                        duration = s.duration.takeIf { it > 0L } ?: meta.duration,
+                    )
+                } ?: Tube.cachedAlbum(s)
+                if (ready != s) {
+                    val q = queue.toMutableList()
+                    if (index in q.indices) q[index] = ready
+                    queue = q
+                    heardOf = ready
+                }
+                _now.value = Now(ready, false, 0, ready.duration, index, queue.size, shuffled, repeating, moving = false)
+                start(ready, NSURL.fileURLWithPath(offlinePath))
+                return
+            }
             // Stream immediately (only running fast YT audio-swap if MV markers are present), then polish cover/album in background
             val at = index
             val base = Tube.cachedAlbum(s)
@@ -604,6 +624,11 @@ actual object Sound {
                     if (at in q.indices) q[at] = resolved
                     queue = q
                     heardOf = resolved
+                }
+                val resolvedOffline = Offline.filePath(resolved)
+                if (resolvedOffline != null) {
+                    start(resolved, NSURL.fileURLWithPath(resolvedOffline))
+                    return@launch
                 }
                 val link = Here.off { Tube.stream(resolved.id) }
                 if (index != at || queue.getOrNull(index)?.id != resolved.id) return@launch
@@ -643,7 +668,8 @@ actual object Sound {
             }
             return
         }
-        val url = Server.stream(s)?.let { NSURL.URLWithString(it) } ?: return
+        val offlineUrl = Offline.filePath(s)?.let { NSURL.fileURLWithPath(it) }
+        val url = offlineUrl ?: Server.stream(s)?.let { NSURL.URLWithString(it) } ?: return
         start(s, url)
     }
 
@@ -652,7 +678,7 @@ actual object Sound {
         if (item != null && player.currentItem !== item) return
         if (fadeJob != null) cancelFade()
         AudioAnalysis.dropCached(s.id)
-        if (s.kind == "youtube" && retriedSongs.add(s.id)) {
+        if (s.kind == "youtube" && Offline.filePath(s) == null && retriedSongs.add(s.id)) {
             Tube.invalidateStream(s.id)
             Automix.record("retrying ${s.title.lowercase()}")
             load()
@@ -730,8 +756,11 @@ actual object Sound {
         watchJob?.cancel(); watchJob = null
         rideJob?.cancel(); rideJob = null
         player.automaticallyWaitsToMinimizeStalling = true
-        val playUrl = if (s.kind != "station" && s.kind != "episode") {
-            AudioAnalysis.cachedPath(s.id)?.let { NSURL.fileURLWithPath(it) } ?: url
+        val isOfflineUrl = url.scheme == "file"
+        val playUrl = if (isOfflineUrl) url else if (s.kind != "station" && s.kind != "episode") {
+            Offline.filePath(s)?.let { NSURL.fileURLWithPath(it) }
+                ?: AudioAnalysis.cachedPath(s.id)?.let { NSURL.fileURLWithPath(it) }
+                ?: url
         } else url
         val item = AVPlayerItem(uRL = playUrl).apply {
             applyPitchAlgorithm(this)
@@ -752,9 +781,9 @@ actual object Sound {
         if (!ListeningPrefs.privateOn.value && s.kind != "station" && s.kind != "episode") {
             Here.work.launch { runCatching { ListenBrainz.playingNow(Here.dir, said(s)) } }
         }
-        val streamStr = url.absoluteString
+        val streamStr = playUrl.absoluteString
         if (Automix.mode.value != Automix.OFF && s.kind != "station" && s.kind != "episode" && streamStr != null) {
-            val alreadyCached = AudioAnalysis.cachedPath(s.id) != null
+            val alreadyCached = playUrl.scheme == "file" || AudioAnalysis.cachedPath(s.id) != null
             Here.work.launch {
                 // Let AVPlayer claim full initial bandwidth before downloading the full file for AudioAnalysis
                 if (!alreadyCached) delay(1_200)
@@ -894,7 +923,8 @@ actual object Sound {
         }
         // Early-warm next YouTube stream + AudioAnalysis 35 s ahead so intro/beat/key analysis finishes before cutMs
         if (pos >= (plan.cutMs - 35_000L).coerceAtLeast(0L) && nextSong.kind == "youtube" &&
-            Tube.cachedStream(nextSong.id) == null && preloadingId != nextSong.id && preloadedId != nextSong.id
+            Offline.filePath(nextSong) == null && Tube.cachedStream(nextSong.id) == null &&
+            preloadingId != nextSong.id && preloadedId != nextSong.id
         ) {
             preloadingId = nextSong.id
             Here.work.launch {
@@ -905,10 +935,10 @@ actual object Sound {
                 }
             }
         }
-        // pre-load next track on spare player 14 s ahead (local mix-cache file when available)
+        // pre-load next track on spare player 14 s ahead (local offline or mix-cache file when available)
         if (pos >= plan.cutMs - 14_000L && preloadedId != nextSong.id) {
-            val cached = AudioAnalysis.cachedPath(nextSong.id)?.let { NSURL.fileURLWithPath(it) }
-            val link = if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
+            val cached = (Offline.filePath(nextSong) ?: AudioAnalysis.cachedPath(nextSong.id))?.let { NSURL.fileURLWithPath(it) }
+            val link = if (cached != null) null else if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
             if (cached == null && link == null && nextSong.kind == "youtube" && preloadingId != nextSong.id) {
                 preloadingId = nextSong.id
                 Here.work.launch {
@@ -971,8 +1001,8 @@ actual object Sound {
             crossfadeTo(s, nextIdx, nextSong, preloadedUrl!!, plan, alreadyLoaded = true)
             return
         }
-        val cached = AudioAnalysis.cachedPath(nextSong.id)?.let { NSURL.fileURLWithPath(it) }
-        val link = if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
+        val cached = (Offline.filePath(nextSong) ?: AudioAnalysis.cachedPath(nextSong.id))?.let { NSURL.fileURLWithPath(it) }
+        val link = if (cached != null) null else if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
         val nextUrl = cached ?: link?.let { NSURL.URLWithString(it) }
         if (nextUrl == null) {
             if (skipLoggedFor != s.id) {
@@ -1285,7 +1315,7 @@ actual object Sound {
                     val q = queue.getOrNull(idx) ?: continue
                     if (q.kind != "youtube") continue
                     val target = Tube.cachedAlbum(q)
-                    if (Tube.cachedStream(target.id) == null) {
+                    if (Offline.filePath(target) == null && Tube.cachedStream(target.id) == null) {
                         runCatching { Tube.stream(target.id) }
                     }
                 }
@@ -1303,6 +1333,13 @@ actual object Sound {
         if (needBeats && targetIdx == nextIndex()) ensureVocals(n)
         if (n.kind == "youtube") {
             Here.work.launch {
+                val localOffline = Offline.filePath(n)
+                if (localOffline != null) {
+                    if (needMix) {
+                        AudioAnalysis.prepare(n, "file://$localOffline", needBeats) { scope.launch { invalidatePlan() } }
+                    }
+                    return@launch
+                }
                 val base = Tube.cachedAlbum(n)
                 val resolved = if (Tube.needsAudioUpgrade(base)) Tube.preferAlbumAudio(base) else base
                 if (resolved != n) {
@@ -1321,7 +1358,7 @@ actual object Sound {
                         }
                     }
                 }
-                val link = runCatching { Tube.stream(resolved.id) }.getOrNull()
+                val link = Offline.filePath(resolved)?.let { "file://$it" } ?: runCatching { Tube.stream(resolved.id) }.getOrNull()
                 if (needMix && link != null) {
                     AudioAnalysis.prepare(resolved, link, needBeats) { scope.launch { invalidatePlan() } }
                 }
@@ -1335,7 +1372,7 @@ actual object Sound {
             }
         } else {
             if (needMix) {
-                val link = Server.stream(n)
+                val link = Offline.filePath(n)?.let { "file://$it" } ?: Server.stream(n)
                 if (link != null) {
                     Here.work.launch {
                         AudioAnalysis.prepare(n, link, needBeats) { scope.launch { invalidatePlan() } }

@@ -824,6 +824,7 @@ private fun WidePlayer(
                                 touch = 6.dp,
                             ) { pitchOpen = !pitchOpen }
                         }
+                        KeepOfflineWord(listOf(n.song), size = 13.sp, compact = true, upper = true)
                     }
 
                     if (n.song.kind != "station" && (pitchOpen || speedChanged)) {
@@ -1311,7 +1312,7 @@ private fun SongWords(t: Now, large: Boolean = false) {
             Heart(t.song, 3.dp, Modifier.padding(start = 8.dp))
         }
         Spacer(Modifier.height(if (large) 10.dp else 6.dp))
-        Row(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f)) {
                 FadeText(t.song.artist.lowercase(), pixel(subSize, SAID), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false)
                     .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(t.song) }))
@@ -1331,6 +1332,7 @@ private fun SongWords(t: Now, large: Boolean = false) {
                     )
                 }
             }
+            KeepOfflineWord(listOf(t.song), size = subSize, compact = true, modifier = Modifier.padding(start = 10.dp))
         }
     }
 }
@@ -1794,12 +1796,22 @@ private fun MoreMenu(
     val mixMode by Automix.mode.collectAsState()
     val sleepAt by Sleep.at.collectAsState()
     val queue by Sound.songs.collectAsState()
+    val keptSet by Offline.kept.collectAsState()
+    val keepingSet by Offline.keeping.collectAsState()
+    val songKept = Offline.isKept(n.song, keptSet)
+    val songKeeping = Offline.isKeeping(n.song, keepingSet)
     val density = LocalDensity.current
     val gap = with(density) { 8.dp.roundToPx() }
 
     val groups = listOfNotNull(
-        listOf(
+        listOfNotNull(
             "up next" to onOpenQueue,
+            when {
+                !Offline.keepable(n.song) -> null
+                songKept -> "remove offline" to { Offline.remove(listOf(n.song.id)) }
+                songKeeping -> "cancel offline download" to { Offline.remove(listOf(n.song.id)) }
+                else -> "keep offline" to { Offline.keep(listOf(n.song)) }
+            },
             "stop" to { Sound.stop(); Pages.nowOpen = false },
         ),
         listOf(
@@ -1945,6 +1957,7 @@ fun NowPanel(n: Now, onClose: () -> Unit, onOpenPlayer: () -> Unit) {
                     val mixLabel = when (mixMode) { Automix.AUTOMIX -> "AUTOMIX"; Automix.CROSSFADE -> "XFADE"; else -> "MIX OFF" }
                     Word(mixLabel, pixel(12.sp, if (mixMode != Automix.OFF) Ink.ink else Ink.mid), touch = 6.dp) { Automix.cycleMode() }
                     Spacer(Modifier.weight(1f))
+                    KeepOfflineWord(listOf(n.song), size = 11.sp, compact = true, upper = true, modifier = Modifier.padding(end = 12.dp))
                     Word("FULL PLAYER", pixel(12.sp, Ink.mid), touch = 6.dp, onClick = onOpenPlayer)
                 }
                 Spacer(Modifier.height(8.dp))

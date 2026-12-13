@@ -12,13 +12,21 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import platform.CoreCrypto.CC_MD5
 import platform.Foundation.NSBundle
 import platform.Foundation.NSData
+import platform.Foundation.NSFileManager
+import platform.Foundation.NSFileSize
 import platform.Foundation.NSHTTPURLResponse
+import platform.Foundation.NSMutableURLRequest
+import platform.Foundation.NSNumber
 import platform.Foundation.NSURL
+import platform.Foundation.NSURLRequestReloadIgnoringLocalCacheData
 import platform.Foundation.NSURLSession
+import platform.Foundation.NSURLSessionConfiguration
 import platform.Foundation.NSUserDefaults
 import platform.Foundation.dataTaskWithURL
 import platform.Foundation.dataWithBytes
 import platform.Foundation.dataWithContentsOfFile
+import platform.Foundation.downloadTaskWithRequest
+import platform.Foundation.setValue
 import platform.UIKit.presentationController
 import platform.posix.memcpy
 import kotlin.coroutines.resume
@@ -271,4 +279,68 @@ actual fun appVersion(): String =
 
 actual fun copyText(text: String) {
     platform.UIKit.UIPasteboard.generalPasteboard.string = text
+}
+
+private val offlineDownloadSession: NSURLSession by lazy {
+    val cfg = platform.Foundation.NSURLSessionConfiguration.defaultSessionConfiguration()
+    cfg.URLCache = null
+    cfg.requestCachePolicy = platform.Foundation.NSURLRequestReloadIgnoringLocalCacheData
+    cfg.timeoutIntervalForRequest = 30.0
+    cfg.timeoutIntervalForResource = 600.0
+    NSURLSession.sessionWithConfiguration(cfg)
+}
+
+actual suspend fun downloadToFile(url: String, baseDestPath: String, maxBytes: Long): String? {
+    val u = NSURL.URLWithString(url) ?: return null
+    val req = platform.Foundation.NSMutableURLRequest.requestWithURL(u).apply {
+        setValue(AGENT, forHTTPHeaderField = "User-Agent")
+    }
+    return suspendCancellableCoroutine { cont ->
+        val task = offlineDownloadSession.downloadTaskWithRequest(req) { tmpUrl, response, error ->
+            if (error != null || tmpUrl == null) {
+                cont.resume(null)
+                return@downloadTaskWithRequest
+            }
+            val http = response as? NSHTTPURLResponse
+            val code = http?.statusCode?.toInt() ?: 200
+            if (code >= 400) {
+                cont.resume(null)
+                return@downloadTaskWithRequest
+            }
+            val expectedLen = http?.expectedContentLength ?: -1L
+            if (expectedLen > maxBytes) {
+                cont.resume(null)
+                return@downloadTaskWithRequest
+            }
+            val mime = http?.MIMEType?.lowercase().orEmpty()
+            val urlPath = u.path?.lowercase().orEmpty()
+            val ext = when {
+                "mpeg" in mime || "mp3" in mime -> "mp3"
+                "flac" in mime -> "flac"
+                "ogg" in mime || "opus" in mime -> "ogg"
+                "wav" in mime -> "wav"
+                "aac" in mime || "adts" in mime -> "aac"
+                "mp4" in mime || "m4a" in mime -> "m4a"
+                urlPath.endsWith(".mp3") -> "mp3"
+                urlPath.endsWith(".flac") -> "flac"
+                urlPath.endsWith(".ogg") -> "ogg"
+                urlPath.endsWith(".wav") -> "wav"
+                else -> "m4a"
+            }
+            val finalPath = "$baseDestPath.$ext"
+            val destUrl = NSURL.fileURLWithPath(finalPath)
+            val fm = platform.Foundation.NSFileManager.defaultManager
+            runCatching { fm.removeItemAtURL(destUrl, null) }
+            val moved = fm.moveItemAtURL(tmpUrl, destUrl, null)
+            val size = (fm.attributesOfItemAtPath(finalPath, null)?.get(platform.Foundation.NSFileSize) as? platform.Foundation.NSNumber)?.longLongValue ?: 0L
+            if (moved && size in 4_096L..maxBytes) {
+                cont.resume(finalPath)
+            } else {
+                runCatching { fm.removeItemAtURL(destUrl, null) }
+                cont.resume(null)
+            }
+        }
+        cont.invokeOnCancellation { task.cancel() }
+        task.resume()
+    }
 }

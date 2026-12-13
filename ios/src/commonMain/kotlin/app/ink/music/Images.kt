@@ -9,8 +9,20 @@ object Images {
     fun cached(id: String?, size: Int): ImageBitmap? = id?.let { k -> kept.remove("$k@$size")?.also { kept["$k@$size"] = it } }
     suspend fun load(id: String, size: Int): ImageBitmap? {
         cached(id, size)?.let { return it }
-        val url = Server.cover(id, size) ?: return null
-        val img = runCatching { decodeImage(fetch(url)) }.getOrNull()?.let { if ("i.ytimg.com/vi/" in url) Here.off { inner(it) } else it } ?: return null
+        if (!OfflineNetworkBridge.online.value || size <= 640) {
+            Offline.coverBytes(id)?.let { raw ->
+                decodeImage(raw)?.let { img ->
+                    kept["$id@$size"] = img
+                    while (kept.size > 300) kept.remove(kept.keys.first())
+                    return img
+                }
+            }
+        }
+        val url = Server.cover(id, size)
+        val fetched = url?.let { u ->
+            runCatching { decodeImage(fetch(u)) }.getOrNull()?.let { if ("i.ytimg.com/vi/" in u) Here.off { inner(it) } else it }
+        }
+        val img = fetched ?: Offline.coverBytes(id)?.let { decodeImage(it) } ?: return null
         kept["$id@$size"] = img
         while (kept.size > 300) kept.remove(kept.keys.first())
         return img
@@ -30,8 +42,11 @@ object Images {
 
     /** The cover's file as it came, or cropped square if it's a 16:9/4:3 YouTube video frame (the lock screen's artwork). */
     suspend fun bytes(id: String, size: Int): ByteArray? {
-        val url = Server.cover(id, size) ?: return null
-        val raw = runCatching { fetch(url) }.getOrNull() ?: return null
+        if (!OfflineNetworkBridge.online.value) {
+            Offline.coverBytes(id)?.let { return it }
+        }
+        val url = Server.cover(id, size) ?: return Offline.coverBytes(id)
+        val raw = runCatching { fetch(url) }.getOrNull() ?: return Offline.coverBytes(id)
         if ("i.ytimg.com/vi/" !in url) return raw
         val squared = Here.off {
             val decoded = decodeImage(raw) ?: return@off null

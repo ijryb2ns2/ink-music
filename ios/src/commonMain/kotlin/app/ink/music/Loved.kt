@@ -217,6 +217,7 @@ object Loved {
                     lib.copy(liked = lib.liked.filter { it.id !in affected })
                 }
             }
+            KeepLoved.unloved(s.id)
         }
         keep()
     }
@@ -229,6 +230,7 @@ object Loved {
         ids.value = if (on) ids.value + s.id else ids.value - affected
         songs.value = if (on) (listOf(s) + songs.value.filter { it.id != s.id }) else songs.value.filter { it.id !in affected }
         keep()
+        if (!on) KeepLoved.unloved(s.id)
         if (s.kind == "youtube") {
             Tube.library.value = Tube.library.value?.let { lib ->
                 val nextLiked = if (on) (listOf(s) + lib.liked.filter { it.id != s.id }) else lib.liked.filter { it.id !in affected }

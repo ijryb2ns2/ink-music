@@ -121,7 +121,7 @@ private fun PickLabel(text: String) {
 @Composable
 fun SettingsPage(part: String?, onClose: () -> Unit) {
     val opened = remember(part) { nowMs() }
-    val title = when (part) { "music" -> "YOUR MUSIC"; "look" -> "THE LOOK"; "sound" -> "SOUND"; "listening" -> "LISTENING"; "about" -> "ABOUT"; else -> "INK MUSIC" }
+    val title = when (part) { "music" -> "YOUR MUSIC"; "look" -> "THE LOOK"; "sound" -> "SOUND"; "offline" -> "OFFLINE"; "listening" -> "LISTENING"; "about" -> "ABOUT"; else -> "INK MUSIC" }
     val now by Sound.now.collectAsState()
     PageOver(onClose) { top ->
         LazyColumn(
@@ -141,6 +141,7 @@ fun SettingsPage(part: String?, onClose: () -> Unit) {
                         "music" -> MusicPart(opened)
                         "look" -> LookPart(opened)
                         "sound" -> SoundPart(opened)
+                        "offline" -> OfflinePart(opened)
                         "listening" -> ListeningPart(opened)
                         "about" -> AboutPart(opened)
                     }
@@ -169,6 +170,9 @@ private fun SettingsIndex(opened: Long) {
     val mixMode by Automix.mode.collectAsState()
     val mixBeatMonitor by Automix.beatMonitor.collectAsState()
     val radio by Sound.radio.collectAsState()
+    val keptSongs by Offline.songs.collectAsState()
+    val keptBytes by Offline.bytes.collectAsState()
+    val keepLovedMode by KeepLoved.mode.collectAsState()
     val lyrics by Lyrics.on.collectAsState()
     val privateOn by ListeningPrefs.privateOn.collectAsState()
     val skipTalking by ListeningPrefs.skipTalking.collectAsState()
@@ -222,6 +226,15 @@ private fun SettingsIndex(opened: Long) {
         3,
     )
     Entry(
+        "OFFLINE",
+        listOfNotNull(
+            if (keptSongs.isEmpty()) "none yet" else "${keptSongs.size} ${if (keptSongs.size == 1) "song" else "songs"} · ${LoveKeeping.said(keptBytes).removePrefix("about ")}",
+            if (keepLovedMode != LoveKeeping.OFF) "keeping loved ($keepLovedMode)" else "auto-keep off",
+        ).joinToString(" · "),
+        "offline",
+        4,
+    )
+    Entry(
         "LISTENING",
         listOfNotNull(
             if (lyrics) "lyrics on" else "lyrics off",
@@ -230,9 +243,9 @@ private fun SettingsIndex(opened: Long) {
             if (lb != null) "listenbrainz on" else null,
         ).joinToString(" · "),
         "listening",
-        4,
+        5,
     )
-    Entry("ABOUT", "version ${appVersion()} · what leaves this device · free and open", "about", 5)
+    Entry("ABOUT", "version ${appVersion()} · what leaves this device · free and open", "about", 6)
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -674,6 +687,97 @@ private fun SoundPart(opened: Long) {
             Pick(listOf("on" to radio, "off" to !radio)) { Sound.radio(it == 0) }
             PickLabel("up next versions (avoid cover & ai songs)")
             Pick(listOf("avoid covers & ai" to avoidCoverAi, "allow all" to !avoidCoverAi)) { Sound.setAvoidCoversAndAi(it == 0) }
+        }
+        RowsEnd()
+    }
+}
+
+@Composable
+private fun OfflinePart(opened: Long) {
+    val keptSongs by Offline.songs.collectAsState()
+    val keepingIds by Offline.keeping.collectAsState()
+    val keptBytes by Offline.bytes.collectAsState()
+    val small by Offline.small.collectAsState()
+    val keepMode by KeepLoved.mode.collectAsState()
+    val offered by KeepLoved.offered.collectAsState()
+    val waitingCount by KeepLoved.waitingCount.collectAsState()
+    val lovedIds by Loved.ids.collectAsState()
+    val tubeLib by Tube.library.collectAsState()
+    val rowOpen = rememberOpened("KEPT")
+    var sureRemoveAll by remember { mutableStateOf(false) }
+
+    Column(Modifier.cascade(1, opened)) {
+        SettingRow(
+            "KEPT",
+            when {
+                keepingIds.isNotEmpty() && keptSongs.isEmpty() -> "keeping ${keepingIds.size}..."
+                keptSongs.isEmpty() -> "none yet"
+                else -> "${keptSongs.size} ${if (keptSongs.size == 1) "song" else "songs"} · ${LoveKeeping.said(keptBytes).removePrefix("about ")}"
+            },
+            rowOpen,
+            "songs and episodes kept on this device in Application Support/ink/offline for playback with no signal",
+        ) {
+            if (keepingIds.isNotEmpty()) {
+                BasicText("downloading ${keepingIds.size} ${if (keepingIds.size == 1) "track" else "tracks"} in background", style = pixel(12.sp, Ink.ink))
+                Spacer(Modifier.height(10.dp))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Word("open kept songs ->", pixel(13.sp, Ink.ink), touch = 8.dp) { Pages.open(Page.Kept) }
+                if (keptSongs.isNotEmpty() || keepingIds.isNotEmpty()) {
+                    Word(
+                        if (sureRemoveAll) "tap again to remove all" else "remove all",
+                        pixel(13.sp, if (sureRemoveAll) RED else Ink.mid),
+                        touch = 8.dp,
+                    ) {
+                        if (!sureRemoveAll) sureRemoveAll = true
+                        else {
+                            sureRemoveAll = false
+                            Offline.removeAll()
+                        }
+                    }
+                }
+            }
+        }
+
+        SettingRow(
+            "KEEP AS",
+            if (small) "smaller" else "as they are",
+            rowOpen,
+            "server songs: original (lossless/raw) or smaller (mp3 320). youtube music always keeps its best aac stream",
+        ) {
+            Pick(listOf("as they are" to !small, "smaller" to small)) { Offline.setSmall(it == 1) }
+        }
+
+        SettingRow(
+            "KEEP WHAT YOU LOVE",
+            keepMode,
+            rowOpen,
+            "automatically downloads any song you tap heart on (on wi-fi or always); unloving it removes it unless you kept it manually",
+        ) {
+            val modes = listOf(LoveKeeping.OFF, LoveKeeping.WIFI, LoveKeeping.ALWAYS)
+            Pick(modes.map { it to (keepMode == it) }) { i -> KeepLoved.setMode(modes[i]) }
+            if (waitingCount > 0) {
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    BasicText("$waitingCount waiting for wi-fi", style = pixel(12.sp, Ink.mid))
+                    Word("download now", pixel(12.sp, Ink.ink), touch = 6.dp) { KeepLoved.flushNow() }
+                }
+            }
+            if (keepMode != LoveKeeping.OFF && !offered) {
+                val before = remember(keptSongs, keepingIds, lovedIds, tubeLib) { KeepLoved.before() }
+                if (before.isNotEmpty()) {
+                    val estBytes = remember(before, small) {
+                        before.sumOf {
+                            LoveKeeping.about((it.duration / 1000L).coerceAtLeast(180L), small, it.kind == "youtube")
+                        }
+                    }
+                    PickLabel("keep the ${before.size} you've loved already? ${LoveKeeping.said(estBytes)}")
+                    Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Word("keep them", pixel(13.sp, Ink.ink), touch = 8.dp) { KeepLoved.answer(true) }
+                        Word("not now", pixel(13.sp, Ink.mid), touch = 8.dp) { KeepLoved.answer(false) }
+                    }
+                }
+            }
         }
         RowsEnd()
     }

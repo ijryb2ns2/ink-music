@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -79,6 +80,19 @@ fun ListsPlace(top: Dp, foot: Dp) {
         value = Here.off { (Heard.all().size + tubeHistory.size) }
     }
     val tubeLists = tubeLib?.lists.orEmpty()
+    val keptSongs by Offline.songs.collectAsState()
+    val keepingIds by Offline.keeping.collectAsState()
+    val keptBytes by Offline.bytes.collectAsState()
+    val keptSaid = remember(keptSongs.size, keepingIds.size, keptBytes) {
+        when {
+            keepingIds.isNotEmpty() && keptSongs.isEmpty() -> "keeping ${keepingIds.size}..."
+            keptSongs.isEmpty() -> "none yet · offline"
+            else -> buildString {
+                append("${keptSongs.size} ${if (keptSongs.size == 1) "song" else "songs"} · ${LoveKeeping.said(keptBytes).removePrefix("about ")}")
+                if (keepingIds.isNotEmpty()) append(" · +${keepingIds.size}")
+            }
+        }
+    }
     val year = today().year
 
     if (grid) {
@@ -99,6 +113,15 @@ fun ListsPlace(top: Dp, foot: Dp) {
                     onClick = { Pages.open(Page.Loved) },
                 ) {
                     MosaicArt(loved, "loved")
+                }
+            }
+            item(key = "kept") {
+                ListTileBox(
+                    title = "kept on this phone",
+                    said = keptSaid,
+                    onClick = { Pages.open(Page.Kept) },
+                ) {
+                    MosaicArt(keptSongs, "offline")
                 }
             }
             item(key = "year") {
@@ -181,6 +204,11 @@ fun ListsPlace(top: Dp, foot: Dp) {
                         BasicText("LOVED", style = headline(22.sp))
                         BasicText("${loved.size} ${if (loved.size == 1) "song" else "songs"} · ink & youtube music", style = pixel(12.sp, Ink.mid))
                     }
+                }
+            }
+            item(key = "kept") {
+                Named("kept on this phone", keptSaid, lit = keepingIds.isNotEmpty()) {
+                    Pages.open(Page.Kept)
                 }
             }
             item(key = "year") {
@@ -357,6 +385,7 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
                             if (songs.isNotEmpty()) {
                                 Word("PLAY", headline(20.sp), touch = 6.dp) { Sound.play(songs, 0) }
                                 Word("SHUFFLE", headline(20.sp, Ink.mid), touch = 6.dp) { Sound.play(songs.shuffled(), 0) }
+                                KeepOfflineWord(songs, size = 12.sp, upper = true)
                             }
                             if (kind == "loved") {
                                 Word(
@@ -422,6 +451,7 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
                                 BasicText(s.title.uppercase(), style = headline(17.sp, if (playing) Ink.ink else Ink.ink.copy(alpha = .92f)), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 BasicText(s.artist.lowercase(), style = pixel(11.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
+                            KeepOfflineWord(listOf(s), size = 11.sp, compact = true, modifier = Modifier.padding(end = 6.dp))
                             Heart(s, 2.dp, alwaysRed = (kind == "loved"))
                             if (kind == "local") {
                                 Word("x", pixel(12.sp, Ink.dim), touch = 8.dp) { HereLists.remove(id, i) }
@@ -564,6 +594,213 @@ fun DuplicatesPage(onClose: () -> Unit) {
                             }
                             Spacer(Modifier.height(6.dp))
                             Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Reusable offline keep/status control (single song or whole album/playlist):
+ * - not kept -> `keep offline` (or `keep` when `compact`)
+ * - downloading -> `keeping...` / `keeping X of Y` (tap cancels)
+ * - all kept -> `offline` (tap once arms `remove it`, tap again removes from device)
+ */
+@Composable
+fun KeepOfflineWord(
+    songs: List<Song>,
+    size: TextUnit = 13.sp,
+    compact: Boolean = false,
+    upper: Boolean = false,
+    dimIdle: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val keepable = remember(songs) { songs.filter(Offline::keepable) }
+    if (keepable.isEmpty()) return
+    val keptSet by Offline.kept.collectAsState()
+    val keepingSet by Offline.keeping.collectAsState()
+    val failedSet by Offline.failed.collectAsState()
+    val doneCount = remember(keepable, keptSet) { keepable.count { Offline.isKept(it, keptSet) } }
+    val activeCount = remember(keepable, keepingSet) { keepable.count { Offline.isKeeping(it, keepingSet) } }
+    val anyFailed = remember(keepable, failedSet) { keepable.any { it.id in failedSet } }
+    var sure by remember(keepable) { mutableStateOf(false) }
+    LaunchedEffect(sure) {
+        if (sure) {
+            kotlinx.coroutines.delay(2_500)
+            sure = false
+        }
+    }
+    LaunchedEffect(doneCount, keepable.size) {
+        if (doneCount < keepable.size) sure = false
+    }
+
+    val allKept = doneCount == keepable.size
+    val rawLabel = when {
+        allKept && sure -> if (compact) "remove?" else "remove it"
+        allKept -> "offline"
+        activeCount > 0 -> if (keepable.size == 1) (if (compact) "keeping" else "keeping...") else "keeping $doneCount of ${keepable.size}"
+        anyFailed && doneCount == 0 -> if (compact) "retry" else "retry offline"
+        doneCount > 0 -> "keep ${keepable.size - doneCount} more"
+        else -> if (compact) "keep" else "keep offline"
+    }
+    val label = if (upper) rawLabel.uppercase() else rawLabel
+    val color = when {
+        allKept && sure -> RED
+        anyFailed && doneCount == 0 -> RED
+        allKept || activeCount > 0 -> Ink.ink
+        dimIdle -> Ink.dim
+        else -> Ink.mid
+    }
+    Word(label, pixel(size, color), modifier, touch = 6.dp) {
+        when {
+            allKept && !sure -> sure = true
+            allKept && sure -> {
+                sure = false
+                Offline.remove(keepable.map { it.id })
+            }
+            activeCount > 0 -> Offline.remove(keepable.filter { Offline.isKeeping(it, keepingSet) }.map { it.id })
+            else -> Offline.keep(keepable)
+        }
+    }
+}
+
+/**
+ * Dedicated offline library page (`Page.Kept`): lists every song/episode saved locally on this device,
+ * playable with no internet connection, with sorting, filtering, and one-tap/batch removal.
+ */
+@Composable
+fun KeptPage(onClose: () -> Unit) {
+    val keptSongs by Offline.songs.collectAsState()
+    val keepingIds by Offline.keeping.collectAsState()
+    val keptBytes by Offline.bytes.collectAsState()
+    val now by Sound.now.collectAsState()
+    var sort by remember { mutableStateOf(Loved.Sort.RECENT) }
+    var query by remember { mutableStateOf("") }
+    var sureClear by remember { mutableStateOf(false) }
+    LaunchedEffect(sureClear) {
+        if (sureClear) {
+            kotlinx.coroutines.delay(2_500)
+            sureClear = false
+        }
+    }
+
+    val shown = remember(keptSongs, sort, query) {
+        val q = query.trim().lowercase()
+        val filtered = if (q.isEmpty()) keptSongs else keptSongs.filter { s ->
+            q in s.title.lowercase() || q in s.artist.lowercase() || q in s.album.lowercase()
+        }
+        Loved.sorted(filtered, sort)
+    }
+
+    Box(Modifier.fillMaxSize().background(Ink.black).clickable(remember { MutableInteractionSource() }, indication = null) {}) {
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                BasicText("OFFLINE", style = pixel(12.sp, Ink.mid), modifier = Modifier.weight(1f))
+                Pixel(CLOSE, "close", Ink.mid, onClick = onClose)
+            }
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 120.dp)) {
+                item(key = "head") {
+                    Column(Modifier.padding(bottom = 16.dp)) {
+                        BasicText("KEPT ON THIS PHONE", style = headline(38.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        val summary = buildString {
+                            append("${keptSongs.size} ${if (keptSongs.size == 1) "song" else "songs"}")
+                            if (keptSongs.isNotEmpty()) {
+                                val totalDur = keptSongs.sumOf { it.duration }
+                                if (totalDur > 0L) append(" · ${clock(totalDur)}")
+                                append(" · ${LoveKeeping.said(keptBytes).removePrefix("about ")}")
+                            }
+                            if (keepingIds.isNotEmpty()) append(" · keeping ${keepingIds.size}")
+                        }
+                        BasicText(summary, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 6.dp))
+                        if (keptSongs.isNotEmpty() || keepingIds.isNotEmpty()) {
+                            Spacer(Modifier.height(14.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (shown.isNotEmpty()) {
+                                    Word("PLAY", headline(20.sp), touch = 6.dp) { Sound.play(shown, 0) }
+                                    Word("SHUFFLE", headline(20.sp, Ink.mid), touch = 6.dp) { Sound.play(shown.shuffled(), 0) }
+                                }
+                                Word(
+                                    if (sureClear) "REMOVE ALL: SURE?" else "REMOVE ALL",
+                                    pixel(12.sp, if (sureClear) RED else Ink.dim),
+                                    touch = 6.dp,
+                                ) {
+                                    if (!sureClear) sureClear = true else {
+                                        sureClear = false
+                                        Offline.removeAll()
+                                    }
+                                }
+                            }
+                        }
+                        if (keptSongs.size > 1) {
+                            Spacer(Modifier.height(12.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Loved.Sort.entries.forEach { s ->
+                                    Word(s.label, pixel(12.sp, if (sort == s) Ink.ink else Ink.dim), touch = 6.dp) { sort = s }
+                                }
+                            }
+                        }
+                        if (keptSongs.size > 6) {
+                            Spacer(Modifier.height(12.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                BasicText("FILTER > ", style = pixel(12.sp, Ink.mid))
+                                Box(Modifier.weight(1f)) {
+                                    if (query.isEmpty()) BasicText("title, artist, album", style = pixel(12.sp, Ink.dim))
+                                    BasicTextField(
+                                        query,
+                                        { query = it },
+                                        singleLine = true,
+                                        textStyle = pixel(12.sp, Ink.ink),
+                                        cursorBrush = SolidColor(Ink.ink),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                if (query.isNotEmpty()) {
+                                    Word("clear", pixel(11.sp, Ink.mid), touch = 6.dp) { query = "" }
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+                        }
+                    }
+                }
+                if (shown.isEmpty()) {
+                    item(key = "empty") {
+                        BasicText(
+                            if (keptSongs.isEmpty()) "no offline songs yet — tap keep offline on any song, album, or playlist"
+                            else "no kept songs match \"$query\"",
+                            style = pixel(12.sp, Ink.mid),
+                        )
+                    }
+                } else {
+                    itemsIndexed(shown, key = { i, s -> s.id + ":" + i }) { i, s ->
+                        val playing = now?.song?.id == s.id
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(shown, i) })
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Cover(s.cover, 160, s.album.ifEmpty { s.title }, Modifier.size(40.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                BasicText(
+                                    s.title.uppercase(),
+                                    style = headline(17.sp, if (playing) Ink.ink else Ink.ink.copy(alpha = .92f)),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val sub = listOfNotNull(
+                                    s.artist.lowercase().takeIf { it.isNotBlank() },
+                                    s.duration.takeIf { it > 0L }?.let { clock(it) },
+                                ).joinToString(" · ")
+                                BasicText(sub, style = pixel(11.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (s.kind == "youtube" || s.kind == "server") {
+                                Heart(s, 2.dp)
+                            }
+                            Word("x", pixel(12.sp, Ink.dim), touch = 8.dp) { Offline.remove(listOf(s.id)) }
                         }
                     }
                 }

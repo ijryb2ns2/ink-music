@@ -29,3 +29,19 @@ expect suspend fun youtubeSignIn(): String?
 expect fun appVersion(): String
 /** Copy plain text to the system pasteboard. */
 expect fun copyText(text: String)
+/** Stream-download `url` directly to disk (`$baseDestPath.<ext>`), returning the final file path or null on failure. */
+expect suspend fun downloadToFile(url: String, baseDestPath: String, maxBytes: Long = 256L * 1024L * 1024L): String?
+
+/** Live network reachability / unmetered Wi-Fi state pushed from Swift's NWPathMonitor. */
+object OfflineNetworkBridge {
+    val online = kotlinx.coroutines.flow.MutableStateFlow(true)
+    val unmeteredWifi = kotlinx.coroutines.flow.MutableStateFlow(true)
+    var onUnmeteredChanged: (() -> Unit)? = null
+
+    fun update(isOnline: Boolean, isUnmetered: Boolean) {
+        val wasUnmetered = unmeteredWifi.value
+        online.value = isOnline
+        unmeteredWifi.value = isUnmetered
+        if (!wasUnmetered && isUnmetered) onUnmeteredChanged?.invoke()
+    }
+}

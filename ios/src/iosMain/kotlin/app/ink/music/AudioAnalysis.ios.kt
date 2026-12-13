@@ -118,7 +118,10 @@ object AudioAnalysis {
         }
         if (!shouldStart) return
         try {
-            val path = cachedPath(s.id) ?: download(s.id, streamUrl)
+            val offlineLocal = Offline.filePath(s)
+            val streamLocal = streamUrl.removePrefix("file://").takeIf { streamUrl.startsWith("file://") }
+            val localOnly = offlineLocal ?: streamLocal
+            val path = localOnly ?: cachedPath(s.id) ?: download(s.id, streamUrl)
             if (path == null) {
                 guard.run { attempts[s.id] = (attempts[s.id] ?: 0) + 1 }
                 return
@@ -139,8 +142,8 @@ object AudioAnalysis {
                 Automix.notifyEndsUpdated()
                 onReady()
             } else {
-                // Remove unreadable/corrupt file so AVPlayer doesn't attempt to play it offline
-                runCatching { File(path).delete() }
+                // Remove unreadable/corrupt mix-cache file (never delete permanent Offline files)
+                if (localOnly == null) runCatching { File(path).delete() }
                 guard.run { attempts[s.id] = (attempts[s.id] ?: 0) + 1 }
             }
         } finally {

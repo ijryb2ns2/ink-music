@@ -178,10 +178,14 @@ fun Record(a: Album, onClose: () -> Unit) {
                                 style = pixel(12.sp, Ink.mid),
                             )
                             Spacer(Modifier.height(16.dp))
-                            if (whole.isNotEmpty() || canSaveAlbum) Row {
+                            if (whole.isNotEmpty() || canSaveAlbum) FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 if (whole.isNotEmpty()) {
-                                    Word("play", pixel(14.sp), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(whole, 0) }
-                                    Word("shuffle", pixel(14.sp, Ink.mid), Modifier.padding(end = 26.dp), touch = 8.dp) { Sound.play(whole.shuffled(), 0) }
+                                    Word("play", pixel(14.sp), touch = 8.dp) { Sound.play(whole, 0) }
+                                    Word("shuffle", pixel(14.sp, Ink.mid), touch = 8.dp) { Sound.play(whole.shuffled(), 0) }
+                                    KeepOfflineWord(whole, size = 14.sp)
                                 }
                                 if (canSaveAlbum) {
                                     Word(
@@ -292,13 +296,27 @@ fun SongRow(s: Song, number: String? = null, yours: Boolean = true, onClick: () 
                     if (number == null) BasicText(s.artist.lowercase(), style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 done?.let { BasicText(it, style = pixel(12.sp), modifier = Modifier.padding(start = 12.dp, bottom = 3.dp)) }
-                    ?: if (s.duration > 0) BasicText(clock(s.duration), style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(start = 12.dp, bottom = 3.dp)) else Unit
+                    ?: run {
+                        val keptSet by Offline.kept.collectAsState()
+                        val keepingSet by Offline.keeping.collectAsState()
+                        val isKept = Offline.isKept(s, keptSet)
+                        val isKeeping = Offline.isKeeping(s, keepingSet)
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            if (isKeeping) {
+                                BasicText("keeping", style = pixel(11.sp, Ink.ink), modifier = Modifier.padding(start = 10.dp, bottom = 3.dp))
+                            } else if (isKept) {
+                                BasicText("offline", style = pixel(11.sp, Ink.mid), modifier = Modifier.padding(start = 10.dp, bottom = 3.dp))
+                            }
+                            if (s.duration > 0) BasicText(clock(s.duration), style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(start = 10.dp, bottom = 3.dp))
+                        }
+                    }
             }
             if (open) FlowRow(Modifier.padding(start = if (number != null) 30.dp else 0.dp, top = 10.dp), horizontalArrangement = Arrangement.spacedBy(22.dp)) {
                 Word("play next", pixel(13.sp), touch = 8.dp) { open = false; Sound.playNext(s) }
                 Word("add to queue", pixel(13.sp), touch = 8.dp) { open = false; Sound.add(s) }
                 val loved by Loved.ids.collectAsState()
                 if (s.kind == "youtube" || s.kind == "server") Word(if (Loved.isLoved(s, loved)) "unlove" else "love", pixel(13.sp), touch = 8.dp) { open = false; Loved.toggle(s) }
+                KeepOfflineWord(listOf(s), size = 13.sp)
             }
         }
     }

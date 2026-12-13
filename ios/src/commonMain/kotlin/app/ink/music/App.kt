@@ -73,6 +73,8 @@ fun App() {
         Here.off {
             Blocked.load()
             HereLists.start()
+            Offline.start()
+            KeepLoved.start()
             ListenBrainz.start(Here.dir)
             Tube.start()
             SpotifyHanded.start()

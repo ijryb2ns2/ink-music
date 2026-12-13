@@ -616,28 +616,28 @@ object Tube {
             "sleep",
             listOf("sleep", "calm", "mellow", "acoustic", "peaceful", "lullaby", "soft", "ambient", "舒眠", "睡眠", "平靜", "柔和"),
             "sleep calm acoustic",
-            "acoustic slow",
+            "acoustic",
         ),
         CHILL(
             "chill",
             "chill",
             listOf("chill", "relax", "downbeat", "downtempo", "lofi", "lo-fi", "laid back", "mellow", "放鬆", "慵懶", "輕鬆", "舒緩"),
             "chill relax mellow",
-            "chill acoustic",
+            "chill",
         ),
         EXCITED(
             "excited",
             "excited",
-            listOf("energize", "workout", "upbeat", "hype", "pump", "boost", "energy", "feel good", "興奮", "活力", "運動", "熱血", "提神"),
-            "upbeat energize workout",
-            "upbeat remix",
+            listOf("energize", "feel good", "upbeat", "workout", "hype", "pump", "boost", "energy", "happy", "興奮", "活力", "運動", "熱血", "提神", "開心"),
+            "energize upbeat feel good",
+            "upbeat",
         ),
         SAD(
             "sad",
             "sad",
             listOf("sad", "melancholy", "heartbreak", "blue", "cry", "emotional", "broken", "難過", "傷感", "抒情", "悲傷", "心碎"),
             "sad heartbreak ballad",
-            "ballad sad",
+            "ballad",
         ),
         FOCUS(
             "focus",
@@ -650,8 +650,8 @@ object Tube {
             "party",
             "party",
             listOf("party", "dance", "feel good", "happy", "club", "groove", "night out", "派對", "舞曲", "開心", "歡樂"),
-            "party dance club",
-            "dance remix",
+            "party dance groove",
+            "dance",
         ),
     }
 
@@ -968,6 +968,11 @@ object Tube {
 
     private fun playlistFitsMood(mood: UpMood, title: String): Boolean {
         val l = title.lowercase()
+        val editConflict = listOf(
+            "sped up", "speed up", "sped-up", "speed-up", "nightcore", "slowed", "reverb",
+            "tiktok", "8d", "mashup", "karaoke", "remix", "變速", "加速", "倍速", "減速", "降速", "배속", "스피드업",
+        )
+        if (editConflict.any { it in l }) return false
         val calmConflict = listOf("party", "workout", "gym", "club", "rave", "edm", "hype", "pump", "running", "cardio", "hardstyle", "metal")
         val hypeConflict = listOf("sleep", "lullaby", "white noise", "brown noise", "rain sound", "asmr", "meditation", "study", "classical sleep", "ambient sleep")
         return when (mood) {
@@ -1059,13 +1064,17 @@ object Tube {
     private fun isCoverOrAiTrack(t: InnerTube.Track): Boolean =
         isCoverOrAi(t.title, t.artists.joinToString(", "), t.album.orEmpty())
 
-    private fun isNoiseOrLoopTrack(mood: UpMood, title: String, seconds: Int): Boolean {
+    private val speedEditRe = Regex(
+        """\b(?:sped\s*up|speed\s*up|sped-up|speed-up|nightcore|slowed(?:\s*(?:\+|&|and)?\s*(?:reverb|down))?|8d(?:\s+audio)?|pitched\s*up|high\s*pitch|tiktok\s*(?:ver\.?|version)|1\.\d+x)\b|變速|加速版|倍速|減速版|降速|早送り|배속|스피드업""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun isNoiseOrLoopTrack(mood: UpMood, title: String, seconds: Int, album: String = ""): Boolean {
         if (seconds > 660) return true
         val l = title.lowercase()
         val alwaysNoise = listOf("8d audio", "1 hour", "2 hours", "10 hours", "white noise", "brown noise", "pink noise", "karaoke", "ringtone", "asmr", "rain sounds")
         if (alwaysNoise.any { it in l }) return true
-        if (mood !in setOf(UpMood.EXCITED, UpMood.PARTY) && ("sped up" in l || "nightcore" in l)) return true
-        if (mood !in setOf(UpMood.SLEEP, UpMood.CHILL, UpMood.SAD) && "slowed" in l) return true
+        if (speedEditRe.containsMatchIn(title) || (album.isNotBlank() && speedEditRe.containsMatchIn(album))) return true
         return false
     }
 
@@ -1115,7 +1124,7 @@ object Tube {
         }
 
         // 3) YouTube Music's official Moods & Genres catalog (for general/English mood curation)
-        if (langTag.isEmpty() && stylePlaylistTracks.size < 18) {
+        if (langTag.isEmpty() && stylePlaylistTracks.size < 28) {
             val catalog = guard.run { moodCatalogCache.toList() }.ifEmpty {
                 runCatching { api.moods() }.getOrDefault(emptyList()).also { list ->
                     if (list.isNotEmpty()) guard.run { moodCatalogCache.clear(); moodCatalogCache.addAll(list) }
@@ -1162,7 +1171,7 @@ object Tube {
         return (collected + dedupedStyle).distinctBy { it.videoId }
     }
 
-    private fun moodTitleScore(mood: UpMood, title: String, artist: String = ""): Int {
+    private fun moodTitleScore(mood: UpMood, title: String, artist: String = "", seedIsRemix: Boolean = false): Int {
         val l = title.lowercase()
         val al = artist.lowercase()
         val calmWords = listOf(
@@ -1170,12 +1179,14 @@ object Tube {
             "unplugged", "soft", "instrumental", "rain", "lullaby", "stripped", "night", "moon", "dream",
         )
         val hypeWords = listOf(
-            "remix", "club", "dance", "party", "workout", "hype", "sped up", "hyper",
-            "bass", "dj", "rave", "bounce", "festival", "turn up", "disco", "funk",
+            "club", "dance", "party", "workout", "hype", "pump", "energy", "feel good",
+            "bounce", "festival", "disco", "funk", "groove", "anthem",
         )
+        val remixWords = listOf("remix", "mashup", "bootleg", "dj mix", "megamix")
         val sadWords = listOf("sad", "cry", "tears", "heartbreak", "lonely", "goodbye", "broken", "hurt", "miss you", "memories", "blue", "ballad")
         val edmArtists = listOf("alan walker", "david guetta", "tiesto", "tiësto", "calvin harris", "marshmello", "skrillex", "martin garrix", "diplo", "steve aoki", "zedd", "chainsmokers")
-        return when (mood) {
+        val remixPenalty = if (!seedIsRemix && remixWords.any { it in l }) -220 else 0
+        return remixPenalty + when (mood) {
             UpMood.SLEEP -> {
                 val pos = if (calmWords.any { it in l }) 160 else 0
                 val neg = (if (hypeWords.any { it in l }) -300 else 0) + (if (edmArtists.any { it in al }) -320 else 0)
@@ -1197,16 +1208,17 @@ object Tube {
                 pos + neg
             }
             UpMood.EXCITED, UpMood.PARTY -> {
-                val pos = if (hypeWords.any { it in l }) 150 else 0
-                val neg = if (calmWords.any { it in l } || sadWords.any { it in l }) -240 else 0
+                val pos = if (hypeWords.any { it in l }) 90 else 0
+                val neg = if (calmWords.any { it in l } || sadWords.any { it in l }) -260 else 0
                 pos + neg
             }
             UpMood.ALL -> 0
         }
     }
 
-    private fun moodVibeScore(mood: UpMood, track: InnerTube.Track, song: Song): Int {
-        var s = moodTitleScore(mood, track.title, song.artist)
+    private fun moodVibeScore(mood: UpMood, track: InnerTube.Track, song: Song, seedIsRemix: Boolean = false): Int {
+        var s = moodTitleScore(mood, track.title, song.artist, seedIsRemix)
+        if (!track.isVideo && track.albumId != null && "live" !in track.title.lowercase()) s += 90
         val ends = Automix.endsOf(song.id)
         val bpm = ends?.head?.takeIf { it.sure >= Beat.SURE }?.bpm
             ?: ends?.tail?.takeIf { it.sure >= Beat.SURE }?.bpm
@@ -1250,6 +1262,7 @@ object Tube {
         else api.searchSongs("${seed.artist} ${seed.title}", 1).firstOrNull()?.videoId ?: return emptyList()
 
         val avoidCoverAi = SoundPrefs.avoidCoversAndAi.value
+        val seedIsRemix = "remix" in seed.title.lowercase()
         val fam = buildFamiliarityIndex()
         val base = api.queueWithChips("RDAMVM$vid", max, vid)
         if (base.chips.isNotEmpty()) guard.run { moodChipCache[vid] = base.chips }
@@ -1341,15 +1354,21 @@ object Tube {
             val dedupSearchHits = searchHits.distinctBy { it.videoId }
             for (h in dedupSearchHits) {
                 val hs = song(h)
-                if (h.videoId !in baseIds && (!avoidCoverAi || (!isCoverOrAiTrack(h) && !isCoverOrAiSong(hs))) && moodVibeScore(mood, h, hs) >= 0) {
+                if (h.videoId !in baseIds &&
+                    (!avoidCoverAi || (!isCoverOrAiTrack(h) && !isCoverOrAiSong(hs))) &&
+                    !isNoiseOrLoopTrack(mood, h.title, h.seconds, h.album.orEmpty()) &&
+                    moodVibeScore(mood, h, hs, seedIsRemix) >= 0
+                ) {
                     verifiedSearchIds += h.videoId
                 }
             }
 
             val radioSeed = officialMoodTracks.firstOrNull { t ->
                 val s = song(t)
-                t.videoId != vid && matchesScript(seed, s) && (!avoidCoverAi || (!isCoverOrAiTrack(t) && !isCoverOrAiSong(s))) &&
-                    fam.isFresh(s) && moodVibeScore(mood, t, s) >= 0
+                t.videoId != vid && matchesScript(seed, s) &&
+                    (!avoidCoverAi || (!isCoverOrAiTrack(t) && !isCoverOrAiSong(s))) &&
+                    !isNoiseOrLoopTrack(mood, t.title, t.seconds, t.album.orEmpty()) &&
+                    fam.isFresh(s) && moodVibeScore(mood, t, s, seedIsRemix) >= 0
             }?.videoId ?: dedupSearchHits.firstOrNull { t ->
                 val s = song(t)
                 t.videoId != vid && t.videoId in verifiedSearchIds && matchesScript(seed, s) && fam.isFresh(s)
@@ -1378,12 +1397,18 @@ object Tube {
         val combined = when (mood) {
             UpMood.ALL -> (discoverTracks + graphTracks + baseTracks).distinctBy { it.videoId }
             else -> {
-                val moodPool = (moodChipTracks + extraMoodTracks).distinctBy { it.videoId }
+                val styledGraphTracks = if (mood == UpMood.EXCITED || mood == UpMood.PARTY) {
+                    graphTracks.filter { t ->
+                        val s = song(t)
+                        !isNoiseOrLoopTrack(mood, t.title, t.seconds, t.album.orEmpty()) && moodVibeScore(mood, t, s, seedIsRemix) >= 0
+                    }
+                } else emptyList()
+                val moodPool = (moodChipTracks + extraMoodTracks + styledGraphTracks).distinctBy { it.videoId }
                 val validMoodCount = moodPool.count { t ->
                     val s = song(t)
                     s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) &&
                         (!avoidCoverAi || (!isCoverOrAiTrack(t) && !isCoverOrAiSong(s))) &&
-                        !isNoiseOrLoopTrack(mood, t.title, t.seconds)
+                        !isNoiseOrLoopTrack(mood, t.title, t.seconds, t.album.orEmpty())
                 }
                 if (validMoodCount >= 10) moodPool
                 else (moodPool + graphTracks + baseTracks.take(10)).distinctBy { it.videoId }
@@ -1404,7 +1429,8 @@ object Tube {
                     matchesScript(seed, s) &&
                     !Similar.namesake(s.title, s.artist, seed.title, seed.artist) &&
                     (!avoidCoverAi || (!isCoverOrAiTrack(t) && !isCoverOrAiSong(s))) &&
-                    !isNoiseOrLoopTrack(mood, t.title, t.seconds)
+                    !isNoiseOrLoopTrack(mood, t.title, t.seconds, t.album.orEmpty()) &&
+                    !isNoiseOrLoopTrack(mood, s.title, t.seconds, s.album)
             }
             .distinctBy { (_, s) -> s.id }
             .filter { (_, s) ->
@@ -1444,10 +1470,12 @@ object Tube {
                             }
                         }
                     } else {
-                        // For specific moods, mood-matched tracks MUST outrank generic related tracks
+                        // For specific moods, mood-matched and style-kin tracks MUST outrank generic related tracks
+                        val graphTier = if (mood == UpMood.EXCITED || mood == UpMood.PARTY) 520 else 240
                         when {
                             t.videoId in moodChipIds -> score += 760
                             t.videoId in curatedMoodIds -> score += 640
+                            t.videoId in graphIds -> score += graphTier
                             t.videoId in verifiedSearchIds -> score += 460
                             t.videoId in moodSourceIds -> score += 420
                             else -> score -= 500
@@ -1455,7 +1483,7 @@ object Tube {
                         if (isSeedArtist && t.videoId in baseIds) score -= 180
                         if (ta.any { it in similarArtistTokens }) score += 55
                         if (ta.any { it in relatedArtists }) score += 45
-                        score += moodVibeScore(mood, t, s)
+                        score += moodVibeScore(mood, t, s, seedIsRemix)
                     }
                     if (isSeedArtist) score -= 45 // nudge new similar-style artists ahead of repeating the same artist
                     if (t.isExplicit) score += 30

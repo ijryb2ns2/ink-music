@@ -715,7 +715,7 @@ private fun OfflinePart(opened: Long) {
                 else -> "${keptSongs.size} ${if (keptSongs.size == 1) "song" else "songs"} · ${LoveKeeping.said(keptBytes).removePrefix("about ")}"
             },
             rowOpen,
-            "songs and episodes kept on this device in Application Support/ink/offline for playback with no signal",
+            "songs and episodes kept in the files app under on my iphone/ipad -> ink music -> downloads for offline playback",
         ) {
             if (keepingIds.isNotEmpty()) {
                 BasicText("downloading ${keepingIds.size} ${if (keepingIds.size == 1) "track" else "tracks"} in background", style = pixel(12.sp, Ink.ink))

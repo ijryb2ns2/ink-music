@@ -135,7 +135,13 @@ private fun plainName(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
 fun Record(a: Album, onClose: () -> Unit) {
     val opened = remember(a.id) { nowMs() }
     val mine by produceState<List<Song>?>(null, a.id) {
-        value = runCatching { if (a.youtube) Here.off { Tube.songs(a) } else Server.songs(a.id) }.getOrDefault(emptyList())
+        value = if (a.id.startsWith("offline:")) {
+            Offline.songsForAlbum(a)
+        } else {
+            val remote = runCatching { if (a.youtube) Here.off { Tube.songs(a) } else Server.songs(a.id) }.getOrDefault(emptyList())
+            if (remote.isNotEmpty()) remote
+            else Offline.songsForAlbum(a).ifEmpty { Offline.songsForPlaylist("tube", a.id) }
+        }
     }
     val whole by produceState(mine.orEmpty(), mine) {
         val yours = mine ?: return@produceState
@@ -185,7 +191,12 @@ fun Record(a: Album, onClose: () -> Unit) {
                                 if (whole.isNotEmpty()) {
                                     Word("play", pixel(14.sp), touch = 8.dp) { Sound.play(whole, 0) }
                                     Word("shuffle", pixel(14.sp, Ink.mid), touch = 8.dp) { Sound.play(whole.shuffled(), 0) }
-                                    KeepOfflineWord(whole, size = 14.sp)
+                                    val isTubePlaylist = a.youtube && (a.id.startsWith("VL") || a.id.startsWith("PL") || a.id.startsWith("RD") || a.id.startsWith("OLAK5uy_") && a.artist.isBlank())
+                                    KeepOfflineWord(
+                                        whole,
+                                        size = 14.sp,
+                                        onKeep = if (isTubePlaylist) ({ Offline.recordPlaylist("tube", a.id, a.title, whole) }) else null,
+                                    )
                                 }
                                 if (canSaveAlbum) {
                                     Word(

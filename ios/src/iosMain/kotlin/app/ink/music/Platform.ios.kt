@@ -82,6 +82,12 @@ actual fun appFolder(): String {
     return "$base/ink"
 }
 
+actual fun documentsFolder(): String {
+    val base = platform.Foundation.NSSearchPathForDirectoriesInDomains(platform.Foundation.NSDocumentDirectory, platform.Foundation.NSUserDomainMask, true)
+        .firstOrNull() as? String ?: platform.Foundation.NSTemporaryDirectory()
+    return base
+}
+
 actual fun bundleText(name: String, ext: String): String? =
     NSBundle.mainBundle.pathForResource(name, ext)?.let { NSData.dataWithContentsOfFile(it)?.toByteArray()?.decodeToString() }
 

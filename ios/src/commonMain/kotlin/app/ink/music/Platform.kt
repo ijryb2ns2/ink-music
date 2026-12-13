@@ -15,6 +15,8 @@ expect fun fontBytes(name: String): ByteArray
 
 /** The app's own folder for its files (Application Support). */
 expect fun appFolder(): String
+/** The app's user-visible Documents folder (exposed in the iOS Files app). */
+expect fun documentsFolder(): String
 /** A file shipped in the app (ink-radio.json). */
 expect fun bundleText(name: String, ext: String): String?
 /** Services of a type on this wifi (Bonjour), each as (its name, "host:port"); the returned function stops looking. */

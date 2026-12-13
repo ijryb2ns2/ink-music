@@ -52,6 +52,8 @@ targets:
         CFBundleDisplayName: ink music
         CFBundleShortVersionString: "0.1"
         CFBundleVersion: "1"
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         CFBundleIcons:
           CFBundlePrimaryIcon:
             CFBundleIconName: AppIcon

@@ -16,15 +16,23 @@ import kotlinx.coroutines.sync.withPermit
 object Offline {
     private val dir get() = File(Here.dir, "offline")
     private val coversDir get() = File(dir, "covers")
+    private val docsRoot get() = File(documentsFolder())
+    private val downloadsDir get() = File(docsRoot, "Downloads")
+    private val playlistsFile get() = File(dir, "playlists.json")
     private val EXTS = listOf("m4a", "mp3", "flac", "ogg", "wav", "aac")
     private val clenRe = Regex("""[?&]clen=(\d+)""")
+    private val badPathChars = Regex("""[\\/:*?"<>|\u0000-\u001F]""")
 
     private val guard = Guard()
     private val gate = Semaphore(2)
     private val jobs = HashMap<String, Job>()
     private val keptEntries = HashMap<String, Entry>()
+    private val savedPlaylists = LinkedHashMap<String, KeptPlaylist>()
 
     private data class Entry(val song: Song, val file: File, val bytes: Long, val keptAt: Long)
+
+    data class KeptAlbum(val album: Album, val songs: List<Song>)
+    data class KeptPlaylist(val kind: String, val id: String, val name: String, val songIds: List<String>)
 
     private val _kept = MutableStateFlow<Set<String>>(emptySet())
     val kept: StateFlow<Set<String>> = _kept
@@ -37,6 +45,9 @@ object Offline {
 
     private val _songs = MutableStateFlow<List<Song>>(emptyList())
     val songs: StateFlow<List<Song>> = _songs
+
+    private val _playlists = MutableStateFlow<List<KeptPlaylist>>(emptyList())
+    val playlists: StateFlow<List<KeptPlaylist>> = _playlists
 
     private val _bytes = MutableStateFlow(0L)
     val bytes: StateFlow<Long> = _bytes
@@ -58,6 +69,42 @@ object Offline {
 
     private fun coverFile(coverId: String): File = File(coversDir, "${keyFor(coverId)}.jpg")
 
+    private fun cleanPathPart(raw: String): String =
+        raw.replace(badPathChars, " ").replace(Regex("""\s+"""), " ").trim().trim('.').take(80)
+
+    private fun targetBaseFile(s: Song, key: String): File {
+        val artist = cleanPathPart(s.artist).ifBlank { "Unknown Artist" }
+        val title = cleanPathPart(s.title).ifBlank { key }
+        val base = if (s.album.isNotBlank() && s.kind != "episode") {
+            val alb = cleanPathPart(s.album)
+            val folderName = if (artist != "Unknown Artist") "$artist - $alb" else alb
+            val prefix = if (s.track > 0) "${s.track.toString().padStart(2, '0')} - " else ""
+            val folder = File(downloadsDir, folderName).also { it.mkdirs() }
+            File(folder, "$prefix$title")
+        } else {
+            downloadsDir.mkdirs()
+            File(downloadsDir, "$artist - $title")
+        }
+        val collides = EXTS.any { ext -> File("${base.getPath()}.$ext").exists() }
+        return if (collides) File("${base.getPath()} (${key.take(4)})") else base
+    }
+
+    private fun relativeDocPath(file: File): String? {
+        val root = docsRoot.getPath().trimEnd('/') + "/"
+        val p = file.getPath()
+        return if (p.startsWith(root)) p.removePrefix(root) else null
+    }
+
+    private fun resolveAudioFromJson(o: JSONObject, key: String): File? {
+        val rel = o.optString("relPath", "")
+        if (rel.isNotBlank()) {
+            val f = File(docsRoot, rel)
+            if (f.isFile() && f.length() > 4_096L) return f
+            return null
+        }
+        return audioFileByKey(key)
+    }
+
     private fun audioFileByKey(key: String): File? {
         for (ext in EXTS) {
             val f = File(dir, "$key.$ext")
@@ -69,6 +116,12 @@ object Offline {
     /** Resolves an audio file on disk for [id] (including YouTube album-upgrade aliases). */
     fun file(id: String): File? {
         if (id.isBlank()) return null
+        guard.run {
+            keptEntries[id]?.file?.takeIf { it.isFile() && it.length() > 4_096L }?.let { return it }
+            for (alias in Tube.aliasesOf(id)) {
+                keptEntries[alias]?.file?.takeIf { it.isFile() && it.length() > 4_096L }?.let { return it }
+            }
+        }
         audioFileByKey(keyFor(id))?.let { return it }
         for (alias in Tube.aliasesOf(id)) {
             if (alias == id) continue
@@ -110,22 +163,136 @@ object Offline {
         return null
     }
 
-    /** Reads all valid offline tracks and total disk usage from `offline/`. */
+    fun albumsOf(songs: List<Song> = _songs.value): List<KeptAlbum> {
+        val grouped = LinkedHashMap<String, MutableList<Song>>()
+        for (s in songs) {
+            if (s.album.isBlank() || s.kind == "episode" || s.kind == "station") continue
+            val key = s.albumId.takeIf { it.isNotBlank() }
+                ?: "${s.artist.trim().lowercase()}::${s.album.trim().lowercase()}"
+            grouped.getOrPut(key) { ArrayList() }.add(s)
+        }
+        return grouped.values.map { list ->
+            val sorted = list.sortedWith(compareBy<Song>({ if (it.track > 0) it.track else Int.MAX_VALUE }, { it.title.lowercase() }))
+            val rep = sorted.firstOrNull { it.albumId.isNotBlank() } ?: sorted.first()
+            val alb = Album(
+                id = rep.albumId.ifBlank { "offline:${rep.artist.lowercase()}::${rep.album.lowercase()}" },
+                title = rep.album,
+                artist = rep.artist,
+                cover = list.firstNotNullOfOrNull { it.cover },
+                tracks = sorted.size,
+                youtube = rep.kind == "youtube",
+            )
+            KeptAlbum(alb, sorted)
+        }
+    }
+
+    fun songsForAlbum(a: Album): List<Song> {
+        val all = _songs.value
+        val byId = if (a.id.isNotBlank() && !a.id.startsWith("offline:")) {
+            all.filter { it.albumId == a.id }
+        } else emptyList()
+        val matched = if (byId.isNotEmpty()) byId else {
+            val targetTitle = a.title.trim().lowercase()
+            val targetArtist = a.artist.trim().lowercase()
+            all.filter {
+                it.album.trim().lowercase() == targetTitle &&
+                    (targetArtist.isBlank() || it.artist.trim().lowercase() == targetArtist)
+            }
+        }
+        return matched.sortedWith(compareBy<Song>({ if (it.track > 0) it.track else Int.MAX_VALUE }, { it.title.lowercase() }))
+    }
+
+    fun recordPlaylist(kind: String, id: String, name: String, songs: List<Song>) {
+        if (id.isBlank() || name.isBlank() || songs.isEmpty()) return
+        val ids = songs.filter(::keepable).map { it.id }.distinct()
+        if (ids.isEmpty()) return
+        val k = "$kind:$id"
+        guard.run {
+            savedPlaylists[k] = KeptPlaylist(kind, id, name, ids)
+            savePlaylistsLocked()
+            _playlists.value = savedPlaylists.values.toList()
+        }
+    }
+
+    fun songsForPlaylist(kind: String, id: String): List<Song> {
+        val pl = guard.run { savedPlaylists["$kind:$id"] } ?: return emptyList()
+        val keptById = guard.run { keptEntries.mapValues { it.value.song } }
+        return pl.songIds.mapNotNull { idItem ->
+            keptById[idItem] ?: Tube.aliasesOf(idItem).firstNotNullOfOrNull { keptById[it] }
+        }
+    }
+
+    private fun loadPlaylistsLocked() {
+        savedPlaylists.clear()
+        runCatching {
+            val arr = JSONArray(playlistsFile.readText())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val kind = o.optString("kind")
+                val id = o.optString("id")
+                val name = o.optString("name")
+                val idsArr = o.optJSONArray("songIds") ?: JSONArray()
+                val ids = (0 until idsArr.length()).mapNotNull { idsArr.optString(it).takeIf(String::isNotBlank) }
+                if (kind.isNotBlank() && id.isNotBlank() && name.isNotBlank() && ids.isNotEmpty()) {
+                    savedPlaylists["$kind:$id"] = KeptPlaylist(kind, id, name, ids)
+                }
+            }
+        }
+        _playlists.value = savedPlaylists.values.toList()
+    }
+
+    private fun savePlaylistsLocked() {
+        runCatching {
+            dir.mkdirs()
+            val arr = JSONArray()
+            savedPlaylists.values.forEach { pl ->
+                arr.put(
+                    JSONObject()
+                        .put("kind", pl.kind)
+                        .put("id", pl.id)
+                        .put("name", pl.name)
+                        .put("songIds", JSONArray(pl.songIds)),
+                )
+            }
+            Keep.write(playlistsFile, arr.toString())
+        }
+    }
+
+    /** Reads all valid offline tracks and total disk usage, migrating legacy hidden files to `Documents/Downloads/`. */
     fun start() {
+        guard.run { loadPlaylistsLocked() }
         refresh()
     }
 
     fun refresh() {
+        downloadsDir.mkdirs()
         val list = dir.listFiles()?.toList().orEmpty()
         val found = HashMap<String, Entry>()
         for (f in list) {
             val name = f.getName()
-            if (!f.isFile() || !name.endsWith(".json")) continue
+            if (!f.isFile() || !name.endsWith(".json") || name == "playlists.json") continue
             val key = name.removeSuffix(".json")
             val parsed = runCatching {
                 val o = JSONObject(f.readText())
                 val s = songFromJson(o)
-                val audio = audioFileByKey(key) ?: return@runCatching null
+                var audio = resolveAudioFromJson(o, key)
+                // Migrate legacy hidden files inside Application Support/ink/offline/ into Documents/Downloads/
+                if (audio != null && !o.has("relPath")) {
+                    val ext = audio.getName().substringAfterLast('.', "m4a")
+                    val target = File("${targetBaseFile(s, key).getPath()}.$ext")
+                    if (audio.moveOver(target)) {
+                        audio = target
+                        relativeDocPath(target)?.let { rel ->
+                            o.put("relPath", rel)
+                            Keep.write(f, o.toString())
+                        }
+                    }
+                }
+                if (audio == null || !audio.isFile() || audio.length() <= 4_096L) {
+                    // File was deleted externally (e.g. from Apple Files app): clean up stale metadata
+                    f.delete()
+                    return@runCatching null
+                }
                 Entry(s, audio, audio.length(), o.optLong("keptAt", audio.lastModified()))
             }.getOrNull()
             if (parsed != null) found[parsed.song.id] = parsed
@@ -197,7 +364,7 @@ object Offline {
         if (guard.run { isKeptLocked(s) }) return
 
         val key = keyFor(s.id)
-        val basePath = File(dir, key).getPath()
+        val basePath = targetBaseFile(s, key).getPath()
         var downloadedPath: String? = null
 
         when (s.kind) {
@@ -248,6 +415,7 @@ object Offline {
             .put("ext", downloadedPath.substringAfterLast('.'))
             .put("bytes", audioFile.length())
             .put("keptAt", nowMs())
+        relativeDocPath(audioFile)?.let { metaJson.put("relPath", it) }
         Keep.write(File(dir, "$key.json"), metaJson.toString())
 
         // Save square cover art locally so kept songs display artwork and lock screen art offline
@@ -292,9 +460,18 @@ object Offline {
             expanded += id
             expanded += Tube.aliasesOf(id)
         }
-        guard.run {
-            expanded.forEach { id ->
+        val filesToDelete = guard.run {
+            expanded.mapNotNull { id ->
                 jobs.remove(id)?.cancel()
+                keptEntries[id]?.file
+            }
+        }
+        val downloadsPath = downloadsDir.getPath().trimEnd('/')
+        for (f in filesToDelete) {
+            f.delete()
+            val parent = f.getParentFile()
+            if (parent != null && parent.getPath().trimEnd('/') != downloadsPath && parent.listFiles()?.isEmpty() == true) {
+                parent.delete()
             }
         }
         for (id in expanded) {
@@ -313,6 +490,11 @@ object Offline {
     fun removeAll() {
         val allIds = guard.run { keptEntries.keys.toSet() + jobs.keys.toSet() }
         remove(allIds)
+        guard.run {
+            savedPlaylists.clear()
+            savePlaylistsLocked()
+            _playlists.value = emptyList()
+        }
     }
 
     private fun pruneUnusedCovers() {

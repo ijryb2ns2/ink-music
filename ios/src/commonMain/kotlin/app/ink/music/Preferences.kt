@@ -204,8 +204,8 @@ object Blocked {
  * and menu, or restrict to your own server & library only.
  */
 object PlaceFilter {
-    val ALL = listOf("listen", "ink", "albums", "radio", "podcasts", "lists")
-    private val YOURS = setOf("listen", "albums", "lists")
+    val ALL = listOf("listen", "ink", "albums", "radio", "podcasts", "lists", "download")
+    private val YOURS = setOf("listen", "albums", "lists", "download")
     private val ONLINE = setOf("ink", "radio", "podcasts")
 
     private val _justYours = MutableStateFlow(Store.get("music.justYours") == "on")

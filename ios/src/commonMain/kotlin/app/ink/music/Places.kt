@@ -92,7 +92,7 @@ object Pages {
 }
 
 /** The places, as the phone's (its albums are your server's records); find and settings open over them, as there. */
-val PLACES = listOf("listen", "ink", "albums", "radio", "podcasts", "lists")
+val PLACES = listOf("listen", "ink", "albums", "radio", "podcasts", "lists", "download")
 
 /** How far down a place's own words start: under the bar with the place's word. */
 private val HEAD = 64.dp
@@ -130,6 +130,7 @@ fun Places() {
                     "podcasts" -> PodcastsPlace(HEAD, foot)
                     "radio" -> RadioPlace(HEAD, foot)
                     "lists" -> ListsPlace(HEAD, foot)
+                    "download" -> DownloadPlace(HEAD, foot)
                 }
             }
         }

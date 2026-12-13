@@ -20,6 +20,7 @@ class InnerTube(
         val videoId: String, val title: String, val artists: List<String>,
         val album: String?, val albumId: String?, val seconds: Int, val art: String?,
         val isVideo: Boolean = false, val isExplicit: Boolean = false, val rawVideoId: String? = null,
+        val isUgc: Boolean = false,
     )
 
     /** A record, playlist or artist as a tile or a row: its browse id ("MPREb_", "VL", "UC"). */
@@ -196,16 +197,35 @@ class InnerTube(
             }
         }
         val res = post("next", body)
-        val tracks = all(res, "playlistPanelVideoRenderer").mapNotNull { r ->
+        fun parsePanelTracks(root: JSONObject): List<Track> = all(root, "playlistPanelVideoRenderer").mapNotNull { r ->
             val id = r.optString("videoId").ifEmpty { return@mapNotNull null }
             val by = runs(r.optJSONObject("longBylineText"))
             val artists = by.filter { kind(pageType(browse(it))) == Kind.ARTIST }.map { it.optString("text") }
                 .ifEmpty { listOfNotNull(by.firstOrNull()?.optString("text")?.trim()?.takeIf { it.isNotEmpty() }) }
             val album = by.firstOrNull { kind(pageType(browse(it))) == Kind.RECORD }
+            val thumb = biggestObj(r.optJSONObject("thumbnail"))
+            val rawUrl = thumb?.optString("url").orEmpty()
+            val w = thumb?.optInt("width") ?: 0
+            val h = thumb?.optInt("height") ?: 0
+            val mvType = all(r, "watchEndpointMusicConfig").firstOrNull()?.optString("musicVideoType").orEmpty()
+            val isUgc = mvType == "MUSIC_VIDEO_TYPE_UGC"
+            val isVid = "i.ytimg.com" in rawUrl || (w > 0 && h > 0 && w > h * 1.15) || (mvType.isNotEmpty() && mvType != "MUSIC_VIDEO_TYPE_ATV")
             Track(id, text(r.optJSONObject("title")), artists, album?.optString("text"), browse(album)?.optString("browseId"),
                 text(r.optJSONObject("lengthText")).let { if (TIME.matches(it)) seconds(it) else 0 }, art(r.optJSONObject("thumbnail")),
-                isExplicit = explicitBadge(r))
-        }.distinctBy { it.videoId }.take(max)
+                isVideo = isVid, isExplicit = explicitBadge(r), isUgc = isUgc)
+        }
+        val collected = ArrayList(parsePanelTracks(res))
+        if (collected.size < max) {
+            val panelCont = (all(res, "nextRadioContinuationData") + all(res, "nextContinuationData"))
+                .firstNotNullOfOrNull { it.optString("continuation").takeIf(String::isNotEmpty) }
+            if (panelCont != null) {
+                runCatching {
+                    val more = post("next", JSONObject().put("continuation", panelCont).put("isAudioOnly", audioOnly))
+                    collected += parsePanelTracks(more)
+                }
+            }
+        }
+        val tracks = collected.distinctBy { it.videoId }.take(max)
         val chips = all(res, "chipCloudChipRenderer").mapNotNull { c ->
             val label = text(c.optJSONObject("text")).ifEmpty { return@mapNotNull null }
             val watch = c.optJSONObject("navigationEndpoint")?.optJSONObject("watchEndpoint")
@@ -688,9 +708,10 @@ class InnerTube(
             val w = thumb?.optInt("width") ?: 0
             val h = thumb?.optInt("height") ?: 0
             val mvType = all(r, "watchEndpointMusicConfig").firstOrNull()?.optString("musicVideoType").orEmpty()
+            val isUgc = mvType == "MUSIC_VIDEO_TYPE_UGC"
             val isVid = "i.ytimg.com" in rawUrl || (w > 0 && h > 0 && w > h * 1.15) || (mvType.isNotEmpty() && mvType != "MUSIC_VIDEO_TYPE_ATV")
             val artUrl = rawUrl.takeIf { it.isNotEmpty() }?.replace(Regex("=w\\d+-h\\d+"), "=w600-h600")
-            return Track(videoId, title, artists, album, albumId, length, artUrl, isVideo = isVid, isExplicit = explicitBadge(r))
+            return Track(videoId, title, artists, album, albumId, length, artUrl, isVideo = isVid, isExplicit = explicitBadge(r), isUgc = isUgc)
         }
 
         /** A tile: a record, playlist or artist; a mix that only plays (no page), as its playlist. */

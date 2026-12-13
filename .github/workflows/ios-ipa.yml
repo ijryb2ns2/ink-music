@@ -28,7 +28,7 @@ on:
     - cron: '30 8 * * *'   # 16:30 Taipei / 04:30 US east coast -- the deepest quiet hours, a second ticket
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ios-ipa-${{ github.ref }}
@@ -103,6 +103,19 @@ jobs:
           path: ios/app/*.ipa
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ios-$(date -u +%Y%m%d)-${GITHUB_SHA:0:7}"
+          IPA=$(ls ios/app/*.ipa | head -n 1)
+          gh release create "$TAG" "$IPA" \
+            --target "${{ github.ref_name }}" \
+            --title "ink music iOS (${GITHUB_SHA:0:7})" \
+            --notes "Unsigned iOS build from \`${{ github.ref_name }}\` (\`${GITHUB_SHA:0:7}\`). Install with Sideloadly, AltStore, or SideStore." \
+            --latest
 
       - name: Say what was built
         run: |

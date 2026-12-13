@@ -128,6 +128,9 @@ object Automix {
     private val _v1 = MutableStateFlow(Store.get("transitions.v1") == "1")
     val v1: StateFlow<Boolean> = _v1
 
+    private val _beatMonitor = MutableStateFlow(Store.get("transitions.beatMonitor") != "0")
+    val beatMonitor: StateFlow<Boolean> = _beatMonitor
+
     private val _mixing = MutableStateFlow<Mixing?>(null)
     val mixing: StateFlow<Mixing?> = _mixing
 
@@ -179,6 +182,11 @@ object Automix {
     fun setV1(on: Boolean) {
         _v1.value = on
         Store.set("transitions.v1", if (on) "1" else "0")
+    }
+
+    fun setBeatMonitor(on: Boolean) {
+        _beatMonitor.value = on
+        Store.set("transitions.beatMonitor", if (on) "1" else "0")
     }
 
     /** Automix v1 gains (desktop Crossfade.gainsV1). */

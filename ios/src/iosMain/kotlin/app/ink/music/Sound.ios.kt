@@ -277,6 +277,44 @@ actual object Sound {
         }
     }
 
+    actual fun setAvoidCoversAndAi(on: Boolean) {
+        if (SoundPrefs.avoidCoversAndAi.value == on) return
+        SoundPrefs.setAvoidCoversAndAi(on)
+        if (!on || queue.isEmpty()) return
+        val kept = queue.take(index + 1)
+        val upcoming = queue.drop(index + 1)
+        val filtered = upcoming.filter { !Tube.isCoverOrAiSong(it) }
+        val pruned = filtered.size != upcoming.size
+        if (pruned) {
+            queue = kept + filtered
+            ordered = ordered?.let { o ->
+                val keptIds = kept.mapTo(HashSet()) { it.id }
+                o.filter { it.id in keptIds || !Tube.isCoverOrAiSong(it) }
+            }
+            if (fadeJob == null && preloadedId != null && preloadedId != queue.getOrNull(nextIndex())?.id) {
+                outgoing.pause()
+                outgoing.replaceCurrentItemWithPlayerItem(null)
+                preloadedId = null
+                preloadedUrl = null
+                preloadedStartMs = 0L
+            }
+            invalidatePlan()
+            ahead()
+            checkMix()
+            tell()
+        }
+        val activeMood = _queueMood.value
+        if (activeMood != null && (pruned || filtered.size < 8)) {
+            setQueueMood(activeMood)
+        } else if (_radio.value && queue.size - index <= 5) {
+            topUp()
+        }
+    }
+
+    actual fun toggleAvoidCoversAndAi() {
+        setAvoidCoversAndAi(!SoundPrefs.avoidCoversAndAi.value)
+    }
+
     private fun topUp() {
         if (!_radio.value || toppingUp || queue.isEmpty() || queue.size - index > 5 || PlaceFilter.justYours.value) return
         val seed = queue.last().takeIf { it.kind != "station" && it.kind != "episode" } ?: return
@@ -290,6 +328,7 @@ actual object Sound {
             }
             toppingUp = false
             if (!_radio.value || queue.isEmpty()) return@launch
+            val avoidCoverAi = SoundPrefs.avoidCoversAndAi.value
             val have = queue.mapTo(HashSet()) { it.id }
             val haveKeys = queue.mapTo(HashSet()) {
                 Search.fold(it.title) + "|" + Search.fold(it.artist.substringBefore(","))
@@ -298,6 +337,7 @@ actual object Sound {
                 it.id !in have &&
                     (Search.fold(it.title) + "|" + Search.fold(it.artist.substringBefore(","))) !in haveKeys &&
                     !Blocked.isBlocked(it) &&
+                    (!avoidCoverAi || !Tube.isCoverOrAiSong(it)) &&
                     Tube.matchesScript(seed, it)
             }
             if (fresh.isNotEmpty()) { queue = queue + fresh; ordered = ordered?.let { it + fresh }; invalidatePlan(); tell(); ahead() }

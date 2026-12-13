@@ -99,11 +99,15 @@ object SoundPrefs {
     private val _preferAlbumVersion = MutableStateFlow(Store.get("youtube.albumVersion") != "off")
     val preferAlbumVersion: StateFlow<Boolean> = _preferAlbumVersion
 
+    private val _avoidCoversAndAi = MutableStateFlow(Store.get("youtube.avoidCoversAi") != "off")
+    val avoidCoversAndAi: StateFlow<Boolean> = _avoidCoversAndAi
+
     fun setQuality(q: Int) { val v = q.coerceIn(0, 2); _quality.value = v; Store.set("sound.quality", v.toString()) }
     fun setSoftPause(on: Boolean) { _softPause.value = on; Store.set("sound.softPause", if (on) "on" else "off") }
     fun setTellYoutube(on: Boolean) { _tellYoutube.value = on; Store.set("youtube.tell", if (on) "on" else "off") }
     fun setSongsOnly(on: Boolean) { _songsOnly.value = on; Store.set("youtube.songsOnly", if (on) "on" else "off") }
     fun setPreferAlbumVersion(on: Boolean) { _preferAlbumVersion.value = on; Store.set("youtube.albumVersion", if (on) "on" else "off") }
+    fun setAvoidCoversAndAi(on: Boolean) { _avoidCoversAndAi.value = on; Store.set("youtube.avoidCoversAi", if (on) "on" else "off") }
 }
 
 /**

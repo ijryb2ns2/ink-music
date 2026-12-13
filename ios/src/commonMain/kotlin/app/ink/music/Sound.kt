@@ -30,6 +30,8 @@ expect object Sound {
     val moodLoading: StateFlow<Boolean>
     val moodStatus: StateFlow<MoodStatus?>
     fun setQueueMood(mood: Tube.UpMood)
+    fun setAvoidCoversAndAi(on: Boolean)
+    fun toggleAvoidCoversAndAi()
     fun play(songs: List<Song>, index: Int)
     fun toggle()
     fun next()

@@ -60,6 +60,7 @@ fun QueuePage(onClose: () -> Unit) {
     val queue by Sound.songs.collectAsState()
     val now by Sound.now.collectAsState()
     val radio by Sound.radio.collectAsState()
+    val avoidCoverAi by SoundPrefs.avoidCoversAndAi.collectAsState()
     val playing = now?.index ?: -1
     val haptic = LocalHapticFeedback.current
     val rowPx = with(LocalDensity.current) { ROW.toPx() }
@@ -91,13 +92,23 @@ fun QueuePage(onClose: () -> Unit) {
                     if (queue.isEmpty()) "nothing queued" else "${queue.size} songs   hold one to move it",
                     style = pixel(12.sp, Ink.mid),
                 )
-                // radio: lit, the queue's end brings more like these
-                Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Word("radio", pixel(13.sp, if (radio) Ink.ink else Ink.dim), touch = 8.dp) { Sound.radio(!radio) }
-                    BasicText(if (radio) "  then more like these" else "  stops at the end", style = pixel(12.sp, Ink.mid))
-                }
             }
             Pixel(CLOSE, "close", Ink.mid, onClick = onClose)
+        }
+        // radio + version filter: lit, the queue's end brings more like these (avoiding covers & AI songs when lit)
+        Fit(least = 10f / 12) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Word("radio", pixel(13.sp, if (radio) Ink.ink else Ink.dim), touch = 8.dp) { Sound.radio(!radio) }
+                BasicText(if (radio) "  then more like these" else "  stops at the end", style = pixel(12.sp, Ink.mid), modifier = Modifier.weight(1f))
+                Word(
+                    if (avoidCoverAi) "no covers/ai: on" else "no covers/ai: off",
+                    pixel(12.sp, if (avoidCoverAi) Ink.ink else Ink.dim),
+                    touch = 8.dp,
+                ) { Sound.toggleAvoidCoversAndAi() }
+            }
         }
         MoodBar(now?.song, Modifier.fillMaxWidth().padding(start = 14.dp, end = 20.dp, top = 8.dp))
         Spacer(Modifier.height(10.dp))

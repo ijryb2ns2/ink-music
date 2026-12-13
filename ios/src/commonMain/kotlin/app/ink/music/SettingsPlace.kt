@@ -165,7 +165,9 @@ private fun SettingsIndex(opened: Long) {
     val transMode by Lyrics.transMode.collectAsState()
     val quality by SoundPrefs.quality.collectAsState()
     val softPause by SoundPrefs.softPause.collectAsState()
+    val avoidCoverAi by SoundPrefs.avoidCoversAndAi.collectAsState()
     val mixMode by Automix.mode.collectAsState()
+    val mixBeatMonitor by Automix.beatMonitor.collectAsState()
     val radio by Sound.radio.collectAsState()
     val lyrics by Lyrics.on.collectAsState()
     val privateOn by ListeningPrefs.privateOn.collectAsState()
@@ -200,6 +202,7 @@ private fun SettingsIndex(opened: Long) {
             coverLook?.let { "cover ${it.word}" },
             if (movingOn && canvasOn) "canvas" else if (movingOn) "moving art" else "still covers",
             if (lockScreenArt) "lock screen" else null,
+            if (!mixBeatMonitor) "beat/key hidden" else null,
             if (transMode != Lyrics.TRANS_OFF) "trans ($transMode)" else null,
             if (lessMotion) "moving less" else null,
         ).joinToString(" · "),
@@ -213,6 +216,7 @@ private fun SettingsIndex(opened: Long) {
             if (softPause) "soft pause" else null,
             mixMode.takeIf { it != Automix.OFF },
             if (radio) "radio" else null,
+            if (avoidCoverAi) "no covers/ai" else null,
         ).joinToString(" · "),
         "sound",
         3,
@@ -413,6 +417,7 @@ private fun LookPart(opened: Long) {
     val artistDither by Moving.artistDither.collectAsState()
     val lockScreenArt by Moving.lockScreen.collectAsState()
     val motionChoice by Moves.chosen.collectAsState()
+    val beatMonitor by Automix.beatMonitor.collectAsState()
     val scope = rememberCoroutineScope()
     val rowOpen = rememberOpened("BEHIND THE PLAYER")
 
@@ -460,6 +465,14 @@ private fun LookPart(opened: Long) {
         }
         SettingRow("FULL SCREEN", if (fullScreen) "on" else "off", rowOpen, "the player edge-to-edge over status and home indicator space") {
             Pick(listOf("on" to fullScreen, "off" to !fullScreen)) { PlayerLook.setFullScreen(it == 0) }
+        }
+        SettingRow(
+            "AUTOMIX BEAT & KEY",
+            if (beatMonitor) "shown" else "hidden",
+            rowOpen,
+            "live bpm, 4-beat squares and camelot key monitor above the player scrubber when automix is on",
+        ) {
+            Pick(listOf("shown" to beatMonitor, "hidden" to !beatMonitor)) { Automix.setBeatMonitor(it == 0) }
         }
         SettingRow("LYRICS SIZE", lyricsSize, rowOpen, "how big the sung lines are on the player") {
             Pick(PlayerLook.SIZES.map { it to (it == lyricsSize) }) { PlayerLook.setLyricsSize(PlayerLook.SIZES[it]) }
@@ -575,11 +588,13 @@ private fun LookPart(opened: Long) {
 private fun SoundPart(opened: Long) {
     val quality by SoundPrefs.quality.collectAsState()
     val softPause by SoundPrefs.softPause.collectAsState()
+    val avoidCoverAi by SoundPrefs.avoidCoversAndAi.collectAsState()
     val radio by Sound.radio.collectAsState()
     val mixMode by Automix.mode.collectAsState()
     val mixRecords by Automix.records.collectAsState()
     val mixLength by Automix.lengthSec.collectAsState()
     val mixV1 by Automix.v1.collectAsState()
+    val mixBeatMonitor by Automix.beatMonitor.collectAsState()
     val mixHistory by Automix.history.collectAsState()
     val rowOpen = rememberOpened("TRANSITIONS")
 
@@ -626,6 +641,14 @@ private fun SoundPart(opened: Long) {
                         style = pixel(12.sp, Ink.mid),
                         modifier = Modifier.padding(top = 6.dp),
                     )
+                    PickLabel("beat & key display")
+                    Pick(listOf("shown" to mixBeatMonitor, "hidden" to !mixBeatMonitor)) { Automix.setBeatMonitor(it == 0) }
+                    BasicText(
+                        if (mixBeatMonitor) "live 4-beat squares, bpm and camelot key above the scrubber"
+                        else "hides the live bpm, beat squares and key monitor above the scrubber",
+                        style = pixel(12.sp, Ink.mid),
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
                 }
 
                 val lastSaid = mixHistory.lastOrNull()
@@ -642,8 +665,15 @@ private fun SoundPart(opened: Long) {
             }
         }
 
-        SettingRow("RADIO", if (radio) "on" else "off", rowOpen, "when the queue runs out, more like it: youtube music's radio from the last song") {
+        SettingRow(
+            "RADIO",
+            listOfNotNull(if (radio) "on" else "off", if (avoidCoverAi) "no covers/ai" else null).joinToString(" · "),
+            rowOpen,
+            "when the queue runs out, more like it: youtube music's radio from the last song",
+        ) {
             Pick(listOf("on" to radio, "off" to !radio)) { Sound.radio(it == 0) }
+            PickLabel("up next versions (avoid cover & ai songs)")
+            Pick(listOf("avoid covers & ai" to avoidCoverAi, "allow all" to !avoidCoverAi)) { Sound.setAvoidCoversAndAi(it == 0) }
         }
         RowsEnd()
     }

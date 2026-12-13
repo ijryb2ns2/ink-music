@@ -851,7 +851,8 @@ object Tube {
             ) {
                 if (seenArtistFold.add(afold)) simNames += dt.artist
                 if (resolvedDeezer < 3) {
-                    val hit = api.searchSongs("${dt.artist} ${dt.title}", 1).firstOrNull()
+                    val hits = api.searchSongs("${dt.artist} ${dt.title}", 3)
+                    val hit = hits.firstOrNull { !isCoverOrAiTrack(it) } ?: hits.firstOrNull()
                     if (hit != null && matchesScript(seed, song(hit))) {
                         collected += hit
                         resolvedDeezer++
@@ -976,6 +977,87 @@ object Tube {
             UpMood.ALL -> true
         }
     }
+
+    private val coverBracketRe = Regex(
+        """[\[(【「][^)\]}】」]*\b(?:cover|covers|covered|a\.?i\.?\s*cover|a\.?i\.?\s*ver(?:sion)?|a\.?i\.?|karaoke|tribute|soundalike|utau|rvc|suno|udio)\b[^)\]}】」]*[\])】」]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val cjkCoverBracketRe = Regex(
+        """[\[(【「][^)\]}】」]*(?:翻唱|翻奏|重唱|彈唱|翻彈|歌ってみた|弾いてみた|カバー|カヴァー|커버|불러보았다|ai翻唱|ai版|ai生成|ai演唱)[^)\]}】」]*[\])】」]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val coverTitlePhraseRe = Regex(
+        """\b(?:acoustic|piano|guitar|vocal|drum|bass|violin|cello|sax|saxophone|ukulele|flute|harp|rock|metal|punk|pop|jazz|lofi|lo-fi|chill|synth|english|eng|japanese|jp|korean|kr|chinese|mandarin|cantonese|spanish|french|female|male|girl|boy|band|duo|duet|full|short|live|studio|official|acapella|a\s*capella|fingerstyle|orchestral|instrumental|karaoke|tribute|reggae|country|edm|house|r&b|metalcore|punk\s*rock|8-?bit|chiptune|lullaby|music\s*box)\s+covers?\b|\bcover(?:ed)?\s+(?:by|ver\.?|version)\b|\b(?:originally\s+(?:performed|sung)\s+by|made\s+famous\s+by|in\s+the\s+style\s+of|karaoke\s+version|tribute\s+to)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val coverSuffixRe = Regex(
+        """(?:[-–|•/])\s*(?:[^-–|]{0,36}\b)?covers?\s*(?:by\b.*|ver\.?.*|version.*)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val cjkCoverRe = Regex(
+        """翻唱|翻奏|彈唱|翻彈|歌ってみた|弾いてみた|カバー|カヴァー|커버|노래방|불러보았다|原唱\s*[:：]|原曲\s*[:：]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val aiTitlePhraseRe = Regex(
+        """\b(?:a\.?i\.?\s+(?:cover|covers|version|ver\.?|remix|generated|music|song|songs|vocal|vocals|voice|voices|singer|duet|mashup|edit|band|artist|slop|track|era)|(?:generated|made|created|sung|performed)\s+(?:by|with)\s+a\.?i\.?|100%\s*a\.?i\.?|(?:suno|udio)\s*(?:a\.?i\.?|v[2345](?:\.\d)?)|so-vits(?:-svc)?|diff-svc|rvc\s+a\.?i\.?|a\.?i\.?\s+rvc|voice\s*clone|deepfake)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val aiSuffixRe = Regex(
+        """(?:[-–|•/])\s*a\.?i\.?(?:\s+(?:cover|ver\.?|version|remix|generated|翻唱|版))?\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val cjkAiRe = Regex(
+        """(?<![a-z0-9])a\.?i\.?\s*[-–·]?\s*(?:翻唱|翻奏|版|生成|演唱|合唱|對唱|調教|音樂|歌手|創作|作曲|編曲|カバー|カヴァー|커버)|(?:翻唱|版|生成|演唱|歌手|カバー|커버)\s*a\.?i\.?(?![a-z0-9])|(?:^|[\s(\[【「])a\.?i\.?\s*[\u4e00-\u9fff]{2,5}(?=[\s)\]}】」\-–|]|$)|[\u4e00-\u9fff]{2,5}\s*a\.?i\.?(?=$|[\s)\]}】」\-–|])""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val coverArtistRe = Regex(
+        """\b(?:tribute\s+band|cover\s+band|karaoke|soundalike|lullaby\s+versions|rockabye\s+baby|kidz\s+bop|vitamin\s+string\s+quartet|8-?bit\s+universe|piano\s+tribute|acoustic\s+tribute)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val aiArtistRe = Regex(
+        """\b(?:a\.?i\.?\s+(?:covers?|music|songs?|radio|records|studio|beats|vocals?|voice|singer|band|slop|generated|project)|suno\s*a\.?i\.?|udio\s*a\.?i\.?)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val coverAlbumRe = Regex(
+        """\bcovers\b|\b(?:acoustic|piano|guitar|youtube|pop|rock|indie|anime|k-?pop|j-?pop|tiktok|ai|a\.i\.)\s+cover\b|\bcover\s+(?:sessions?|album|collection|vol\.?)\b|\b(?:tribute\s+to|karaoke)\b|翻唱|歌ってみた|カバー|カヴァー|커버""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun isCoverOrAi(title: String, artist: String, album: String = ""): Boolean {
+        val t = title.trim()
+        val a = artist.trim()
+        val al = album.trim()
+        if (t.isNotEmpty()) {
+            if (coverBracketRe.containsMatchIn(t) ||
+                cjkCoverBracketRe.containsMatchIn(t) ||
+                coverTitlePhraseRe.containsMatchIn(t) ||
+                coverSuffixRe.containsMatchIn(t) ||
+                cjkCoverRe.containsMatchIn(t) ||
+                aiTitlePhraseRe.containsMatchIn(t) ||
+                aiSuffixRe.containsMatchIn(t) ||
+                cjkAiRe.containsMatchIn(t)
+            ) return true
+        }
+        if (a.isNotEmpty()) {
+            if (coverArtistRe.containsMatchIn(a) ||
+                aiArtistRe.containsMatchIn(a) ||
+                cjkCoverRe.containsMatchIn(a) ||
+                cjkAiRe.containsMatchIn(a)
+            ) return true
+        }
+        if (al.isNotEmpty()) {
+            if (coverAlbumRe.containsMatchIn(al) ||
+                aiTitlePhraseRe.containsMatchIn(al) ||
+                cjkAiRe.containsMatchIn(al)
+            ) return true
+        }
+        return false
+    }
+
+    fun isCoverOrAiSong(s: Song): Boolean = isCoverOrAi(s.title, s.artist, s.album)
+
+    private fun isCoverOrAiTrack(t: InnerTube.Track): Boolean =
+        isCoverOrAi(t.title, t.artists.joinToString(", "), t.album.orEmpty())
 
     private fun isNoiseOrLoopTrack(mood: UpMood, title: String, seconds: Int): Boolean {
         if (seconds > 660) return true
@@ -1167,6 +1249,7 @@ object Tube {
         val vid = if (seed.kind == "youtube") seed.id
         else api.searchSongs("${seed.artist} ${seed.title}", 1).firstOrNull()?.videoId ?: return emptyList()
 
+        val avoidCoverAi = SoundPrefs.avoidCoversAndAi.value
         val fam = buildFamiliarityIndex()
         val base = api.queueWithChips("RDAMVM$vid", max, vid)
         if (base.chips.isNotEmpty()) guard.run { moodChipCache[vid] = base.chips }
@@ -1202,7 +1285,8 @@ object Tube {
         // Only count tracks that actually came from a mood-matched source when deciding whether to fetch more mood tracks
         val freshMoodChipCount = moodChipTracks.count { t ->
             val s = song(t)
-            s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) && fam.isFresh(s)
+            s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) &&
+                (!avoidCoverAi || (!isCoverOrAiTrack(t) && !isCoverOrAiSong(s))) && fam.isFresh(s)
         }
 
         val graphTracks = ArrayList<InnerTube.Track>()
@@ -1214,7 +1298,8 @@ object Tube {
         if (mood == UpMood.ALL) {
             val freshInitialCount = (discoverTracks + baseTracks).distinctBy { it.videoId }.count { t ->
                 val s = song(t)
-                s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) && fam.isFresh(s)
+                s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) &&
+                    (!avoidCoverAi || (!isCoverOrAiTrack(t) && !isCoverOrAiSong(s))) && fam.isFresh(s)
             }
             if (freshInitialCount < 18 && artistLead.isNotEmpty()) {
                 artistSnap = discoverSimilarArtistTracks(seed, artistLead)
@@ -1256,14 +1341,15 @@ object Tube {
             val dedupSearchHits = searchHits.distinctBy { it.videoId }
             for (h in dedupSearchHits) {
                 val hs = song(h)
-                if (h.videoId !in baseIds && moodVibeScore(mood, h, hs) >= 0) {
+                if (h.videoId !in baseIds && (!avoidCoverAi || (!isCoverOrAiTrack(h) && !isCoverOrAiSong(hs))) && moodVibeScore(mood, h, hs) >= 0) {
                     verifiedSearchIds += h.videoId
                 }
             }
 
             val radioSeed = officialMoodTracks.firstOrNull { t ->
                 val s = song(t)
-                t.videoId != vid && matchesScript(seed, s) && fam.isFresh(s) && moodVibeScore(mood, t, s) >= 0
+                t.videoId != vid && matchesScript(seed, s) && (!avoidCoverAi || (!isCoverOrAiTrack(t) && !isCoverOrAiSong(s))) &&
+                    fam.isFresh(s) && moodVibeScore(mood, t, s) >= 0
             }?.videoId ?: dedupSearchHits.firstOrNull { t ->
                 val s = song(t)
                 t.videoId != vid && t.videoId in verifiedSearchIds && matchesScript(seed, s) && fam.isFresh(s)
@@ -1295,7 +1381,9 @@ object Tube {
                 val moodPool = (moodChipTracks + extraMoodTracks).distinctBy { it.videoId }
                 val validMoodCount = moodPool.count { t ->
                     val s = song(t)
-                    s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) && !isNoiseOrLoopTrack(mood, t.title, t.seconds)
+                    s.id != seed.id && !Blocked.isBlocked(s) && matchesScript(seed, s) &&
+                        (!avoidCoverAi || (!isCoverOrAiTrack(t) && !isCoverOrAiSong(s))) &&
+                        !isNoiseOrLoopTrack(mood, t.title, t.seconds)
                 }
                 if (validMoodCount >= 10) moodPool
                 else (moodPool + graphTracks + baseTracks.take(10)).distinctBy { it.videoId }
@@ -1315,6 +1403,7 @@ object Tube {
                     !Blocked.isBlocked(s) &&
                     matchesScript(seed, s) &&
                     !Similar.namesake(s.title, s.artist, seed.title, seed.artist) &&
+                    (!avoidCoverAi || (!isCoverOrAiTrack(t) && !isCoverOrAiSong(s))) &&
                     !isNoiseOrLoopTrack(mood, t.title, t.seconds)
             }
             .distinctBy { (_, s) -> s.id }

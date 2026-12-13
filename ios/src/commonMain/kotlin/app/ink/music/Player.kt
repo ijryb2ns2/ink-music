@@ -908,16 +908,27 @@ private fun WidePlayer(
 @Composable
 private fun WideQueuePanel(queue: List<Song>, activeIndex: Int, radio: Boolean) {
     val list = rememberLazyListState()
+    val avoidCoverAi by SoundPrefs.avoidCoversAndAi.collectAsState()
     LaunchedEffect(activeIndex, queue.size) {
         if (activeIndex in queue.indices) list.animateScrollToItem(activeIndex)
     }
     Column(Modifier.fillMaxSize()) {
-        Word(
-            if (radio) "KEEP PLAYING SIMILAR" else "STOPS AT END",
-            pixel(12.sp, if (radio) Ink.ink else Ink.mid),
-            Modifier.padding(bottom = 6.dp),
-            touch = 4.dp,
-        ) { Sound.radio(!radio) }
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Word(
+                if (radio) "KEEP PLAYING SIMILAR" else "STOPS AT END",
+                pixel(12.sp, if (radio) Ink.ink else Ink.mid),
+                touch = 4.dp,
+            ) { Sound.radio(!radio) }
+            Word(
+                if (avoidCoverAi) "NO COVERS/AI: ON" else "NO COVERS/AI: OFF",
+                pixel(11.sp, if (avoidCoverAi) Ink.ink else OFF),
+                touch = 4.dp,
+            ) { Sound.toggleAvoidCoversAndAi() }
+        }
         MoodBar(queue.getOrNull(activeIndex), Modifier.fillMaxWidth().padding(bottom = 10.dp))
         LazyColumn(state = list, modifier = Modifier.fillMaxSize().feather(list), contentPadding = PaddingValues(bottom = 12.dp)) {
             itemsIndexed(queue) { i, s ->
@@ -1046,6 +1057,7 @@ private fun Scrubber(
     }
     val point by Automix.point.collectAsState()
     val mixMode by Automix.mode.collectAsState()
+    val showBeatMonitor by Automix.beatMonitor.collectAsState()
     val activeMix = mixing?.takeIf { it.intoId == n.song.id }
     val activeThrough = if (activeMix != null) mixThrough else null
     val oldCover = activeMix?.fromCover?.let { rememberCover(it, 300) }
@@ -1075,7 +1087,7 @@ private fun Scrubber(
             }
             .padding(top = reach),
     ) {
-        if (showMiddle && activeThrough == null && mixMode == Automix.AUTOMIX) {
+        if (showBeatMonitor && showMiddle && activeThrough == null && mixMode == Automix.AUTOMIX) {
             BeatCounter(n, Modifier.fillMaxWidth().padding(bottom = 8.dp))
         }
         Box(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
@@ -1958,15 +1970,28 @@ fun NowPanel(n: Now, onClose: () -> Unit, onOpenPlayer: () -> Unit) {
                     }
                 } else {
                     val list = rememberLazyListState()
+                    val avoidCoverAi by SoundPrefs.avoidCoversAndAi.collectAsState()
                     LaunchedEffect(n.index, queue.size) {
                         if (n.index in queue.indices) list.animateScrollToItem(n.index)
                     }
-                    Word(
-                        if (radio) "KEEP PLAYING SIMILAR" else "STOPS AT END",
-                        pixel(11.sp, if (radio) Ink.ink else Ink.mid),
-                        Modifier.padding(bottom = 4.dp),
-                        touch = 4.dp,
-                    ) { Sound.radio(!radio) }
+                    Fit(least = 10f / 12) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Word(
+                                if (radio) "KEEP PLAYING SIMILAR" else "STOPS AT END",
+                                pixel(11.sp, if (radio) Ink.ink else Ink.mid),
+                                touch = 4.dp,
+                            ) { Sound.radio(!radio) }
+                            Word(
+                                if (avoidCoverAi) "NO COVERS/AI: ON" else "NO COVERS/AI: OFF",
+                                pixel(11.sp, if (avoidCoverAi) Ink.ink else OFF),
+                                touch = 4.dp,
+                            ) { Sound.toggleAvoidCoversAndAi() }
+                        }
+                    }
                     MoodBar(n.song, Modifier.fillMaxWidth().padding(bottom = 6.dp))
                     LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth().feather(list)) {
                         itemsIndexed(queue) { i, s ->

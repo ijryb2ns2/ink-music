@@ -90,6 +90,17 @@ object AudioAnalysis {
         return null
     }
 
+    fun dropCached(songId: String) {
+        val key = keyFor(songId)
+        for (ext in EXTS) {
+            runCatching { File(cacheDir, "$key.$ext").delete() }
+        }
+        guard.run {
+            endsMap.remove(songId)
+            attempts.remove(songId)
+        }
+    }
+
     suspend fun prepare(
         s: Song,
         streamUrl: String,
@@ -128,6 +139,8 @@ object AudioAnalysis {
                 Automix.notifyEndsUpdated()
                 onReady()
             } else {
+                // Remove unreadable/corrupt file so AVPlayer doesn't attempt to play it offline
+                runCatching { File(path).delete() }
                 guard.run { attempts[s.id] = (attempts[s.id] ?: 0) + 1 }
             }
         } finally {

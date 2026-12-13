@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import platform.AVFAudio.AVAudioSession
 import platform.AVFAudio.AVAudioSessionCategoryPlayback
+import platform.AVFAudio.AVAudioSessionInterruptionNotification
+import platform.AVFAudio.AVAudioSessionMediaServicesWereResetNotification
 import platform.AVFAudio.setActive
 import platform.AVFoundation.AVAudioTimePitchAlgorithmSpectral
 import platform.AVFoundation.AVAudioTimePitchAlgorithmVarispeed
@@ -21,6 +23,7 @@ import platform.AVFoundation.AVPlayer
 import platform.AVFoundation.AVPlayerItem
 import platform.AVFoundation.AVPlayerItemDidPlayToEndTimeNotification
 import platform.AVFoundation.AVPlayerItemFailedToPlayToEndTimeNotification
+import platform.AVFoundation.AVPlayerItemPlaybackStalledNotification
 import platform.AVFoundation.AVPlayerItemStatusFailed
 import platform.AVFoundation.AVPlayerTimeControlStatusPlaying
 import platform.AVFoundation.AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate
@@ -43,6 +46,7 @@ import platform.CoreMedia.CMTimeGetSeconds
 import platform.CoreMedia.CMTimeMake
 import platform.CoreMedia.CMTimeMakeWithSeconds
 import platform.Foundation.NSNotificationCenter
+import platform.Foundation.NSNumber
 import platform.Foundation.NSOperationQueue
 import platform.Foundation.NSURL
 import platform.MediaPlayer.MPChangePlaybackPositionCommandEvent
@@ -95,6 +99,9 @@ actual object Sound {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val endObservers = arrayOfNulls<Any>(2)
     private val failObservers = arrayOfNulls<Any>(2)
+    private val stallObservers = arrayOfNulls<Any>(2)
+    private var userPaused = false
+    private val retriedSongs = HashSet<String>()
     private var watchJob: Job? = null
     private var fadeJob: Job? = null
     private var rideJob: Job? = null
@@ -212,11 +219,18 @@ actual object Sound {
      * Near the queue's end with radio on: more like it, YouTube's radio from the last song (found on YouTube if it's
      * your server's), the ones already queued left out. Not for stations or episodes.
      */
+    private fun ensureAudioSession() {
+        val session = AVAudioSession.sharedInstance()
+        session.setCategory(AVAudioSessionCategoryPlayback, null)
+        session.setActive(true, null)
+    }
+
     private fun applyPitchAlgorithm(item: AVPlayerItem, rate: Float = _speed.value) {
         item.audioTimePitchAlgorithm = if (kotlin.math.abs(rate - 1f) > 0.005f) AVAudioTimePitchAlgorithmVarispeed else AVAudioTimePitchAlgorithmSpectral
     }
 
     private fun playAtSpeed(p: AVPlayer = player, mult: Float = 1f) {
+        ensureAudioSession()
         p.play()
         val r = (_speed.value * mult).coerceIn(0.5f, 2.0f)
         if (kotlin.math.abs(r - 1f) > 0.005f) p.rate = r
@@ -392,6 +406,7 @@ actual object Sound {
     }
 
     private fun softPause() {
+        userPaused = true
         softJob?.cancel(); softJob = null
         if (muted || fadeJob != null || !SoundPrefs.softPause.value || player.rate <= 0f) {
             player.pause()
@@ -412,6 +427,7 @@ actual object Sound {
     }
 
     private fun softPlay() {
+        userPaused = false
         softJob?.cancel(); softJob = null
         resumed = nowMs()
         if (muted || fadeJob != null || !SoundPrefs.softPause.value) {
@@ -441,9 +457,30 @@ actual object Sound {
     private fun start() {
         if (started) return
         started = true
-        val session = AVAudioSession.sharedInstance()
-        session.setCategory(AVAudioSessionCategoryPlayback, null)
-        session.setActive(true, null)
+        ensureAudioSession()
+        val nc = NSNotificationCenter.defaultCenter
+        nc.addObserverForName(AVAudioSessionInterruptionNotification, null, NSOperationQueue.mainQueue) { note ->
+            val type = (note?.userInfo?.get("AVAudioSessionInterruptionTypeKey") as? NSNumber)?.intValue
+            if (type == 1) {
+                if (fadeJob != null) cancelFade()
+                player.pause()
+                tell()
+            } else if (type == 0) {
+                val opts = (note?.userInfo?.get("AVAudioSessionInterruptionOptionKey") as? NSNumber)?.intValue ?: 0
+                ensureAudioSession()
+                if ((opts and 1) != 0 && !userPaused && queue.isNotEmpty()) {
+                    playAtSpeed(player)
+                    tell()
+                }
+            }
+        }
+        nc.addObserverForName(AVAudioSessionMediaServicesWereResetNotification, null, NSOperationQueue.mainQueue) { _ ->
+            println("ink-sound: audio media services reset, recovering")
+            ensureAudioSession()
+            if (queue.isNotEmpty() && !userPaused) {
+                load()
+            }
+        }
         // let AVPlayer buffer enough audio before starting so weak networks do not advance silently and reset to 0:00
         Automix.registerEndsLookup { AudioAnalysis.endsOf(it) }
         players.forEachIndexed { slot, p ->
@@ -490,6 +527,7 @@ actual object Sound {
         _queueMood.value = null
         _moodLoading.value = false
         _moodStatus.value = null
+        retriedSongs.clear()
         cancelFade()
         queue = songs; this.index = index.coerceIn(0, songs.size - 1)
         shuffled = false; ordered = null
@@ -609,9 +647,33 @@ actual object Sound {
         start(s, url)
     }
 
+    private fun recoverFailedItem(s: Song, item: AVPlayerItem?) {
+        if (queue.getOrNull(index)?.id != s.id) return
+        if (item != null && player.currentItem !== item) return
+        if (fadeJob != null) cancelFade()
+        AudioAnalysis.dropCached(s.id)
+        if (s.kind == "youtube" && retriedSongs.add(s.id)) {
+            Tube.invalidateStream(s.id)
+            Automix.record("retrying ${s.title.lowercase()}")
+            load()
+            return
+        }
+        val nextIdx = nextIndex()
+        Automix.record("skipped ${s.title.lowercase()}")
+        if (nextIdx >= 0 && nextIdx != index) {
+            index = nextIdx
+            load()
+        } else {
+            player.pause()
+            player.volume = if (muted) 0f else 1f
+            tell()
+        }
+    }
+
     private fun attachEndObserver(slot: Int, item: AVPlayerItem, s: Song, itemUrl: NSURL? = null) {
         endObservers[slot]?.let { NSNotificationCenter.defaultCenter.removeObserver(it) }
         failObservers[slot]?.let { NSNotificationCenter.defaultCenter.removeObserver(it) }
+        stallObservers[slot]?.let { NSNotificationCenter.defaultCenter.removeObserver(it) }
         endObservers[slot] = NSNotificationCenter.defaultCenter.addObserverForName(AVPlayerItemDidPlayToEndTimeNotification, item, NSOperationQueue.mainQueue) { _ ->
             if (slot != active) {
                 players[slot].pause()
@@ -627,21 +689,43 @@ actual object Sound {
             }
         }
         failObservers[slot] = NSNotificationCenter.defaultCenter.addObserverForName(AVPlayerItemFailedToPlayToEndTimeNotification, item, NSOperationQueue.mainQueue) { _ ->
-            if (slot != active) return@addObserverForName
             val err = item.error?.localizedDescription ?: "stream failed"
             println("ink-sound ${s.id}: failed ($err)")
+            if (slot != active) {
+                if (players[slot].currentItem === item) {
+                    players[slot].pause()
+                    players[slot].replaceCurrentItemWithPlayerItem(null)
+                }
+                if (preloadedId == s.id) {
+                    preloadedId = null
+                    preloadedUrl = null
+                    preloadedStartMs = 0L
+                }
+                AudioAnalysis.dropCached(s.id)
+                if (s.kind == "youtube") Tube.invalidateStream(s.id)
+                return@addObserverForName
+            }
             if (s.kind == "station") {
                 val cur = itemUrl?.absoluteString ?: s.url.orEmpty()
                 if (cur.startsWith("http://")) {
                     val httpsUrl = NSURL.URLWithString("https://" + cur.removePrefix("http://"))
                     if (httpsUrl != null) { start(s, httpsUrl); return@addObserverForName }
                 }
+                tell()
+                return@addObserverForName
             }
-            tell()
+            recoverFailedItem(s, item)
+        }
+        stallObservers[slot] = NSNotificationCenter.defaultCenter.addObserverForName(AVPlayerItemPlaybackStalledNotification, item, NSOperationQueue.mainQueue) { _ ->
+            if (slot == active && !userPaused && player.currentItem === item && fadeJob == null) {
+                playAtSpeed(player)
+            }
         }
     }
 
     private fun start(s: Song, url: NSURL) {
+        userPaused = false
+        ensureAudioSession()
         softJob?.cancel(); softJob = null
         watchJob?.cancel(); watchJob = null
         rideJob?.cancel(); rideJob = null
@@ -652,7 +736,9 @@ actual object Sound {
         val item = AVPlayerItem(uRL = playUrl).apply {
             applyPitchAlgorithm(this)
         }
-        AudioFilterBridge.driver?.attach(item, active)
+        if (Automix.mode.value != Automix.OFF && s.kind != "station" && s.kind != "episode") {
+            AudioFilterBridge.driver?.attach(item, active)
+        }
         AudioFilterBridge.driver?.setCutoffs(active, 10f, 20000f)
         AudioFilterBridge.driver?.setMixEffects(active, 0f, 1f, 0f, 375f, 0f, 0f, false)
         attachEndObserver(active, item, s, url)
@@ -689,16 +775,27 @@ actual object Sound {
         watchJob?.cancel()
         if (item == null) { watchJob = null; return }
         watchJob = scope.launch {
-            repeat(80) {
+            repeat(100) {
                 delay(150)
                 if (queue.getOrNull(index)?.id != s.id || player.currentItem !== item) return@launch
                 if (item.status == AVPlayerItemStatusFailed) {
-                    if (s.kind == "station") println("ink-radio ${s.id}: item failed (${item.error?.localizedDescription})")
-                    tell()
+                    if (s.kind == "station") {
+                        println("ink-radio ${s.id}: item failed (${item.error?.localizedDescription})")
+                        tell()
+                    } else {
+                        recoverFailedItem(s, item)
+                    }
                     return@launch
                 }
                 tell()
                 if (player.timeControlStatus == AVPlayerTimeControlStatusPlaying || player.rate <= 0f) return@launch
+            }
+            if (s.kind != "station" && queue.getOrNull(index)?.id == s.id && player.currentItem === item &&
+                player.rate > 0f && player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate &&
+                position() <= 500L && fadeJob == null
+            ) {
+                println("ink-sound ${s.id}: buffered >15s without playback, recovering")
+                recoverFailedItem(s, item)
             }
         }
     }
@@ -839,7 +936,11 @@ actual object Sound {
                     val preloadPitchOn = plan.pitchShift != 0
                     AudioFilterBridge.driver?.setMixEffects(nextSlot, 0f, 1f, 0f, 375f, 0f, preloadPitch, preloadPitchOn)
                     val preloadLatMs = if (preloadPitchOn) (AudioFilterBridge.driver?.pitchLatencyMs(nextSlot)?.toLong() ?: 85L) else 0L
-                    val preloadSeekMs = plan.startMs + preloadLatMs
+                    val nextDur = nextSong.duration.takeIf { it > 0L }
+                        ?: (if (nextSong.kind == "youtube") Tube.streamDuration(nextSong.id) else null)
+                        ?: 0L
+                    val rawPreloadSeek = plan.startMs + preloadLatMs
+                    val preloadSeekMs = if (nextDur > 8_000L) rawPreloadSeek.coerceIn(0L, nextDur - 8_000L) else rawPreloadSeek.coerceAtLeast(0L)
                     attachEndObserver(nextSlot, item, nextSong)
                     incoming.pause()
                     incoming.rate = 1f
@@ -856,6 +957,16 @@ actual object Sound {
             }
         }
         if (pos < plan.cutMs - 90L || pos >= len - 150L) return
+        if (preloadedId == nextSong.id && players[1 - active].currentItem?.status == AVPlayerItemStatusFailed) {
+            println("ink-sound preloaded ${nextSong.id} failed, invalidating")
+            AudioAnalysis.dropCached(nextSong.id)
+            if (nextSong.kind == "youtube") Tube.invalidateStream(nextSong.id)
+            players[1 - active].pause()
+            players[1 - active].replaceCurrentItemWithPlayerItem(null)
+            preloadedId = null
+            preloadedUrl = null
+            preloadedStartMs = 0L
+        }
         if (preloadedId == nextSong.id && preloadedUrl != null) {
             crossfadeTo(s, nextIdx, nextSong, preloadedUrl!!, plan, alreadyLoaded = true)
             return
@@ -882,6 +993,8 @@ actual object Sound {
         plan: Automix.MixPoint,
         alreadyLoaded: Boolean,
     ) {
+        userPaused = false
+        ensureAudioSession()
         softJob?.cancel(); softJob = null
         rideJob?.cancel(); rideJob = null
         val outSlot = active
@@ -889,7 +1002,11 @@ actual object Sound {
         val incoming = players[nextSlot]
         val usePitch = plan.pitchShift != 0
         val pitchLatMs = if (usePitch) (AudioFilterBridge.driver?.pitchLatencyMs(nextSlot)?.toLong() ?: 85L) else 0L
-        val effectiveStartMs = plan.startMs + pitchLatMs
+        val nextDur = nextSong.duration.takeIf { it > 0L }
+            ?: (if (nextSong.kind == "youtube") Tube.streamDuration(nextSong.id) else null)
+            ?: 0L
+        val rawStartMs = plan.startMs + pitchLatMs
+        val effectiveStartMs = if (nextDur > 8_000L) rawStartMs.coerceIn(0L, nextDur - 8_000L) else rawStartMs.coerceAtLeast(0L)
         if (!alreadyLoaded) {
             val item = AVPlayerItem(uRL = nextUrl).apply {
                 applyPitchAlgorithm(this)
@@ -926,7 +1043,8 @@ actual object Sound {
                 if (plan.v1) 20000f else 4500f,
             )
             // Start outgoing at its natural tempo (zero sudden pitch snap) and match incoming to outgoing's BPM
-            players[outSlot].rate = _speed.value.coerceIn(0.5f, 2.0f)
+            val natOutRate = _speed.value.coerceIn(0.5f, 2.0f)
+            if (kotlin.math.abs(players[outSlot].rate - natOutRate) >= 0.004f) players[outSlot].rate = natOutRate
         } else if (plan.filter) {
             AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
             AudioFilterBridge.driver?.setCutoffs(nextSlot, 180f, 20000f)
@@ -955,11 +1073,8 @@ actual object Sound {
             pitchShift = plan.pitchShift,
         )
 
-        if (plan.matched && plan.speed != 1.0) {
-            playAtSpeed(incoming, mult = (1.0 / plan.speed).toFloat())
-        } else {
-            playAtSpeed(incoming)
-        }
+        val inStartMult = if (plan.matched && plan.speed != 1.0) (1.0 / plan.speed).toFloat() else 1f
+        playAtSpeed(incoming, mult = inStartMult)
 
         active = nextSlot
         index = nextIdx
@@ -982,29 +1097,51 @@ actual object Sound {
             var elapsed = 0L
             var waited = 0L
             var syncedOnce = false
+            var kickedPlay = false
             var last = nowMs()
             while (elapsed < fadeMs) {
                 delay(25)
                 val now = nowMs()
                 val dt = (now - last).coerceIn(0L, 200L)
                 last = now
-                val incomingPlaying = player.timeControlStatus == AVPlayerTimeControlStatusPlaying
-                if (elapsed == 0L && !incomingPlaying && player.rate > 0f && waited < 4_000L) {
-                    waited += dt
-                    if (!muted) {
-                        player.volume = 0f
-                        outgoing.volume = 1f
-                    }
-                    continue
+                val curItem = player.currentItem
+                if (curItem == null || curItem.status == AVPlayerItemStatusFailed) {
+                    println("ink-sound ${nextSong.id}: incoming failed during fade, recovering")
+                    recoverFailedItem(nextSong, curItem)
+                    return@launch
                 }
-                if (incomingPlaying || (waited >= 4_000L && player.rate > 0f)) {
+                if (userPaused) continue
+                val incomingPlaying = player.timeControlStatus == AVPlayerTimeControlStatusPlaying
+                if (elapsed == 0L && !incomingPlaying) {
+                    if (player.rate <= 0f && !kickedPlay) {
+                        kickedPlay = true
+                        playAtSpeed(player, mult = inStartMult)
+                    }
+                    waited += dt
+                    if (waited < 6_000L) {
+                        if (!muted) {
+                            player.volume = 0f
+                            outgoing.volume = 1f
+                        }
+                        continue
+                    }
+                    // Incoming failed to start producing audio within 6s — recover cleanly instead of fading into silence
+                    println("ink-sound ${nextSong.id}: incoming did not start playing within 6s, recovering")
+                    recoverFailedItem(nextSong, curItem)
+                    return@launch
+                }
+                if (incomingPlaying || player.rate > 0f) {
                     if (!syncedOnce) {
                         Automix.syncStart(elapsed)
                         syncedOnce = true
                     }
                     elapsed += dt
-                } else if (syncedOnce) {
-                    Automix.syncStart(elapsed)
+                } else {
+                    if (!kickedPlay) {
+                        kickedPlay = true
+                        playAtSpeed(player, mult = inStartMult)
+                    }
+                    elapsed += dt
                 }
                 val k = (elapsed.toDouble() / fadeMs).coerceIn(0.0, 1.0)
 
@@ -1015,8 +1152,8 @@ actual object Sound {
                     val curRatio = plan.speed.pow(glide)
                     val outRate = (speedAtStart * curRatio).toFloat().coerceIn(0.5f, 2.0f)
                     val inRate = (speedAtStart * (curRatio / plan.speed)).toFloat().coerceIn(0.5f, 2.0f)
-                    if (outgoing.rate > 0f) outgoing.rate = outRate
-                    player.rate = inRate
+                    if (outgoing.rate > 0f && kotlin.math.abs(outgoing.rate - outRate) >= 0.004f) outgoing.rate = outRate
+                    if (kotlin.math.abs(player.rate - inRate) >= 0.004f) player.rate = inRate
                 }
 
                 val (gNew0, gOld) = if (plan.v1) Automix.gainsV1(k, plan.hold, plan.matched)
@@ -1083,7 +1220,7 @@ actual object Sound {
                     }
                 }
             }
-            if (player.rate > 0f) playAtSpeed(player)
+            if (player.rate > 0f && !userPaused) playAtSpeed(player)
             outgoing.pause()
             outgoing.rate = 1f
             outgoing.replaceCurrentItemWithPlayerItem(null)
@@ -1117,7 +1254,7 @@ actual object Sound {
                     }
                     if (!muted && active == nextSlot) player.volume = 1f
                     if (usePitch && active == nextSlot) {
-                        AudioFilterBridge.driver?.setMixEffects(nextSlot, 0f, 1f, 0f, 375f, 0f, 0f, true)
+                        AudioFilterBridge.driver?.setMixEffects(nextSlot, 0f, 1f, 0f, 375f, 0f, 0f, false)
                     }
                     rideJob = null
                 }
@@ -1174,6 +1311,13 @@ actual object Sound {
                         if (targetIdx in q.indices && q[targetIdx].id == n.id) {
                             q[targetIdx] = resolved
                             queue = q
+                            if (targetIdx == nextIndex() && preloadedId == n.id) {
+                                outgoing.pause()
+                                outgoing.replaceCurrentItemWithPlayerItem(null)
+                                invalidatePlan()
+                            } else if (targetIdx == nextIndex()) {
+                                invalidatePlan()
+                            }
                         }
                     }
                 }
@@ -1250,6 +1394,7 @@ actual object Sound {
         if (player.timeControlStatus == AVPlayerTimeControlStatusPlaying && tickAt > 0) heardMs += (t - tickAt).coerceIn(0, 2_000)
         tickAt = t
         val s = heardOf ?: return
+        if (heardMs >= 5_000L) retriedSongs.remove(s.id)
         if (s.kind == "episode" && player.timeControlStatus == AVPlayerTimeControlStatusPlaying && t - placeAt > 10_000) { placeAt = t; val p = position(); Here.work.launch { Podcasts.setPlace(s.id, p) } }
     }
 

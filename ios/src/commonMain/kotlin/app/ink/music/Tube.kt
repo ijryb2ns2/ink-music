@@ -1532,6 +1532,11 @@ object Tube {
     fun cachedStream(id: String): String? =
         guard.run { found[id]?.takeIf { nowMs() - it.second < 4 * 3_600_000L }?.first }
 
+    /** Forget a cached stream link (e.g. when AVPlayer fails on an expired/broken URL). */
+    fun invalidateStream(id: String) {
+        guard.run { found.remove(id) }
+    }
+
     /** A song's stream link (blocking), kept a few hours (YouTube's links last six), deduplicated per song id. */
     fun stream(id: String): String? {
         cachedStream(id)?.let { return it }

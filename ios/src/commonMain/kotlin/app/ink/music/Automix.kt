@@ -331,12 +331,13 @@ object Automix {
                 }
             }
             val hold = ((en.fullAt - en.firstSound).toDouble() / fade).coerceIn(0.0, 0.7)
+            val safeStart = en.duration.takeIf { it > 0L }?.let { d -> en.firstSound.coerceIn(0L, (d - 8_000L).coerceAtLeast(0L)) } ?: en.firstSound
             return MixPoint(
                 songId = cur.id,
                 cutMs = cut,
                 duration = dur,
                 fadeMs = fade,
-                startMs = en.firstSound,
+                startMs = safeStart,
                 filter = m == AUTOMIX,
                 hold = hold,
                 v1 = v1On,
@@ -593,7 +594,9 @@ object Automix {
             }
         }
 
-        val entryMs = entryBar.toLong().coerceAtLeast(0L)
+        val entryMs = entryBar.toLong().coerceAtLeast(0L).let { em ->
+            next.duration.takeIf { it > 0L }?.let { d -> em.coerceAtMost((d - 10_000L).coerceAtLeast(0L)) } ?: em
+        }
         val hold = ((next.fullAt - entryBar).coerceAtLeast(0.0) / fade).coerceIn(0.0, 0.7)
         val speedStr = ((speed * 1000.0).roundToLong() / 1000.0).toString()
         val bpmA = ((a.bpm * 10.0).roundToLong() / 10.0)

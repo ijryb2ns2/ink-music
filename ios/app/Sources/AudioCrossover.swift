@@ -10,6 +10,10 @@ import InkMusic
 /// - 2.2 kHz peaking vocal-pocket presence EQ (avoids vocal-on-vocal masking)
 /// - Tempo-synced stereo dub Echo-Out ring buffer (zero real-time allocations)
 /// - Signalsmith Stretch (MIT) ±1 semitone harmonic key-lock pitch shifter
+///
+/// Each MTAudioProcessingTap owns an isolated TapProcessor instance (retained at tapInit and released at tapFinalize),
+/// while SlotControls holds only lock-guarded parameter targets + active generation IDs. This prevents cross-song
+/// data races, stale resets, and NaN/Inf propagation across consecutive AutoMix transitions.
 final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
     static let shared = SwiftAudioCrossover()
 
@@ -93,9 +97,17 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
 
         @inline(__always)
         func processSample(_ x: Float, ch: Int) -> Float {
+            if !x.isFinite {
+                reset()
+                return 0
+            }
             let y = b0 * x + z1[ch]
             z1[ch] = b1 * x - a1 * y + z2[ch]
             z2[ch] = b2 * x - a2 * y
+            if !y.isFinite || !z1[ch].isFinite || !z2[ch].isFinite {
+                reset()
+                return x
+            }
             return y
         }
     }
@@ -118,26 +130,31 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         }
 
         @inline(__always)
-        func processSample(_ dry: Float, ch: Int, dryGain: Float, wet: Float, delaySamples: Int, feedback: Float, advance: Bool) -> Float {
+        func processSample(_ dry: Float, ch: Int, dryGain: Float, wet: Float, delaySamples: Int, feedback: Float) -> Float {
+            let safeDry = dry.isFinite ? dry : 0
             let readIdx = (writeIdx - delaySamples) & StereoEchoState.mask
             let d = buffers[ch][readIdx]
-            // Gentle cross-channel warmth for stereo space
             let crossCh = ch < 2 ? 1 - ch : ch
             let dCross = buffers[crossCh][readIdx]
             let fbIn = (d * 0.82 + dCross * 0.18) * feedback
-            // Warm dub 1-pole low-pass inside feedback loop
-            lp[ch] += 0.24 * (fbIn - lp[ch])
-            let stored = max(-1.5, min(1.5, dry * dryGain + lp[ch]))
-            buffers[ch][writeIdx] = stored
-            if advance {
-                writeIdx = (writeIdx + 1) & StereoEchoState.mask
-            }
-            return dry * dryGain + lp[ch] * wet
+            let nextLp = lp[ch] + 0.24 * (fbIn - lp[ch])
+            lp[ch] = nextLp.isFinite ? max(-1.5, min(1.5, nextLp)) : 0
+            let stored = safeDry * dryGain + lp[ch]
+            buffers[ch][writeIdx] = stored.isFinite ? max(-1.5, min(1.5, stored)) : 0
+            let out = safeDry * dryGain + lp[ch] * wet
+            return out.isFinite ? out : safeDry
+        }
+
+        @inline(__always)
+        func advanceSample() {
+            writeIdx = (writeIdx + 1) & StereoEchoState.mask
         }
     }
 
-    private final class DeckFilterState {
+    /// Immortal per-deck parameter target holder (2 instances, slots 0 and 1).
+    private final class SlotControls {
         var lock = os_unfair_lock()
+        var generation: UInt64 = 0
         var targetHpHz: Float = 10
         var targetLpHz: Float = 20000
         var targetVocalCutDb: Float = 0
@@ -147,10 +164,29 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var targetEchoFeedback: Float = 0
         var targetPitchSemitones: Float = 0
         var targetPitchEngaged: Bool = false
+        var measuredSampleRate: Double = 44100
+        var measuredPitchLatencyMs: Double = 0
+    }
 
+    /// Isolated DSP processor owned 1:1 by a single MTAudioProcessingTap (created in attach, released in tapFinalize).
+    private final class TapProcessor {
+        unowned let controls: SlotControls
+        let generation: UInt64
+
+        var appliedHpHz: Float = -1
+        var appliedLpHz: Float = -1
+        var appliedVocalCutDb: Float = -999
         var lastHpHz: Float = 10
         var lastLpHz: Float = 20000
         var lastVocalCutDb: Float = 0
+        var lastDryGain: Float = 1
+        var lastEchoWet: Float = 0
+        var lastEchoDelayMs: Float = 375
+        var lastEchoFeedback: Float = 0
+        var lastPitchSemitones: Float = 0
+        var lastPitchEngaged: Bool = false
+        var wasPitchEngaged: Bool = false
+
         var sampleRate: Double = 44100
         var isFloat: Bool = true
         var isNonInterleaved: Bool = true
@@ -162,18 +198,22 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         let lp = BiquadState()
         let vocalBell = BiquadState()
         let echo = StereoEchoState()
+
+        init(controls: SlotControls, generation: UInt64) {
+            self.controls = controls
+            self.generation = generation
+        }
     }
 
-    // Immortal per-deck filter states so tap clientInfo pointers remain valid for the app lifetime
-    private let slots = [DeckFilterState(), DeckFilterState()]
+    private let slots = [SlotControls(), SlotControls()]
 
     func setCutoffs(slot: Int32, highPassHz: Float, lowPassHz: Float) {
         let idx = slot == 0 ? 0 : 1
-        let state = slots[idx]
-        os_unfair_lock_lock(&state.lock)
-        state.targetHpHz = highPassHz
-        state.targetLpHz = lowPassHz
-        os_unfair_lock_unlock(&state.lock)
+        let c = slots[idx]
+        os_unfair_lock_lock(&c.lock)
+        c.targetHpHz = highPassHz
+        c.targetLpHz = lowPassHz
+        os_unfair_lock_unlock(&c.lock)
     }
 
     func setMixEffects(
@@ -187,57 +227,59 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         pitchEngaged: Bool
     ) {
         let idx = slot == 0 ? 0 : 1
-        let state = slots[idx]
-        os_unfair_lock_lock(&state.lock)
-        state.targetVocalCutDb = vocalCutDb
-        state.targetDryGain = dryGain
-        state.targetEchoWet = echoWet
-        state.targetEchoDelayMs = echoDelayMs
-        state.targetEchoFeedback = echoFeedback
-        state.targetPitchSemitones = pitchSemitones
-        state.targetPitchEngaged = pitchEngaged
-        os_unfair_lock_unlock(&state.lock)
+        let c = slots[idx]
+        os_unfair_lock_lock(&c.lock)
+        c.targetVocalCutDb = vocalCutDb
+        c.targetDryGain = dryGain
+        c.targetEchoWet = echoWet
+        c.targetEchoDelayMs = echoDelayMs
+        c.targetEchoFeedback = echoFeedback
+        c.targetPitchSemitones = pitchSemitones
+        c.targetPitchEngaged = pitchEngaged
+        os_unfair_lock_unlock(&c.lock)
     }
 
     func pitchLatencyMs(slot: Int32) -> Double {
         let idx = slot == 0 ? 0 : 1
-        let state = slots[idx]
-        os_unfair_lock_lock(&state.lock)
-        let sr = state.sampleRate > 0 ? state.sampleRate : 44100.0
-        let lat = state.pitchNode?.latencyMs() ?? (4096.0 * 1000.0 / sr)
-        os_unfair_lock_unlock(&state.lock)
+        let c = slots[idx]
+        os_unfair_lock_lock(&c.lock)
+        let sr = c.measuredSampleRate > 0 ? c.measuredSampleRate : 44100.0
+        let lat = c.measuredPitchLatencyMs > 0 ? c.measuredPitchLatencyMs : (5120.0 * 1000.0 / sr)
+        os_unfair_lock_unlock(&c.lock)
         return lat
     }
 
     func attach(item: AVPlayerItem, slot: Int32) {
         let idx = slot == 0 ? 0 : 1
-        let state = slots[idx]
-        os_unfair_lock_lock(&state.lock)
-        state.targetHpHz = 10
-        state.targetLpHz = 20000
-        state.targetVocalCutDb = 0
-        state.targetDryGain = 1
-        state.targetEchoWet = 0
-        state.targetEchoDelayMs = 375
-        state.targetEchoFeedback = 0
-        state.targetPitchSemitones = 0
-        state.targetPitchEngaged = false
-        state.lastHpHz = -1
-        state.lastLpHz = -1
-        state.lastVocalCutDb = -999
-        state.hp.reset()
-        state.lp.reset()
-        state.vocalBell.reset()
-        state.echo.reset()
-        state.pitchNode?.reset()
-        os_unfair_lock_unlock(&state.lock)
+        let controls = slots[idx]
+        os_unfair_lock_lock(&controls.lock)
+        controls.generation &+= 1
+        let gen = controls.generation
+        controls.targetHpHz = 10
+        controls.targetLpHz = 20000
+        controls.targetVocalCutDb = 0
+        controls.targetDryGain = 1
+        controls.targetEchoWet = 0
+        controls.targetEchoDelayMs = 375
+        controls.targetEchoFeedback = 0
+        controls.targetPitchSemitones = 0
+        controls.targetPitchEngaged = false
+        os_unfair_lock_unlock(&controls.lock)
 
         Task {
             guard let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
                   let track = tracks.first else { return }
+
+            os_unfair_lock_lock(&controls.lock)
+            let stillCurrent = controls.generation == gen
+            os_unfair_lock_unlock(&controls.lock)
+            guard stillCurrent else { return }
+
+            let processor = TapProcessor(controls: controls, generation: gen)
+            let unmanaged = Unmanaged.passRetained(processor)
             var callbacks = MTAudioProcessingTapCallbacks(
                 version: kMTAudioProcessingTapCallbacksVersion_0,
-                clientInfo: Unmanaged.passUnretained(state).toOpaque(),
+                clientInfo: unmanaged.toOpaque(),
                 init: tapInit,
                 finalize: tapFinalize,
                 prepare: tapPrepare,
@@ -252,7 +294,10 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                 kMTAudioProcessingTapCreationFlag_PostEffects,
                 &tapOpt
             )
-            guard status == noErr, let tap = tapOpt else { return }
+            guard status == noErr, let tap = tapOpt else {
+                unmanaged.release()
+                return
+            }
             #else
             var tapUnmanaged: Unmanaged<MTAudioProcessingTap>?
             let status = MTAudioProcessingTapCreate(
@@ -261,14 +306,23 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                 kMTAudioProcessingTapCreationFlag_PostEffects,
                 &tapUnmanaged
             )
-            guard status == noErr, let tap = tapUnmanaged?.takeRetainedValue() else { return }
+            guard status == noErr, let tap = tapUnmanaged?.takeRetainedValue() else {
+                unmanaged.release()
+                return
+            }
             #endif
+
             let params = AVMutableAudioMixInputParameters(track: track)
             params.audioTapProcessor = tap
             let mix = AVMutableAudioMix()
             mix.inputParameters = [params]
             await MainActor.run {
-                item.audioMix = mix
+                os_unfair_lock_lock(&controls.lock)
+                let activeNow = controls.generation == gen
+                os_unfair_lock_unlock(&controls.lock)
+                if activeNow && item.status != .failed {
+                    item.audioMix = mix
+                }
             }
         }
     }
@@ -277,31 +331,53 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         tapStorageOut.pointee = clientInfo
     }
 
-    private let tapFinalize: MTAudioProcessingTapFinalizeCallback = { _ in
-        // State is owned statically by SwiftAudioCrossover.slots
+    private let tapFinalize: MTAudioProcessingTapFinalizeCallback = { tap in
+        let storage = MTAudioProcessingTapGetStorage(tap)
+        Unmanaged<TapProcessor>.fromOpaque(storage).release()
     }
 
     private let tapPrepare: MTAudioProcessingTapPrepareCallback = { tap, _, processingFormat in
         let storage = MTAudioProcessingTapGetStorage(tap)
-        let state = Unmanaged<DeckFilterState>.fromOpaque(storage).takeUnretainedValue()
+        let proc = Unmanaged<TapProcessor>.fromOpaque(storage).takeUnretainedValue()
         let asbd = processingFormat.pointee
         let sr = asbd.mSampleRate > 0 ? asbd.mSampleRate : 44100
         let ch = max(1, min(8, Int(asbd.mChannelsPerFrame)))
-        state.sampleRate = sr
-        state.isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-        state.isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
-        state.channels = ch
-        state.hp.reset()
-        state.lp.reset()
-        state.vocalBell.reset()
-        state.echo.reset()
-        state.lastHpHz = -1
-        state.lastLpHz = -1
-        state.lastVocalCutDb = -999
-        state.pitchNode = SignalsmithPitchNode(sampleRate: sr, channels: Int32(ch))
+        proc.sampleRate = sr
+        proc.isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        proc.isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        proc.channels = ch
+        proc.hp.reset()
+        proc.lp.reset()
+        proc.vocalBell.reset()
+        proc.echo.reset()
+        proc.appliedHpHz = -1
+        proc.appliedLpHz = -1
+        proc.appliedVocalCutDb = -999
+        proc.lastHpHz = 10
+        proc.lastLpHz = 20000
+        proc.lastVocalCutDb = 0
+        proc.wasPitchEngaged = false
+        let node = SignalsmithPitchNode(sampleRate: sr, channels: Int32(ch))
+        proc.pitchNode = node
+        let lat = node.latencyMs()
+        os_unfair_lock_lock(&proc.controls.lock)
+        if proc.controls.generation == proc.generation {
+            proc.controls.measuredSampleRate = sr
+            proc.controls.measuredPitchLatencyMs = lat
+        }
+        os_unfair_lock_unlock(&proc.controls.lock)
     }
 
-    private let tapUnprepare: MTAudioProcessingTapUnprepareCallback = { _ in }
+    private let tapUnprepare: MTAudioProcessingTapUnprepareCallback = { tap in
+        let storage = MTAudioProcessingTapGetStorage(tap)
+        let proc = Unmanaged<TapProcessor>.fromOpaque(storage).takeUnretainedValue()
+        proc.hp.reset()
+        proc.lp.reset()
+        proc.vocalBell.reset()
+        proc.echo.reset()
+        proc.pitchNode?.reset()
+        proc.wasPitchEngaged = false
+    }
 
     private let tapProcess: MTAudioProcessingTapProcessCallback = { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
         let status = MTAudioProcessingTapGetSourceAudio(
@@ -317,100 +393,137 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         guard frames > 0 else { return }
 
         let storage = MTAudioProcessingTapGetStorage(tap)
-        let state = Unmanaged<DeckFilterState>.fromOpaque(storage).takeUnretainedValue()
-        guard state.isFloat else { return }
+        let proc = Unmanaged<TapProcessor>.fromOpaque(storage).takeUnretainedValue()
+        guard proc.isFloat else { return }
 
-        var hpHz = state.lastHpHz < 0 ? 10 : state.lastHpHz
-        var lpHz = state.lastLpHz < 0 ? 20000 : state.lastLpHz
-        var vocalCutDb = state.lastVocalCutDb < -100 ? 0 : state.lastVocalCutDb
-        var dryGain: Float = 1
-        var echoWet: Float = 0
-        var echoDelayMs: Float = 375
-        var echoFeedback: Float = 0
-        var pitchSemitones: Float = 0
-        var pitchEngaged = false
+        var isStale = false
+        if os_unfair_lock_trylock(&proc.controls.lock) {
+            if proc.controls.generation != proc.generation {
+                isStale = true
+            } else {
+                proc.lastHpHz = proc.controls.targetHpHz
+                proc.lastLpHz = proc.controls.targetLpHz
+                proc.lastVocalCutDb = proc.controls.targetVocalCutDb
+                proc.lastDryGain = proc.controls.targetDryGain
+                proc.lastEchoWet = proc.controls.targetEchoWet
+                proc.lastEchoDelayMs = proc.controls.targetEchoDelayMs
+                proc.lastEchoFeedback = proc.controls.targetEchoFeedback
+                proc.lastPitchSemitones = proc.controls.targetPitchSemitones
+                proc.lastPitchEngaged = proc.controls.targetPitchEngaged
+            }
+            os_unfair_lock_unlock(&proc.controls.lock)
+        }
+        // If this tap belongs to an already-replaced item, pass source audio through unmodified
+        if isStale { return }
 
-        if os_unfair_lock_trylock(&state.lock) {
-            hpHz = state.targetHpHz
-            lpHz = state.targetLpHz
-            vocalCutDb = state.targetVocalCutDb
-            dryGain = state.targetDryGain
-            echoWet = state.targetEchoWet
-            echoDelayMs = state.targetEchoDelayMs
-            echoFeedback = state.targetEchoFeedback
-            pitchSemitones = state.targetPitchSemitones
-            pitchEngaged = state.targetPitchEngaged
-            os_unfair_lock_unlock(&state.lock)
-        }
+        let hpHz = proc.lastHpHz
+        let lpHz = proc.lastLpHz
+        let vocalCutDb = proc.lastVocalCutDb
+        let dryGain = proc.lastDryGain
+        let echoWet = proc.lastEchoWet
+        let echoDelayMs = proc.lastEchoDelayMs
+        let echoFeedback = proc.lastEchoFeedback
+        let pitchSemitones = proc.lastPitchSemitones
+        let pitchEngaged = proc.lastPitchEngaged
 
-        if hpHz != state.lastHpHz {
-            state.hp.configureHighPass(freq: Double(hpHz), sampleRate: state.sampleRate)
-            state.lastHpHz = hpHz
+        if hpHz != proc.appliedHpHz {
+            proc.hp.configureHighPass(freq: Double(hpHz), sampleRate: proc.sampleRate)
+            proc.appliedHpHz = hpHz
         }
-        if lpHz != state.lastLpHz {
-            state.lp.configureLowPass(freq: Double(lpHz), sampleRate: state.sampleRate)
-            state.lastLpHz = lpHz
+        if lpHz != proc.appliedLpHz {
+            proc.lp.configureLowPass(freq: Double(lpHz), sampleRate: proc.sampleRate)
+            proc.appliedLpHz = lpHz
         }
-        if abs(vocalCutDb - state.lastVocalCutDb) > 0.05 {
-            state.vocalBell.configurePeaking(freq: 2200.0, q: 1.1, gainDb: Double(vocalCutDb), sampleRate: state.sampleRate)
-            state.lastVocalCutDb = vocalCutDb
+        if abs(vocalCutDb - proc.appliedVocalCutDb) > 0.05 {
+            proc.vocalBell.configurePeaking(freq: 2200.0, q: 1.1, gainDb: Double(vocalCutDb), sampleRate: proc.sampleRate)
+            proc.appliedVocalCutDb = vocalCutDb
         }
 
         let buffers = UnsafeMutableAudioBufferListPointer(bufferListInOut)
 
         // 1) Signalsmith polyphonic harmonic key-lock pitch shift (only active when shift needed)
-        if pitchEngaged, let pNode = state.pitchNode {
+        if pitchEngaged, let pNode = proc.pitchNode {
+            if !proc.wasPitchEngaged {
+                pNode.reset()
+                proc.wasPitchEngaged = true
+            }
             pNode.setSemitones(pitchSemitones)
-            if state.isNonInterleaved {
+            if proc.isNonInterleaved {
                 let count = min(buffers.count, 8)
                 var valid = 0
+                var safeFrames = frames
                 for ch in 0..<count {
                     if let raw = buffers[ch].mData {
-                        state.nonInterleavedPtrs[ch] = raw.assumingMemoryBound(to: Float.self)
+                        let cap = Int(buffers[ch].mDataByteSize) / MemoryLayout<Float>.size
+                        safeFrames = min(safeFrames, cap)
+                        proc.nonInterleavedPtrs[ch] = raw.assumingMemoryBound(to: Float.self)
                         valid += 1
                     } else {
-                        state.nonInterleavedPtrs[ch] = nil
+                        proc.nonInterleavedPtrs[ch] = nil
                     }
                 }
-                if valid > 0 {
-                    state.nonInterleavedPtrs.withUnsafeMutableBufferPointer { ptrBuf in
+                if valid > 0 && safeFrames > 0 {
+                    proc.nonInterleavedPtrs.withUnsafeMutableBufferPointer { ptrBuf in
                         if let base = ptrBuf.baseAddress {
-                            pNode.processNonInterleaved(base, channelCount: Int32(valid), frames: Int32(frames))
+                            pNode.processNonInterleaved(base, channelCount: Int32(valid), frames: Int32(safeFrames))
+                        }
+                    }
+                    for ch in 0..<count {
+                        guard let ptr = proc.nonInterleavedPtrs[ch] else { continue }
+                        for i in 0..<safeFrames where !ptr[i].isFinite {
+                            ptr[i] = 0
                         }
                     }
                 }
             } else if let first = buffers.first, let raw = first.mData {
                 let chCount = max(1, min(8, Int(first.mNumberChannels)))
-                pNode.processInterleaved(raw.assumingMemoryBound(to: Float.self), channelCount: Int32(chCount), frames: Int32(frames))
+                let totalFloats = Int(first.mDataByteSize) / MemoryLayout<Float>.size
+                let nFrames = min(frames, totalFloats / chCount)
+                if nFrames > 0 {
+                    let ptr = raw.assumingMemoryBound(to: Float.self)
+                    pNode.processInterleaved(ptr, channelCount: Int32(chCount), frames: Int32(nFrames))
+                    for i in 0..<(nFrames * chCount) where !ptr[i].isFinite {
+                        ptr[i] = 0
+                    }
+                }
             }
+        } else if proc.wasPitchEngaged {
+            proc.pitchNode?.reset()
+            proc.wasPitchEngaged = false
         }
 
-        let doHp = state.hp.active
-        let doLp = state.lp.active
-        let doVocal = state.vocalBell.active
-        let doEcho = echoWet > 0.002 || dryGain < 0.998 || state.echo.active
-        if !doEcho && state.echo.active { state.echo.reset() }
+        let doHp = proc.hp.active
+        let doLp = proc.lp.active
+        let doVocal = proc.vocalBell.active
+        let doEcho = echoWet > 0.002 || dryGain < 0.998 || proc.echo.active
+        if !doEcho && proc.echo.active { proc.echo.reset() }
         guard doHp || doLp || doVocal || doEcho else { return }
 
-        if doEcho && !state.echo.active { state.echo.active = true }
-        let delaySamples = max(64, min(StereoEchoState.maxDelay - 2, Int(Double(echoDelayMs) * state.sampleRate / 1000.0)))
+        if doEcho && !proc.echo.active { proc.echo.active = true }
+        let delaySamples = max(64, min(StereoEchoState.maxDelay - 2, Int(Double(echoDelayMs) * proc.sampleRate / 1000.0)))
         let fbClamped = max(0, min(0.72, echoFeedback))
 
-        if state.isNonInterleaved {
+        if proc.isNonInterleaved {
             let count = min(buffers.count, 8)
             if doEcho {
-                let n = min(frames, count > 0 ? Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size : 0)
+                var n = frames
+                for ch in 0..<count {
+                    if buffers[ch].mData != nil {
+                        n = min(n, Int(buffers[ch].mDataByteSize) / MemoryLayout<Float>.size)
+                    }
+                }
                 for i in 0..<n {
                     for ch in 0..<count {
                         guard let raw = buffers[ch].mData else { continue }
                         let ptr = raw.assumingMemoryBound(to: Float.self)
                         var s = ptr[i]
-                        if doHp { s = state.hp.processSample(s, ch: ch) }
-                        if doLp { s = state.lp.processSample(s, ch: ch) }
-                        if doVocal { s = state.vocalBell.processSample(s, ch: ch) }
-                        s = state.echo.processSample(s, ch: ch, dryGain: dryGain, wet: echoWet, delaySamples: delaySamples, feedback: fbClamped, advance: ch == count - 1)
-                        ptr[i] = s
+                        if doHp { s = proc.hp.processSample(s, ch: ch) }
+                        if doLp { s = proc.lp.processSample(s, ch: ch) }
+                        if doVocal { s = proc.vocalBell.processSample(s, ch: ch) }
+                        s = proc.echo.processSample(s, ch: ch, dryGain: dryGain, wet: echoWet, delaySamples: delaySamples, feedback: fbClamped)
+                        ptr[i] = s.isFinite ? s : 0
                     }
+                    proc.echo.advanceSample()
                 }
             } else {
                 for ch in 0..<count {
@@ -419,10 +532,10 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                     let ptr = raw.assumingMemoryBound(to: Float.self)
                     for i in 0..<n {
                         var s = ptr[i]
-                        if doHp { s = state.hp.processSample(s, ch: ch) }
-                        if doLp { s = state.lp.processSample(s, ch: ch) }
-                        if doVocal { s = state.vocalBell.processSample(s, ch: ch) }
-                        ptr[i] = s
+                        if doHp { s = proc.hp.processSample(s, ch: ch) }
+                        if doLp { s = proc.lp.processSample(s, ch: ch) }
+                        if doVocal { s = proc.vocalBell.processSample(s, ch: ch) }
+                        ptr[i] = s.isFinite ? s : 0
                     }
                 }
             }
@@ -435,14 +548,15 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                 let base = i * chCount
                 for ch in 0..<chCount {
                     var s = ptr[base + ch]
-                    if doHp { s = state.hp.processSample(s, ch: ch) }
-                    if doLp { s = state.lp.processSample(s, ch: ch) }
-                    if doVocal { s = state.vocalBell.processSample(s, ch: ch) }
+                    if doHp { s = proc.hp.processSample(s, ch: ch) }
+                    if doLp { s = proc.lp.processSample(s, ch: ch) }
+                    if doVocal { s = proc.vocalBell.processSample(s, ch: ch) }
                     if doEcho {
-                        s = state.echo.processSample(s, ch: ch, dryGain: dryGain, wet: echoWet, delaySamples: delaySamples, feedback: fbClamped, advance: ch == chCount - 1)
+                        s = proc.echo.processSample(s, ch: ch, dryGain: dryGain, wet: echoWet, delaySamples: delaySamples, feedback: fbClamped)
                     }
-                    ptr[base + ch] = s
+                    ptr[base + ch] = s.isFinite ? s : 0
                 }
+                if doEcho { proc.echo.advanceSample() }
             }
         }
     }

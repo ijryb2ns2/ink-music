@@ -135,7 +135,16 @@ actual object Sound {
     private var currentPlan: Automix.MixPoint? = null
     private val cachedLyrics = HashMap<String, List<Line>?>()
     private val cachedVocals = HashMap<String, List<LongRange>?>()
+    private val autoQueuedGuard = Guard()
+    private val autoQueuedIds = HashSet<String>()
     private val fetchingLyrics = HashSet<String>()
+
+    private fun isAutoQueued(id: String): Boolean = autoQueuedGuard.run { id in autoQueuedIds }
+    private fun markAutoQueued(ids: Iterable<String>) = autoQueuedGuard.run { autoQueuedIds.addAll(ids) }
+    private fun markAutoQueued(id: String) = autoQueuedGuard.run { autoQueuedIds += id }
+    private fun unmarkAutoQueued(id: String) = autoQueuedGuard.run { autoQueuedIds -= id }
+    private fun retainAutoQueued(ids: Set<String>) = autoQueuedGuard.run { autoQueuedIds.retainAll(ids) }
+    private fun clearAutoQueued() = autoQueuedGuard.run { autoQueuedIds.clear() }
     private val notMusic = HashMap<String, List<LongRange>>()
     private val fetchingSkips = HashSet<String>()
     private var skipLoggedFor: String? = null
@@ -168,6 +177,7 @@ actual object Sound {
 
     actual fun playNext(s: Song) {
         if (queue.isEmpty()) { play(listOf(s), 0); return }
+        unmarkAutoQueued(s.id)
         queue = queue.take(index + 1) + s + queue.drop(index + 1)
         ordered = ordered?.let { it + s }
         invalidatePlan()
@@ -177,6 +187,7 @@ actual object Sound {
 
     actual fun add(s: Song) {
         if (queue.isEmpty()) { play(listOf(s), 0); return }
+        unmarkAutoQueued(s.id)
         queue = queue + s; ordered = ordered?.let { it + s }
         invalidatePlan()
         ahead()
@@ -271,6 +282,8 @@ actual object Sound {
             val keptIds = kept.mapTo(HashSet()) { it.id }
             val upcoming = fresh.filter { it.id !in keptIds }
             if (upcoming.isNotEmpty()) {
+                retainAutoQueued(keptIds)
+                markAutoQueued(upcoming.map { it.id })
                 queue = kept + upcoming
                 ordered = null
                 shuffled = false
@@ -349,7 +362,10 @@ actual object Sound {
                     (!avoidCoverAi || !Tube.isCoverOrAiSong(it)) &&
                     Tube.matchesScript(seed, it)
             }
-            if (fresh.isNotEmpty()) { queue = queue + fresh; ordered = ordered?.let { it + fresh }; invalidatePlan(); tell(); ahead() }
+            if (fresh.isNotEmpty()) {
+                markAutoQueued(fresh.map { it.id })
+                queue = queue + fresh; ordered = ordered?.let { it + fresh }; invalidatePlan(); tell(); ahead()
+            }
         }
     }
 
@@ -362,6 +378,7 @@ actual object Sound {
         softJob?.cancel(); softJob = null
         moodJob?.cancel(); moodJob = null
         aheadJob?.cancel(); aheadJob = null
+        clearAutoQueued()
         _queueMood.value = null
         _moodLoading.value = false
         _moodStatus.value = null
@@ -521,6 +538,7 @@ actual object Sound {
         start()
         moodJob?.cancel(); moodJob = null
         aheadJob?.cancel(); aheadJob = null
+        clearAutoQueued()
         _queueMood.value = null
         _moodLoading.value = false
         _moodStatus.value = null
@@ -581,17 +599,20 @@ actual object Sound {
         heardOf = s; heardAt = nowMs(); heardMs = 0; tickAt = 0
         resumed = nowMs()
         if (s.kind == "youtube") {
-            val offlinePath = Offline.filePath(s)
-            if (offlinePath != null) {
-                val ready = Offline.songMeta(s.id)?.let { meta ->
-                    s.copy(
-                        album = s.album.ifBlank { meta.album },
-                        albumId = s.albumId.ifBlank { meta.albumId },
-                        cover = s.cover ?: meta.cover,
-                        duration = s.duration.takeIf { it > 0L } ?: meta.duration,
+            val allowLive = isAutoQueued(s.id)
+            val cachedBase = Tube.cachedAlbum(s, allowLiveToStudio = allowLive)
+            val offlinePath = Offline.filePath(cachedBase)
+            if (offlinePath != null && !(allowLive && Tube.isLiveVersion(cachedBase))) {
+                val ready = Offline.songMeta(cachedBase.id)?.let { meta ->
+                    cachedBase.copy(
+                        album = cachedBase.album.ifBlank { meta.album },
+                        albumId = cachedBase.albumId.ifBlank { meta.albumId },
+                        cover = cachedBase.cover ?: meta.cover,
+                        duration = cachedBase.duration.takeIf { it > 0L } ?: meta.duration,
                     )
-                } ?: Tube.cachedAlbum(s)
+                } ?: cachedBase
                 if (ready != s) {
+                    if (allowLive) markAutoQueued(ready.id)
                     val q = queue.toMutableList()
                     if (index in q.indices) q[index] = ready
                     queue = q
@@ -603,8 +624,9 @@ actual object Sound {
             }
             // Stream immediately (only running fast YT audio-swap if MV markers are present), then polish cover/album in background
             val at = index
-            val base = Tube.cachedAlbum(s)
+            val base = cachedBase
             if (base != s) {
+                if (allowLive) markAutoQueued(base.id)
                 val q = queue.toMutableList()
                 if (at in q.indices) q[at] = base
                 queue = q
@@ -613,10 +635,11 @@ actual object Sound {
             _now.value = Now(base, false, 0, base.duration, index, queue.size, shuffled, repeating, moving = false)
             scope.launch {
                 val resolved = Here.off {
-                    if (Tube.needsAudioUpgrade(base)) Tube.preferAlbumAudio(base) else base
+                    if (Tube.needsAudioUpgrade(base, allowLiveToStudio = allowLive)) Tube.preferAlbumAudio(base, allowLiveToStudio = allowLive) else base
                 }
                 if (index != at || queue.getOrNull(index)?.id != base.id) return@launch
                 if (resolved != base) {
+                    if (allowLive) markAutoQueued(resolved.id)
                     val q = queue.toMutableList()
                     if (at in q.indices) q[at] = resolved
                     queue = q
@@ -641,9 +664,9 @@ actual object Sound {
                     } ?: resolved
                 } else resolved
                 start(readySong, NSURL.URLWithString(link) ?: return@launch)
-                if (SoundPrefs.preferAlbumVersion.value) {
+                if (SoundPrefs.preferAlbumVersion.value || allowLive) {
                     Here.work.launch {
-                        val polished = Tube.preferAlbum(readySong)
+                        val polished = Tube.preferAlbum(readySong, allowLiveToStudio = allowLive)
                         if (polished != readySong) {
                             scope.launch {
                                 val q = queue.toMutableList()
@@ -1374,7 +1397,7 @@ actual object Sound {
             for (idx in extraIndices) {
                 val q = queue.getOrNull(idx) ?: continue
                 if (q.kind != "youtube") continue
-                val target = Tube.cachedAlbum(q)
+                val target = Tube.cachedAlbum(q, allowLiveToStudio = isAutoQueued(q.id))
                 if (Offline.filePath(target) == null && Tube.cachedStream(target.id) == null) {
                     runCatching { Tube.stream(target.id) }
                 }
@@ -1400,18 +1423,35 @@ actual object Sound {
             scope.launch { ensureVocals(n) }
         }
         if (n.kind == "youtube") {
-            val localOffline = Offline.filePath(n)
-            if (localOffline != null) {
+            val allowLive = isAutoQueued(n.id)
+            val base = Tube.cachedAlbum(n, allowLiveToStudio = allowLive)
+            val localOffline = Offline.filePath(base)
+            if (localOffline != null && !(allowLive && Tube.isLiveVersion(base))) {
+                if (base != n) {
+                    if (allowLive) markAutoQueued(base.id)
+                    scope.launch {
+                        val q = queue.toMutableList()
+                        if (targetIdx in q.indices && q[targetIdx].id == n.id) {
+                            q[targetIdx] = base
+                            queue = q
+                            if (targetIdx == nextIndex()) {
+                                if (preloadedId == n.id) clearPreloaded()
+                                invalidatePlan()
+                                checkMix()
+                            }
+                        }
+                    }
+                }
                 if (needMix) {
-                    AudioAnalysis.prepare(n, "file://$localOffline", needBeats) {
+                    AudioAnalysis.prepare(base, "file://$localOffline", needBeats) {
                         scope.launch { invalidatePlan(); checkMix() }
                     }
                 }
-                return n
+                return base
             }
-            val base = Tube.cachedAlbum(n)
-            val resolved = if (Tube.needsAudioUpgrade(base)) Tube.preferAlbumAudio(base) else base
+            val resolved = if (Tube.needsAudioUpgrade(base, allowLiveToStudio = allowLive)) Tube.preferAlbumAudio(base, allowLiveToStudio = allowLive) else base
             if (resolved != n) {
+                if (allowLive) markAutoQueued(resolved.id)
                 scope.launch {
                     val q = queue.toMutableList()
                     if (targetIdx in q.indices && q[targetIdx].id == n.id) {

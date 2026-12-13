@@ -71,6 +71,8 @@ object Tube {
     private val aliasFile get() = File(Here.dir, "tube-aliases.json")
     private var albumMapLoaded = false
     private val albumMap = HashMap<String, Song>()
+    private val liveToStudioMap = HashMap<String, Song>()
+    private val liveToStudioTried = HashSet<String>()
     private val rawAliases = HashMap<String, MutableSet<String>>()
     private val albumTried = HashSet<String>()
     private val explicitIds = HashSet<String>()
@@ -156,6 +158,27 @@ object Tube {
 
     private val featSuffixRe = Regex("""\s*(?:[\[(]\s*(?:feat\.?|ft\.?|with)\b[^)\]]*[\])]|\b(?:feat\.?|ft\.?)\s+.*)$""", RegexOption.IGNORE_CASE)
     private val variantVersionRe = Regex("""\b(?:extended|slowed|sped\s*up|reverb|nightcore|mashup|remix|live|acoustic|karaoke|instrumental|acapella|a\s*capella|8d|loop|hour|medley|cover)\b""", RegexOption.IGNORE_CASE)
+    private val liveBracketRe = Regex("""\s*[\[(【「][^)\]}】」]*(?:\blive\b|\bin\s+concert\b|\bconcert\b|\bunplugged\b|\btour\b|演唱會|現場|巡迴|巡演|不插電|ライブ|コンサート)[^)\]}】」]*[\])】」]""", RegexOption.IGNORE_CASE)
+    private val liveDashSuffixRe = Regex("""\s*[-–—/|]\s*(?:live(?:\s+(?:at|from|in|on|version|ver\.?|performance|session|recording|tour|concert|20\d{2}|19\d{2}))?.*|in\s+concert.*|concert\s+(?:ver\.?|version).*|mtv\s+unplugged.*|unplugged.*|tiny\s+desk.*|(?:演唱會|現場版?|現場演唱|巡迴|巡演|不插電|ライブ|コンサート).*)$""", RegexOption.IGNORE_CASE)
+    private val liveInlineMarkerRe = Regex("""\b(?:live\s+(?:at|from|in|on|version|ver\.?|performance|session|recording)|in\s+concert|concert\s+ver\.?|concert\s+version|mtv\s+unplugged|tiny\s+desk|world\s+tour|fancam)\b|(?:演唱會|現場版|現場演唱|巡迴演唱會|巡演現場|不插電|ライブ|コンサート)""", RegexOption.IGNORE_CASE)
+    private val liveAlbumRe = Regex("""\b(?:live(?:\s+(?:at|from|in|on))?|in\s+concert|unplugged|tiny\s+desk)\b|(?:演唱會|現場|巡迴|巡演|不插電|ライブ|コンサート)""", RegexOption.IGNORE_CASE)
+
+    fun isLiveTitle(title: String, album: String = ""): Boolean {
+        if (liveBracketRe.containsMatchIn(title) || liveDashSuffixRe.containsMatchIn(title) || liveInlineMarkerRe.containsMatchIn(title)) return true
+        if (album.isNotBlank() && liveAlbumRe.containsMatchIn(album)) return true
+        return false
+    }
+
+    fun isLiveVersion(s: Song): Boolean = s.kind == "youtube" && isLiveTitle(s.title, s.album)
+
+    private fun stripLiveMarkers(raw: String): String =
+        raw.replace(liveBracketRe, "")
+            .replace(liveDashSuffixRe, "")
+            .replace(liveInlineMarkerRe, "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+            .trimEnd('-', '–', '—', '/', '|')
+            .trim()
 
     private fun variantTags(raw: String): Set<String> =
         variantVersionRe.findAll(raw).map { it.value.lowercase().replace(Regex("""\s+"""), " ") }.toSet()
@@ -256,9 +279,15 @@ object Tube {
         seen
     }
 
-    /** Synchronous cached album-version lookup (never blocks). */
-    fun cachedAlbum(s: Song): Song {
-        if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return s
+    /** Synchronous cached album-version lookup (never blocks). Live/concert tracks stay untouched unless [allowLiveToStudio] is true. */
+    fun cachedAlbum(s: Song, allowLiveToStudio: Boolean = false): Song {
+        if (s.kind != "youtube") return s
+        if (isLiveVersion(s)) {
+            if (!allowLiveToStudio) return s
+            val liveHit = guard.run { liveToStudioMap[s.id] } ?: return s
+            return liveHit.copy(track = s.track, disc = s.disc)
+        }
+        if (!SoundPrefs.preferAlbumVersion.value) return s
         val found = guard.run {
             loadAlbumMapLocked()
             val hit = albumMap[s.id] ?: return@run null
@@ -272,8 +301,12 @@ object Tube {
     }
 
     /** True if this YouTube track looks like a music video / clean edit / non-album upload OR an unverified non-explicit track that may have an Explicit studio version. */
-    fun needsAudioUpgrade(s: Song): Boolean {
-        if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return false
+    fun needsAudioUpgrade(s: Song, allowLiveToStudio: Boolean = false): Boolean {
+        if (s.kind != "youtube") return false
+        if (isLiveVersion(s)) {
+            return allowLiveToStudio && guard.run { s.id !in liveToStudioMap && s.id !in liveToStudioTried }
+        }
+        if (!SoundPrefs.preferAlbumVersion.value) return false
         val cached = guard.run { loadAlbumMapLocked(); albumMap[s.id]?.takeIf { isCompatibleUpgrade(s, it) } }
         if (cached != null && isOfficialSquare(cached) && (cached.id in explicitIds || cached.id in explicitChecked)) return false
         val isCleanAlbumOrUnchecked = s.id !in explicitIds && s.id !in explicitChecked
@@ -282,9 +315,62 @@ object Tube {
         return isVideoThumbUrl(s.cover) || hasVideoMarkers(s.title) || isCleanTitle(s.title) || guard.run { s.id in videoThumbIds } || isCleanAlbumOrUnchecked
     }
 
+    private fun resolveStudioFromLive(s: Song): Song {
+        guard.run {
+            liveToStudioMap[s.id]?.let { return it.copy(track = s.track, disc = s.disc) }
+            if (s.id in liveToStudioTried) return s
+            liveToStudioTried += s.id
+        }
+        val baseTitle = stripLiveMarkers(cleanYtTitle(s.title).ifEmpty { s.title }).ifBlank { return s }
+        val cleanArtist = cleanYtArtist(s.artist)
+        val primaryArtist = cleanArtist.substringBefore(", ").substringBefore(" feat.").substringBefore(" ft.").trim()
+        val splitParts = if (" - " in baseTitle) {
+            baseTitle.substringBefore(" - ").trim() to baseTitle.substringAfter(" - ").trim()
+        } else null
+        val foldedTitles = trackTitleOptions(baseTitle)
+        val rawArtists = (artistTokens(s.artist) + listOfNotNull(splitParts?.first?.let { Search.fold(cleanYtArtist(it)) }.takeIf { !it.isNullOrEmpty() }))
+            .distinct()
+
+        fun sameTrack(t: InnerTube.Track): Boolean {
+            if (isLiveTitle(t.title, t.album.orEmpty())) return false
+            if (!sameVariant(baseTitle, t.title)) return false
+            val candidates = trackTitleOptions(t.title)
+            return foldedTitles.any { it in candidates }
+        }
+        fun sameArtist(t: InnerTube.Track): Boolean {
+            if (rawArtists.isEmpty()) return true
+            val ta = t.artists.flatMap(::artistTokens)
+            return rawArtists.any { a -> ta.any { it == a || it.contains(a) || a.contains(it) } }
+        }
+
+        val queries = buildList {
+            if (primaryArtist.isNotEmpty()) add("$primaryArtist $baseTitle".trim())
+            if (splitParts != null && splitParts.second.isNotEmpty()) add("${splitParts.first} ${splitParts.second}".trim())
+            if (baseTitle.length >= 3) add(baseTitle)
+        }.distinct()
+        var candidate: InnerTube.Track? = null
+        for (q in queries) {
+            val hits = runCatching { api.searchSongs(q, 10) }.getOrDefault(emptyList())
+                .sortedWith(compareByDescending<InnerTube.Track> { it.isExplicit }.thenBy { isCleanTitle(it.title) })
+            candidate = hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && (t.seconds == 0 || t.seconds >= 45) && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
+                ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && (t.seconds == 0 || t.seconds >= 45) && sameTrack(t) && sameArtist(t) && !isVideoThumbUrl(t.art) }
+                ?: hits.firstOrNull { t -> !t.isVideo && (t.seconds == 0 || t.seconds >= 45) && sameTrack(t) && sameArtist(t) }
+            if (candidate != null) break
+        }
+        val resolved = candidate?.let { song(it, null, null) }
+            ?.takeIf { it.id != s.id && !isLiveVersion(it) }
+            ?: return s
+        guard.run {
+            liveToStudioMap[s.id] = resolved
+            explicitChecked += resolved.id
+        }
+        return resolved.copy(track = s.track, disc = s.disc)
+    }
+
     /** Fast audio-only upgrade (YouTube album/song lookup only, skipping Apple Music / CoverArtArchive art searches). */
-    fun preferAlbumAudio(s: Song): Song {
-        if (!needsAudioUpgrade(s)) return cachedAlbum(s)
+    fun preferAlbumAudio(s: Song, allowLiveToStudio: Boolean = false): Song {
+        if (isLiveVersion(s)) return if (allowLiveToStudio) resolveStudioFromLive(s) else s
+        if (!needsAudioUpgrade(s, allowLiveToStudio)) return cachedAlbum(s, allowLiveToStudio)
         val alreadyOfficialSquare = s.albumId.startsWith("MPREb") && !hasVideoMarkers(s.title) && !isCleanTitle(s.title) && !isVideoThumbUrl(s.cover) && guard.run { s.id !in videoThumbIds }
         val rawCleanTitle = cleanYtTitle(s.title).ifEmpty { s.title }
         val cleanArtist = cleanYtArtist(s.artist)
@@ -348,8 +434,10 @@ object Tube {
     }
 
     /** Upgrade a YouTube Music MV / `(Audio)` / video-thumb track to its official album track (square studio art + album name). */
-    fun preferAlbum(s: Song): Song {
-        if (s.kind != "youtube" || !SoundPrefs.preferAlbumVersion.value) return s
+    fun preferAlbum(s: Song, allowLiveToStudio: Boolean = false): Song {
+        if (s.kind != "youtube") return s
+        if (isLiveVersion(s)) return if (allowLiveToStudio) resolveStudioFromLive(s) else s
+        if (!SoundPrefs.preferAlbumVersion.value) return s
         if (isOfficialSquare(s)) return s
         val existing: Song? = guard.run {
             loadAlbumMapLocked()
@@ -1419,7 +1507,7 @@ object Tube {
         val seenKeys = HashSet<String>()
         val ranked = combined
             .asSequence()
-            .map { t -> t to cachedAlbum(song(t)) }
+            .map { t -> t to cachedAlbum(song(t), allowLiveToStudio = true) }
             .filter { (t, s) ->
                 s.id != seed.id &&
                     !Blocked.isBlocked(s) &&

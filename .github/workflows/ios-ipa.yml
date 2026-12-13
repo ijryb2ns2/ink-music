@@ -97,13 +97,6 @@ jobs:
           zip -qry "ink-music-ios-unsigned-${GITHUB_SHA:0:7}.ipa" Payload
           ls -lh *.ipa
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ink-music-ios-unsigned
-          path: ios/app/*.ipa
-          if-no-files-found: error
-          retention-days: 30
-
       - name: Publish GitHub Release
         if: github.event_name != 'schedule'
         env:
@@ -116,6 +109,14 @@ jobs:
             --title "ink music iOS (${GITHUB_SHA:0:7})" \
             --notes "Unsigned iOS build from \`${{ github.ref_name }}\` (\`${GITHUB_SHA:0:7}\`). Install with Sideloadly, AltStore, or SideStore." \
             --latest
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: ink-music-ios-unsigned
+          path: ios/app/*.ipa
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Say what was built
         run: |

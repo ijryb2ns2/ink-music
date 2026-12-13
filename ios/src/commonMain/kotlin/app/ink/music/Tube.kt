@@ -316,11 +316,14 @@ object Tube {
     }
 
     private fun resolveStudioFromLive(s: Song): Song {
-        guard.run {
-            liveToStudioMap[s.id]?.let { return it.copy(track = s.track, disc = s.disc) }
-            if (s.id in liveToStudioTried) return s
+        val cached = guard.run {
+            val hit = liveToStudioMap[s.id]
+            if (hit != null) return@run hit.copy(track = s.track, disc = s.disc)
+            if (s.id in liveToStudioTried) return@run s
             liveToStudioTried += s.id
+            null
         }
+        if (cached != null) return cached
         val baseTitle = stripLiveMarkers(cleanYtTitle(s.title).ifEmpty { s.title }).ifBlank { return s }
         val cleanArtist = cleanYtArtist(s.artist)
         val primaryArtist = cleanArtist.substringBefore(", ").substringBefore(" feat.").substringBefore(" ft.").trim()

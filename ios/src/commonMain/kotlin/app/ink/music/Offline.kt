@@ -116,12 +116,13 @@ object Offline {
     /** Resolves an audio file on disk for [id] (including YouTube album-upgrade aliases). */
     fun file(id: String): File? {
         if (id.isBlank()) return null
-        guard.run {
-            keptEntries[id]?.file?.takeIf { it.isFile() && it.length() > 4_096L }?.let { return it }
-            for (alias in Tube.aliasesOf(id)) {
-                keptEntries[alias]?.file?.takeIf { it.isFile() && it.length() > 4_096L }?.let { return it }
-            }
+        val cached = guard.run {
+            keptEntries[id]?.file?.takeIf { it.isFile() && it.length() > 4_096L }
+                ?: Tube.aliasesOf(id).firstNotNullOfOrNull { alias ->
+                    keptEntries[alias]?.file?.takeIf { it.isFile() && it.length() > 4_096L }
+                }
         }
+        if (cached != null) return cached
         audioFileByKey(keyFor(id))?.let { return it }
         for (alias in Tube.aliasesOf(id)) {
             if (alias == id) continue
@@ -179,7 +180,7 @@ object Offline {
                 title = rep.album,
                 artist = rep.artist,
                 cover = list.firstNotNullOfOrNull { it.cover },
-                tracks = sorted.size,
+                year = 0,
                 youtube = rep.kind == "youtube",
             )
             KeptAlbum(alb, sorted)

@@ -970,7 +970,7 @@ private fun DownloadBody(top: Dp, foot: Dp, showHeadline: Boolean) {
                                     when (pl.kind) {
                                         "loved" -> Pages.open(Page.Loved)
                                         "local" -> Pages.open(Page.LocalList(pl.id, pl.name))
-                                        "tube" -> Pages.open(Page.Record(Album(pl.id, pl.name, "", pl.keptSongs.firstOrNull()?.cover, pl.totalCount, youtube = true)))
+                                        "tube" -> Pages.open(Page.Record(Album(pl.id, pl.name, "", pl.keptSongs.firstOrNull()?.cover, 0, youtube = true)))
                                         else -> Pages.open(Page.ServerList(pl.id, pl.name))
                                     }
                                 })

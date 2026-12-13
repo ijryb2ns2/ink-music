@@ -249,6 +249,12 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         return lat
     }
 
+    func isItemReady(item: AVPlayerItem, requireBuffered: Bool) -> Bool {
+        guard item.status == .readyToPlay else { return false }
+        if requireBuffered && !item.isPlaybackLikelyToKeepUp { return false }
+        return true
+    }
+
     func attach(item: AVPlayerItem, slot: Int32) {
         let idx = slot == 0 ? 0 : 1
         let controls = slots[idx]

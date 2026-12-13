@@ -6,6 +6,8 @@ import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import platform.AVFAudio.AVFormatIDKey
 import platform.AVFAudio.AVLinearPCMBitDepthKey
 import platform.AVFAudio.AVLinearPCMIsBigEndianKey
@@ -55,6 +57,7 @@ interface AudioCrossoverDriver {
         pitchEngaged: Boolean,
     )
     fun pitchLatencyMs(slot: Int): Double
+    fun isItemReady(item: AVPlayerItem, requireBuffered: Boolean): Boolean
 }
 
 object AudioFilterBridge {
@@ -72,6 +75,8 @@ object AudioAnalysis {
     private val EXTS = listOf("m4a", "mp3", "flac", "ogg", "wav")
 
     private val guard = Guard()
+    private val downloadGate = Semaphore(1)
+    private val analysisGate = Semaphore(1)
     private val endsMap = HashMap<String, Automix.Ends>()
     private val inFlight = HashSet<String>()
     private val attempts = HashMap<String, Int>()
@@ -121,7 +126,9 @@ object AudioAnalysis {
             val offlineLocal = Offline.filePath(s)
             val streamLocal = streamUrl.removePrefix("file://").takeIf { streamUrl.startsWith("file://") }
             val localOnly = offlineLocal ?: streamLocal
-            val path = localOnly ?: cachedPath(s.id) ?: download(s.id, streamUrl)
+            val path = localOnly ?: cachedPath(s.id) ?: downloadGate.withPermit {
+                cachedPath(s.id) ?: download(s.id, streamUrl)
+            }
             if (path == null) {
                 guard.run { attempts[s.id] = (attempts[s.id] ?: 0) + 1 }
                 return
@@ -129,7 +136,9 @@ object AudioAnalysis {
             val knownDur = s.duration.takeIf { it > 0L }
                 ?: (if (s.kind == "youtube") Tube.streamDuration(s.id) else null)
                 ?: 0L
-            val parsed = Here.off { computeEnds(path, knownDur, needBeats) }
+            val parsed = analysisGate.withPermit {
+                Here.off { computeEnds(path, knownDur, needBeats) }
+            }
             if (parsed != null) {
                 guard.run {
                     if (endsMap.size > 40) {

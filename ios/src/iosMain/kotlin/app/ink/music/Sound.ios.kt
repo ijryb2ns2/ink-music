@@ -90,6 +90,7 @@ actual object Sound {
     actual val moodStatus: StateFlow<MoodStatus?> = _moodStatus
     private var moodStatusSeq = 0L
     private var moodJob: Job? = null
+    private var aheadJob: Job? = null
     private var queue: List<Song>
         get() = _songs.value
         set(v) { _songs.value = v }
@@ -255,6 +256,7 @@ actual object Sound {
         val seed = queue.getOrNull(index) ?: return
         if (seed.kind == "station" || seed.kind == "episode") return
         moodJob?.cancel()
+        aheadJob?.cancel(); aheadJob = null
         _queueMood.value = mood
         _moodLoading.value = true
         _moodStatus.value = MoodStatus(mood, MoodStatus.State.LOADING, 0, ++moodStatusSeq)
@@ -274,11 +276,7 @@ actual object Sound {
                 shuffled = false
                 // Release any stale preloaded item on the spare deck ONLY if not mid-crossfade
                 if (fadeJob == null && preloadedId != null && preloadedId != queue.getOrNull(nextIndex())?.id) {
-                    outgoing.pause()
-                    outgoing.replaceCurrentItemWithPlayerItem(null)
-                    preloadedId = null
-                    preloadedUrl = null
-                    preloadedStartMs = 0L
+                    clearPreloaded()
                 }
                 invalidatePlan()
                 ahead()
@@ -300,17 +298,14 @@ actual object Sound {
         val filtered = upcoming.filter { !Tube.isCoverOrAiSong(it) }
         val pruned = filtered.size != upcoming.size
         if (pruned) {
+            aheadJob?.cancel(); aheadJob = null
             queue = kept + filtered
             ordered = ordered?.let { o ->
                 val keptIds = kept.mapTo(HashSet()) { it.id }
                 o.filter { it.id in keptIds || !Tube.isCoverOrAiSong(it) }
             }
             if (fadeJob == null && preloadedId != null && preloadedId != queue.getOrNull(nextIndex())?.id) {
-                outgoing.pause()
-                outgoing.replaceCurrentItemWithPlayerItem(null)
-                preloadedId = null
-                preloadedUrl = null
-                preloadedStartMs = 0L
+                clearPreloaded()
             }
             invalidatePlan()
             ahead()
@@ -366,6 +361,7 @@ actual object Sound {
         watchJob?.cancel(); watchJob = null
         softJob?.cancel(); softJob = null
         moodJob?.cancel(); moodJob = null
+        aheadJob?.cancel(); aheadJob = null
         _queueMood.value = null
         _moodLoading.value = false
         _moodStatus.value = null
@@ -524,6 +520,7 @@ actual object Sound {
         if (songs.isEmpty()) return
         start()
         moodJob?.cancel(); moodJob = null
+        aheadJob?.cancel(); aheadJob = null
         _queueMood.value = null
         _moodLoading.value = false
         _moodStatus.value = null
@@ -534,18 +531,22 @@ actual object Sound {
         load()
     }
 
+    private fun clearPreloaded() {
+        outgoing.pause()
+        outgoing.rate = 1f
+        outgoing.replaceCurrentItemWithPlayerItem(null)
+        preloadedId = null
+        preloadedUrl = null
+        preloadedStartMs = 0L
+        preloadingId = null
+    }
+
     private fun cancelFade() {
         fadeJob?.cancel()
         fadeJob = null
         rideJob?.cancel()
         rideJob = null
-        preloadedId = null
-        preloadedUrl = null
-        preloadedStartMs = 0L
-        preloadingId = null
-        outgoing.pause()
-        outgoing.rate = 1f
-        outgoing.replaceCurrentItemWithPlayerItem(null)
+        clearPreloaded()
         outgoing.volume = if (muted) 0f else 1f
         player.volume = if (muted) 0f else 1f
         if (player.rate > 0f) playAtSpeed(player)
@@ -559,10 +560,6 @@ actual object Sound {
     private fun invalidatePlan() {
         planSongId = null
         planNextId = null
-        preloadedId = null
-        preloadedUrl = null
-        preloadedStartMs = 0L
-        preloadingId = null
         currentPlan = null
         Automix.setPoint(null)
     }
@@ -879,7 +876,7 @@ actual object Sound {
                 val curLink = if (s.kind == "youtube") Tube.cachedStream(s.id) else Server.stream(s)
                 if (curLink != null) {
                     Here.work.launch {
-                        AudioAnalysis.prepare(s, curLink, mode == Automix.AUTOMIX) { scope.launch { invalidatePlan() } }
+                        AudioAnalysis.prepare(s, curLink, mode == Automix.AUTOMIX) { scope.launch { invalidatePlan(); checkMix() } }
                     }
                 }
             }
@@ -887,7 +884,7 @@ actual object Sound {
                 val nextLink = if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
                 if (nextLink != null) {
                     Here.work.launch {
-                        AudioAnalysis.prepare(nextSong, nextLink, mode == Automix.AUTOMIX) { scope.launch { invalidatePlan() } }
+                        AudioAnalysis.prepare(nextSong, nextLink, mode == Automix.AUTOMIX) { scope.launch { invalidatePlan(); checkMix() } }
                     }
                 }
             }
@@ -917,6 +914,9 @@ actual object Sound {
         }
         val plan = currentPlan ?: return
         if (fadeJob != null || player.rate <= 0f || nextIdx < 0 || nextSong == null) return
+        if (preloadedId != null && preloadedId != nextSong.id) {
+            clearPreloaded()
+        }
         if (pos > plan.cutMs + 1_500L) {
             Automix.setPoint(null)
             return
@@ -935,54 +935,40 @@ actual object Sound {
                 }
             }
         }
-        // pre-load next track on spare player 14 s ahead (local offline or mix-cache file when available)
-        if (pos >= plan.cutMs - 14_000L && preloadedId != nextSong.id) {
-            val cached = (Offline.filePath(nextSong) ?: AudioAnalysis.cachedPath(nextSong.id))?.let { NSURL.fileURLWithPath(it) }
-            val link = if (cached != null) null else if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
-            if (cached == null && link == null && nextSong.kind == "youtube" && preloadingId != nextSong.id) {
-                preloadingId = nextSong.id
-                Here.work.launch {
-                    runCatching { Tube.stream(nextSong.id) }
-                    scope.launch {
-                        if (preloadingId == nextSong.id) preloadingId = null
-                        checkMix()
+        // Pre-load next track on spare player 18 s ahead (preferring local offline or mix-cache file),
+        // and keep it upgraded/re-seeked if AudioAnalysis finishes before cutMs arrives.
+        val wantPreloadWindow = pos >= plan.cutMs - 18_000L
+        if (wantPreloadWindow) {
+            val cachedFile = (Offline.filePath(nextSong) ?: AudioAnalysis.cachedPath(nextSong.id))?.let { NSURL.fileURLWithPath(it) }
+            val nextSlot = 1 - active
+            val incoming = players[nextSlot]
+            val shouldUpgradeToLocal = preloadedId == nextSong.id && cachedFile != null &&
+                preloadedUrl?.scheme != "file" && pos < plan.cutMs - 350L
+            if (preloadedId != nextSong.id || shouldUpgradeToLocal) {
+                val link = if (cachedFile != null) null else if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
+                if (cachedFile == null && link == null && nextSong.kind == "youtube" && preloadingId != nextSong.id) {
+                    preloadingId = nextSong.id
+                    Here.work.launch {
+                        runCatching { Tube.stream(nextSong.id) }
+                        scope.launch {
+                            if (preloadingId == nextSong.id) preloadingId = null
+                            checkMix()
+                        }
+                    }
+                } else {
+                    val u = cachedFile ?: link?.let { NSURL.URLWithString(it) }
+                    if (u != null) {
+                        preloadOnSpare(nextSong, plan, u)
                     }
                 }
-            } else {
-                val u = cached ?: link?.let { NSURL.URLWithString(it) }
-                if (u != null) {
-                    val nextSlot = 1 - active
-                    val incoming = players[nextSlot]
-                    val item = AVPlayerItem(uRL = u).apply {
-                        applyPitchAlgorithm(this)
-                    }
-                    AudioFilterBridge.driver?.attach(item, nextSlot)
-                    when {
-                        plan.matched -> AudioFilterBridge.driver?.setCutoffs(nextSlot, if (plan.v1) 220f else 230f, if (!plan.v1) 4500f else 20000f)
-                        plan.filter -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 180f, 20000f)
-                        else -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 10f, 20000f)
-                    }
-                    val preloadPitch = plan.pitchShift.toFloat()
-                    val preloadPitchOn = plan.pitchShift != 0
-                    AudioFilterBridge.driver?.setMixEffects(nextSlot, 0f, 1f, 0f, 375f, 0f, preloadPitch, preloadPitchOn)
-                    val preloadLatMs = if (preloadPitchOn) (AudioFilterBridge.driver?.pitchLatencyMs(nextSlot)?.toLong() ?: 85L) else 0L
-                    val nextDur = nextSong.duration.takeIf { it > 0L }
-                        ?: (if (nextSong.kind == "youtube") Tube.streamDuration(nextSong.id) else null)
-                        ?: 0L
-                    val rawPreloadSeek = plan.startMs + preloadLatMs
-                    val preloadSeekMs = if (nextDur > 8_000L) rawPreloadSeek.coerceIn(0L, nextDur - 8_000L) else rawPreloadSeek.coerceAtLeast(0L)
-                    attachEndObserver(nextSlot, item, nextSong)
-                    incoming.pause()
-                    incoming.rate = 1f
-                    incoming.volume = 0f
-                    incoming.replaceCurrentItemWithPlayerItem(item)
-                    if (preloadSeekMs > 0L) {
-                        val zero = CMTimeMake(0, 1)
-                        incoming.seekToTime(CMTimeMakeWithSeconds(preloadSeekMs / 1000.0, 600), toleranceBefore = zero, toleranceAfter = zero)
-                    }
-                    preloadedId = nextSong.id
-                    preloadedUrl = u
-                    preloadedStartMs = preloadSeekMs
+            } else if (preloadedId == nextSong.id && pos < plan.cutMs - 300L) {
+                // Keep filter/pitch and seek position aligned if AudioAnalysis updated plan.startMs mid-preload
+                applyPreloadMixSettings(plan, nextSlot)
+                val updatedSeekMs = preloadSeekTargetMs(nextSong, plan, nextSlot)
+                if (kotlin.math.abs(preloadedStartMs - updatedSeekMs) > 250L) {
+                    val zero = CMTimeMake(0, 1)
+                    incoming.seekToTime(CMTimeMakeWithSeconds(updatedSeekMs / 1000.0, 600), toleranceBefore = zero, toleranceAfter = zero)
+                    preloadedStartMs = updatedSeekMs
                 }
             }
         }
@@ -991,13 +977,19 @@ actual object Sound {
             println("ink-sound preloaded ${nextSong.id} failed, invalidating")
             AudioAnalysis.dropCached(nextSong.id)
             if (nextSong.kind == "youtube") Tube.invalidateStream(nextSong.id)
-            players[1 - active].pause()
-            players[1 - active].replaceCurrentItemWithPlayerItem(null)
-            preloadedId = null
-            preloadedUrl = null
-            preloadedStartMs = 0L
+            clearPreloaded()
         }
         if (preloadedId == nextSong.id && preloadedUrl != null) {
+            val pItem = players[1 - active].currentItem
+            val isRemote = preloadedUrl?.scheme != "file"
+            val itemReady = pItem != null && (
+                AudioFilterBridge.driver?.isItemReady(pItem, requireBuffered = isRemote)
+                    ?: (pItem.status == platform.AVFoundation.AVPlayerItemStatusReadyToPlay)
+                )
+            if (!itemReady && pos < len - 1_500L) {
+                // Keep outgoing playing smoothly for another tick while incoming finishes buffering
+                return
+            }
             crossfadeTo(s, nextIdx, nextSong, preloadedUrl!!, plan, alreadyLoaded = true)
             return
         }
@@ -1012,7 +1004,64 @@ actual object Sound {
             ahead()
             return
         }
+        if (pos < len - 1_500L) {
+            // Preload & attach tap cleanly first rather than cold-starting on the transition frame
+            preloadOnSpare(nextSong, plan, nextUrl)
+            return
+        }
         crossfadeTo(s, nextIdx, nextSong, nextUrl, plan, alreadyLoaded = false)
+    }
+
+    private fun preloadSeekTargetMs(nextSong: Song, plan: Automix.MixPoint, nextSlot: Int): Long {
+        val preloadPitchOn = plan.pitchShift != 0
+        val preloadLatMs = if (preloadPitchOn) (AudioFilterBridge.driver?.pitchLatencyMs(nextSlot)?.toLong() ?: 85L) else 0L
+        val nextDur = nextSong.duration.takeIf { it > 0L }
+            ?: (if (nextSong.kind == "youtube") Tube.streamDuration(nextSong.id) else null)
+            ?: 0L
+        val raw = plan.startMs + preloadLatMs
+        return if (nextDur > 8_000L) raw.coerceIn(0L, nextDur - 8_000L) else raw.coerceAtLeast(0L)
+    }
+
+    private fun applyPreloadMixSettings(plan: Automix.MixPoint, nextSlot: Int) {
+        when {
+            plan.matched -> AudioFilterBridge.driver?.setCutoffs(nextSlot, if (plan.v1) 220f else 230f, if (!plan.v1) 4500f else 20000f)
+            plan.filter -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 180f, 20000f)
+            else -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 10f, 20000f)
+        }
+        AudioFilterBridge.driver?.setMixEffects(
+            nextSlot,
+            0f,
+            1f,
+            0f,
+            375f,
+            0f,
+            plan.pitchShift.toFloat(),
+            plan.pitchShift != 0,
+        )
+    }
+
+    private fun preloadOnSpare(nextSong: Song, plan: Automix.MixPoint, nextUrl: NSURL) {
+        val nextSlot = 1 - active
+        val incoming = players[nextSlot]
+        incoming.automaticallyWaitsToMinimizeStalling = true
+        val item = AVPlayerItem(uRL = nextUrl).apply {
+            applyPitchAlgorithm(this)
+        }
+        AudioFilterBridge.driver?.attach(item, nextSlot)
+        applyPreloadMixSettings(plan, nextSlot)
+        val preloadSeekMs = preloadSeekTargetMs(nextSong, plan, nextSlot)
+        attachEndObserver(nextSlot, item, nextSong)
+        incoming.pause()
+        incoming.rate = 1f
+        incoming.volume = 0f
+        incoming.replaceCurrentItemWithPlayerItem(item)
+        if (preloadSeekMs > 0L) {
+            val zero = CMTimeMake(0, 1)
+            incoming.seekToTime(CMTimeMakeWithSeconds(preloadSeekMs / 1000.0, 600), toleranceBefore = zero, toleranceAfter = zero)
+        }
+        preloadedId = nextSong.id
+        preloadedUrl = nextUrl
+        preloadedStartMs = preloadSeekMs
     }
 
     private fun crossfadeTo(
@@ -1295,99 +1344,107 @@ actual object Sound {
         }
     }
 
-    /** The next two songs' streams + audio analysis prepared concurrently while this one plays, plus lightweight stream URL pre-warming for +3/+4. */
+    /**
+     * Prioritized look-ahead:
+     * 1) Resolve + download + analyze the immediate next track FIRST (so AutoMix never competes with later queue items or MP4s),
+     * 2) Prepare +2 track,
+     * 3) Warm +3/+4 stream links and motion art last.
+     * Cancels any stale look-ahead jobs when the mood/queue changes.
+     */
     private fun ahead() {
+        aheadJob?.cancel()
         val nextIdx = nextIndex()
-        if (nextIdx < 0) return
-        prepareAheadTrack(nextIdx, prefetchMotion = true)
+        if (nextIdx < 0) {
+            aheadJob = null
+            return
+        }
         val secondIdx = when {
             nextIdx + 1 < queue.size -> nextIdx + 1
             repeating == Now.REPEAT_ALL && queue.size > 1 -> 0
             else -> -1
         }
-        if (secondIdx >= 0 && secondIdx != index && secondIdx != nextIdx) {
-            prepareAheadTrack(secondIdx, prefetchMotion = false)
+        val extraIndices = listOf(nextIdx + 2, nextIdx + 3).filter {
+            it in queue.indices && it != index && it != nextIdx && it != secondIdx
         }
-        val extraIndices = listOf(nextIdx + 2, nextIdx + 3).filter { it in queue.indices && it != index && it != nextIdx && it != secondIdx }
-        if (extraIndices.isNotEmpty()) {
-            Here.work.launch {
-                for (idx in extraIndices) {
-                    val q = queue.getOrNull(idx) ?: continue
-                    if (q.kind != "youtube") continue
-                    val target = Tube.cachedAlbum(q)
-                    if (Offline.filePath(target) == null && Tube.cachedStream(target.id) == null) {
-                        runCatching { Tube.stream(target.id) }
-                    }
+        aheadJob = Here.work.launch {
+            val nextSong = prepareAheadTrack(nextIdx)
+            if (secondIdx >= 0 && secondIdx != index && secondIdx != nextIdx) {
+                prepareAheadTrack(secondIdx)
+            }
+            for (idx in extraIndices) {
+                val q = queue.getOrNull(idx) ?: continue
+                if (q.kind != "youtube") continue
+                val target = Tube.cachedAlbum(q)
+                if (Offline.filePath(target) == null && Tube.cachedStream(target.id) == null) {
+                    runCatching { Tube.stream(target.id) }
                 }
+            }
+            if (nextSong != null && Moving.on.value &&
+                (Moving.canvasOn.value || (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true))
+            ) {
+                val canvasUrl = if (Moving.canvasOn.value) SpotifyHanded.canvas(nextSong.title, primaryArtist(nextSong.artist)) else null
+                canvasUrl?.let { MotionFileCache.prefetch(it) }
+                val pack = resolveMotionPack(nextSong)
+                pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
+                pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
             }
         }
     }
 
-    private fun prepareAheadTrack(targetIdx: Int, prefetchMotion: Boolean) {
-        val n = queue.getOrNull(targetIdx) ?: return
-        if (n.kind == "station" || n.kind == "episode") return
+    private suspend fun prepareAheadTrack(targetIdx: Int): Song? {
+        val n = queue.getOrNull(targetIdx) ?: return null
+        if (n.kind == "station" || n.kind == "episode") return null
         val needMix = Automix.mode.value != Automix.OFF
         val needBeats = Automix.mode.value == Automix.AUTOMIX
-        val wantMotion = prefetchMotion && Moving.on.value &&
-            (Moving.canvasOn.value || (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true))
-        if (needBeats && targetIdx == nextIndex()) ensureVocals(n)
+        if (needBeats && targetIdx == nextIndex()) {
+            scope.launch { ensureVocals(n) }
+        }
         if (n.kind == "youtube") {
-            Here.work.launch {
-                val localOffline = Offline.filePath(n)
-                if (localOffline != null) {
-                    if (needMix) {
-                        AudioAnalysis.prepare(n, "file://$localOffline", needBeats) { scope.launch { invalidatePlan() } }
+            val localOffline = Offline.filePath(n)
+            if (localOffline != null) {
+                if (needMix) {
+                    AudioAnalysis.prepare(n, "file://$localOffline", needBeats) {
+                        scope.launch { invalidatePlan(); checkMix() }
                     }
-                    return@launch
                 }
-                val base = Tube.cachedAlbum(n)
-                val resolved = if (Tube.needsAudioUpgrade(base)) Tube.preferAlbumAudio(base) else base
-                if (resolved != n) {
-                    scope.launch {
-                        val q = queue.toMutableList()
-                        if (targetIdx in q.indices && q[targetIdx].id == n.id) {
-                            q[targetIdx] = resolved
-                            queue = q
-                            if (targetIdx == nextIndex() && preloadedId == n.id) {
-                                outgoing.pause()
-                                outgoing.replaceCurrentItemWithPlayerItem(null)
-                                invalidatePlan()
-                            } else if (targetIdx == nextIndex()) {
-                                invalidatePlan()
-                            }
+                return n
+            }
+            val base = Tube.cachedAlbum(n)
+            val resolved = if (Tube.needsAudioUpgrade(base)) Tube.preferAlbumAudio(base) else base
+            if (resolved != n) {
+                scope.launch {
+                    val q = queue.toMutableList()
+                    if (targetIdx in q.indices && q[targetIdx].id == n.id) {
+                        q[targetIdx] = resolved
+                        queue = q
+                        if (targetIdx == nextIndex()) {
+                            if (preloadedId == n.id) clearPreloaded()
+                            invalidatePlan()
+                            checkMix()
                         }
                     }
                 }
-                val link = Offline.filePath(resolved)?.let { "file://$it" } ?: runCatching { Tube.stream(resolved.id) }.getOrNull()
-                if (needMix && link != null) {
-                    AudioAnalysis.prepare(resolved, link, needBeats) { scope.launch { invalidatePlan() } }
-                }
-                if (wantMotion) {
-                    val canvasUrl = if (Moving.canvasOn.value) SpotifyHanded.canvas(resolved.title, primaryArtist(resolved.artist)) else null
-                    canvasUrl?.let { MotionFileCache.prefetch(it) }
-                    val pack = resolveMotionPack(resolved)
-                    pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
-                    pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
+            }
+            val link = Offline.filePath(resolved)?.let { "file://$it" } ?: runCatching { Tube.stream(resolved.id) }.getOrNull()
+            if (link != null && targetIdx == nextIndex()) {
+                scope.launch { checkMix() }
+            }
+            if (needMix && link != null) {
+                AudioAnalysis.prepare(resolved, link, needBeats) {
+                    scope.launch { invalidatePlan(); checkMix() }
                 }
             }
+            return resolved
         } else {
             if (needMix) {
                 val link = Offline.filePath(n)?.let { "file://$it" } ?: Server.stream(n)
                 if (link != null) {
-                    Here.work.launch {
-                        AudioAnalysis.prepare(n, link, needBeats) { scope.launch { invalidatePlan() } }
+                    AudioAnalysis.prepare(n, link, needBeats) {
+                        scope.launch { invalidatePlan(); checkMix() }
                     }
                 }
             }
-            if (wantMotion) {
-                Here.work.launch {
-                    val canvasUrl = if (Moving.canvasOn.value) SpotifyHanded.canvas(n.title, primaryArtist(n.artist)) else null
-                    canvasUrl?.let { MotionFileCache.prefetch(it) }
-                    val pack = resolveMotionPack(n)
-                    pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
-                    pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
-                }
-            }
+            return n
         }
     }
 

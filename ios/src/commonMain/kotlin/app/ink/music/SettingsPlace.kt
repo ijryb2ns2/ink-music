@@ -260,6 +260,7 @@ private fun MusicPart(opened: Long) {
     val hidden by PlaceFilter.hidden.collectAsState()
     val tellYoutube by SoundPrefs.tellYoutube.collectAsState()
     val preferAlbum by SoundPrefs.preferAlbumVersion.collectAsState()
+    val stealthStreams by SoundPrefs.stealthStreams.collectAsState()
     val scope = rememberCoroutineScope()
     var syncing by remember { mutableStateOf(false) }
     var serverChecking by remember { mutableStateOf<String?>(null) }
@@ -365,6 +366,8 @@ private fun MusicPart(opened: Long) {
                 Pick(listOf("tell youtube" to tellYoutube, "don't" to !tellYoutube)) { SoundPrefs.setTellYoutube(it == 0) }
                 PickLabel("auto album version (square cover + official audio over music videos)")
                 Pick(listOf("album version" to preferAlbum, "keep as listed" to !preferAlbum)) { SoundPrefs.setPreferAlbumVersion(it == 0) }
+                PickLabel("account safety (anonymous audio keeps streaming traffic off your google account; falls back for uploads)")
+                Pick(listOf("signed-in (256k)" to !stealthStreams, "anonymous (safer)" to stealthStreams)) { SoundPrefs.setStealthStreams(it == 1) }
             } else {
                 Word(if (tubeSaid == "signing in") "signing in" else "sign in to youtube music >", pixel(14.sp, if (tubeSaid == "signing in") Ink.dim else Ink.ink), touch = 8.dp) {
                     if (tubeSaid == "signing in") return@Word
@@ -698,6 +701,7 @@ private fun OfflinePart(opened: Long) {
     val keepingIds by Offline.keeping.collectAsState()
     val keptBytes by Offline.bytes.collectAsState()
     val small by Offline.small.collectAsState()
+    val safeDownloads by SoundPrefs.safeOfflineDownloads.collectAsState()
     val keepMode by KeepLoved.mode.collectAsState()
     val offered by KeepLoved.offered.collectAsState()
     val waitingCount by KeepLoved.waitingCount.collectAsState()
@@ -746,6 +750,8 @@ private fun OfflinePart(opened: Long) {
             "server songs: original (lossless/raw) or smaller (mp3 320). youtube music always keeps its best aac stream",
         ) {
             Pick(listOf("as they are" to !small, "smaller" to small)) { Offline.setSmall(it == 1) }
+            PickLabel("youtube download safety (anonymous keeps bulk downloads off your google account; falls back for uploads)")
+            Pick(listOf("anonymous (safer)" to safeDownloads, "signed-in (256k)" to !safeDownloads)) { SoundPrefs.setSafeOfflineDownloads(it == 0) }
         }
 
         SettingRow(

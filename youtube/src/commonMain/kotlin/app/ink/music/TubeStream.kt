@@ -33,9 +33,43 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
     private var code: String? = null
     private var sts: Int? = null
     private var streaming: String? = null
+    private var cooldownUntilMs = 0L
+    private var cooldownStep = 0
+    private var blockStreak = 0
 
     /** Each step's word, for the log ("ink-youtube"). */
     var log: (String) -> Unit = {}
+
+    fun backoffRemainingMs(): Long = guard.run { (cooldownUntilMs - nowMs()).coerceAtLeast(0L) }
+
+    private fun recordHealthy() = guard.run {
+        cooldownUntilMs = 0L
+        cooldownStep = 0
+        blockStreak = 0
+    }
+
+    private fun recordRateLimit(severe: Boolean, why: String) {
+        val waitMs = guard.run {
+            if (!severe) {
+                blockStreak += 1
+                if (blockStreak < 3) return@run 0L
+                blockStreak = 0
+            } else {
+                blockStreak = 0
+            }
+            val waits = longArrayOf(30_000L, 120_000L, 300_000L, 600_000L)
+            val d = waits[cooldownStep.coerceIn(0, waits.lastIndex)]
+            cooldownStep = (cooldownStep + 1).coerceAtMost(waits.lastIndex)
+            cooldownUntilMs = maxOf(cooldownUntilMs, nowMs() + d)
+            d
+        }
+        if (waitMs > 0L) log("rate-limit cooldown ${waitMs / 1000}s ($why)")
+    }
+
+    private fun isBotOrLimitReason(reason: String?): Boolean {
+        val r = reason?.lowercase().orEmpty()
+        return "bot" in r || "too many" in r || "rate limit" in r || "unusual traffic" in r
+    }
 
     private fun ready(): Pair<InnerTube, InnerTube.Session>? = guard.run {
         val s = session
@@ -77,19 +111,33 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
     // the web player's turned away twice running: the plain way first, till it gives a song again
     private var webMisses = 0
 
-    // signed in, the web player's first: only it offers Premium's 256k and your uploads
-    fun stream(videoId: String): Stream? {
+    // signed in, the web player's first unless preferAnonymous is set (e.g. bulk downloads / stealth mode)
+    fun stream(videoId: String, preferAnonymous: Boolean = false): Stream? {
         val t0 = nowMs()
-        val webFirst = signed != null && guard.run { webMisses } < 2
+        val webFirst = signed != null && !preferAnonymous && guard.run { webMisses } < 2
         val s = if (webFirst) web(videoId) ?: vision(videoId) ?: ios(videoId) else vision(videoId) ?: web(videoId) ?: ios(videoId)
         log("$videoId: ${s?.how ?: "none"} in ${nowMs() - t0} ms")
         return s
     }
 
     private var visitor: String? = null
+    private var visitorAtMs = 0L
+    private val visitorFile get() = File(dir, "vision-visitor.json")
 
     private fun ensureVisitor(): String? {
-        guard.run { visitor }?.let { return it }
+        guard.run {
+            if (visitor != null && nowMs() - visitorAtMs < 6 * 3_600_000L) return@run visitor
+            runCatching { JSONObject(visitorFile.readText()) }.getOrNull()?.let { o ->
+                val v = o.optString("v").takeIf { it.isNotEmpty() }
+                val at = o.optLong("at")
+                if (v != null && nowMs() - at < 6 * 3_600_000L) {
+                    visitor = v
+                    visitorAtMs = at
+                    return@run v
+                }
+            }
+            null
+        }?.let { return it }
         val client = JSONObject().put("clientName", "VISIONOS").put("clientVersion", VISION_VERSION).put("clientScreen", "WATCH").put("platform", "MOBILE")
             .put("deviceMake", "Apple").put("deviceModel", "RealityDevice14,1").put("osName", "visionOS").put("osVersion", "25.6.0.23O471").put("hl", "en").put("gl", "US")
         val r = runCatching {
@@ -97,25 +145,55 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
                 mapOf("Content-Type" to "application/json", "User-Agent" to VISION_UA),
                 JSONObject().put("context", JSONObject().put("client", client)).toString().encodeToByteArray())
         }.getOrNull() ?: return null
+        if (r.code == 429) {
+            recordRateLimit(severe = true, "visitor_id 429")
+            return null
+        }
         return JSONObject(r.text).optJSONObject("responseContext")?.optString("visitorData")
-            ?.takeIf { it.isNotEmpty() }?.also { guard.run { visitor = it } }
+            ?.takeIf { it.isNotEmpty() }?.also { v ->
+                val now = nowMs()
+                guard.run { visitor = v; visitorAtMs = now }
+                runCatching {
+                    dir.mkdirs()
+                    visitorFile.writeText(JSONObject().put("v", v).put("at", now).toString())
+                }
+            }
     }
 
     /** As YouTube's visionOS app asks: its visitor id made once, then each song's plain link. */
     private fun vision(videoId: String): Stream? = runCatching {
         val client = JSONObject().put("clientName", "VISIONOS").put("clientVersion", VISION_VERSION).put("clientScreen", "WATCH").put("platform", "MOBILE")
             .put("deviceMake", "Apple").put("deviceModel", "RealityDevice14,1").put("osName", "visionOS").put("osVersion", "25.6.0.23O471").put("hl", "en").put("gl", "US")
-        fun ask(endpoint: String, body: JSONObject, v: String?): JSONObject {
+        fun ask(endpoint: String, body: JSONObject, v: String?): Pair<Int, JSONObject> {
             val headers = mapOf("Content-Type" to "application/json", "User-Agent" to VISION_UA) + (v?.let { mapOf("X-Goog-Visitor-Id" to it) } ?: emptyMap())
             v?.let { client.put("visitorData", it) }
-            return JSONObject(http("https://www.youtube.com/youtubei/v1/$endpoint?prettyPrint=false", "POST", headers,
-                body.put("context", JSONObject().put("client", client)).toString().encodeToByteArray()).text)
+            val reply = http("https://www.youtube.com/youtubei/v1/$endpoint?prettyPrint=false", "POST", headers,
+                body.put("context", JSONObject().put("client", client)).toString().encodeToByteArray())
+            return reply.code to JSONObject(reply.text)
         }
         val v = ensureVisitor() ?: return null.also { log("$videoId: no visitor") }
         val cpn = (1..16).map { CPN[kotlin.random.Random.nextInt(CPN.length)] }.joinToString("")
-        val answer = ask("player", JSONObject().put("videoId", videoId).put("cpn", cpn).put("contentCheckOk", true).put("racyCheckOk", true), v)
+        val (httpCode, answer) = ask("player", JSONObject().put("videoId", videoId).put("cpn", cpn).put("contentCheckOk", true).put("racyCheckOk", true), v)
+        if (httpCode == 429) {
+            recordRateLimit(severe = true, "vision player 429")
+            return null
+        }
+        if (httpCode == 403) {
+            recordRateLimit(severe = false, "vision player 403")
+            guard.run { visitor = null }
+            return null
+        }
         val status = answer.optJSONObject("playabilityStatus")
-        if (status?.optString("status") != "OK") return null.also { log("$videoId visionos: ${status?.optString("status")} ${status?.optString("reason")}"); guard.run { visitor = null } }
+        if (status?.optString("status") != "OK") {
+            val st = status?.optString("status")
+            val reason = status?.optString("reason")
+            log("$videoId visionos: $st $reason")
+            if (isBotOrLimitReason(reason)) {
+                recordRateLimit(severe = true, "vision $st")
+                guard.run { visitor = null }
+            }
+            return null
+        }
         val pick = aac(answer) ?: return null
         val link = pick.optString("url").ifEmpty { return null }
         if (!opens(link, pick.optString("contentLength").toLongOrNull())) return null.also { log("$videoId: visionos turned away"); guard.run { visitor = null } }
@@ -130,7 +208,12 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
         val pot = js.poToken(videoId)
         val answer = tube.player(videoId, sts, pot)
         val status = answer.optJSONObject("playabilityStatus")
-        if (status?.optString("status") != "OK") return null.also { log("$videoId: ${status?.optString("status")} ${status?.optString("reason")}") }
+        if (status?.optString("status") != "OK") {
+            val st = status?.optString("status")
+            val reason = status?.optString("reason")
+            if (isBotOrLimitReason(reason)) recordRateLimit(severe = true, "web $st")
+            return null.also { log("$videoId: $st $reason") }
+        }
         val pick = aac(answer) ?: return null.also { log("$videoId: no aac") }
         val cipher = pick.optString("signatureCipher").takeIf { it.isNotEmpty() }?.split('&')?.associate { kv ->
             kv.substringBefore('=') to urlDecode(kv.substringAfter('='))
@@ -181,7 +264,18 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
      * first bytes then rejects the middle), avoiding a second round-trip when the middle already succeeds.
      */
     private fun opens(url: String, length: Long?): Boolean = runCatching {
-        fun at(from: Long) = http(url, headers = mapOf("Range" to "bytes=$from-${from + 1}"), connectMs = 3_500, readMs = 3_500, follow = 3).code in 200..206
+        fun at(from: Long): Boolean {
+            val r = http(url, headers = mapOf("Range" to "bytes=$from-${from + 1}"), connectMs = 3_500, readMs = 3_500, follow = 3)
+            when (r.code) {
+                in 200..206 -> {
+                    recordHealthy()
+                    return true
+                }
+                429 -> recordRateLimit(severe = true, "stream 429")
+                403 -> recordRateLimit(severe = false, "stream 403")
+            }
+            return false
+        }
         if (length != null && length >= 400_000) at(length / 2) else at(0)
     }.getOrDefault(false)
 

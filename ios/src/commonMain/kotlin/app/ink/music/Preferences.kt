@@ -102,12 +102,20 @@ object SoundPrefs {
     private val _avoidCoversAndAi = MutableStateFlow(Store.get("youtube.avoidCoversAi") != "off")
     val avoidCoversAndAi: StateFlow<Boolean> = _avoidCoversAndAi
 
+    private val _stealthStreams = MutableStateFlow(Store.get("youtube.stealthStreams") == "on")
+    val stealthStreams: StateFlow<Boolean> = _stealthStreams
+
+    private val _safeOfflineDownloads = MutableStateFlow(Store.get("offline.safeDownload") != "off")
+    val safeOfflineDownloads: StateFlow<Boolean> = _safeOfflineDownloads
+
     fun setQuality(q: Int) { val v = q.coerceIn(0, 2); _quality.value = v; Store.set("sound.quality", v.toString()) }
     fun setSoftPause(on: Boolean) { _softPause.value = on; Store.set("sound.softPause", if (on) "on" else "off") }
     fun setTellYoutube(on: Boolean) { _tellYoutube.value = on; Store.set("youtube.tell", if (on) "on" else "off") }
     fun setSongsOnly(on: Boolean) { _songsOnly.value = on; Store.set("youtube.songsOnly", if (on) "on" else "off") }
     fun setPreferAlbumVersion(on: Boolean) { _preferAlbumVersion.value = on; Store.set("youtube.albumVersion", if (on) "on" else "off") }
     fun setAvoidCoversAndAi(on: Boolean) { _avoidCoversAndAi.value = on; Store.set("youtube.avoidCoversAi", if (on) "on" else "off") }
+    fun setStealthStreams(on: Boolean) { _stealthStreams.value = on; Store.set("youtube.stealthStreams", if (on) "on" else "off") }
+    fun setSafeOfflineDownloads(on: Boolean) { _safeOfflineDownloads.value = on; Store.set("offline.safeDownload", if (on) "on" else "off") }
 }
 
 /**

@@ -68,6 +68,7 @@ object Tube {
     val albumUpgrades = kotlinx.coroutines.flow.MutableStateFlow(0)
 
     private val albumMapFile get() = File(Here.dir, "album-versions.json")
+    private val liveToStudioFile get() = File(Here.dir, "live-to-studio.json")
     private val aliasFile get() = File(Here.dir, "tube-aliases.json")
     private var albumMapLoaded = false
     private val albumMap = HashMap<String, Song>()
@@ -89,28 +90,32 @@ object Tube {
                 for (i in 0 until arr.length()) arr.optString(i).takeIf(String::isNotEmpty)?.let { set += it }
             }
         }
-        val o = runCatching { JSONObject(albumMapFile.readText()) }.getOrNull() ?: return
-        o.keys().forEach { k ->
-            val v = o.optJSONObject(k) ?: return@forEach
-            val id = v.optString("id").ifEmpty { return@forEach }
-            albumMap[k] = Song(
-                id = id,
-                title = v.optString("title"),
-                artist = v.optString("artist"),
-                album = v.optString("album"),
-                albumId = v.optString("albumId"),
-                cover = v.optString("cover").ifEmpty { null },
-                duration = v.optLong("duration"),
-                track = 0,
-                disc = 1,
-                kind = "youtube",
-            )
+        fun loadMapInto(file: File, dst: MutableMap<String, Song>) {
+            val o = runCatching { JSONObject(file.readText()) }.getOrNull() ?: return
+            o.keys().forEach { k ->
+                val v = o.optJSONObject(k) ?: return@forEach
+                val id = v.optString("id").ifEmpty { return@forEach }
+                dst[k] = Song(
+                    id = id,
+                    title = v.optString("title"),
+                    artist = v.optString("artist"),
+                    album = v.optString("album"),
+                    albumId = v.optString("albumId"),
+                    cover = v.optString("cover").ifEmpty { null },
+                    duration = v.optLong("duration"),
+                    track = 0,
+                    disc = 1,
+                    kind = "youtube",
+                )
+            }
         }
+        loadMapInto(albumMapFile, albumMap)
+        loadMapInto(liveToStudioFile, liveToStudioMap)
     }
 
-    private fun saveAlbumMapLocked() {
+    private fun saveSongMapLocked(file: File, src: Map<String, Song>, limit: Int = 600) {
         val o = JSONObject()
-        albumMap.entries.toList().takeLast(600).forEach { (k, s) ->
+        src.entries.toList().takeLast(limit).forEach { (k, s) ->
             o.put(
                 k,
                 JSONObject()
@@ -123,8 +128,11 @@ object Tube {
                     .put("duration", s.duration),
             )
         }
-        Keep.write(albumMapFile, o.toString())
+        Keep.write(file, o.toString())
     }
+
+    private fun saveAlbumMapLocked() = saveSongMapLocked(albumMapFile, albumMap, 600)
+    private fun saveLiveToStudioMapLocked() = saveSongMapLocked(liveToStudioFile, liveToStudioMap, 400)
 
     private val nonSquareThumbRe = Regex("""=w(\d+)-h(\d+)""")
     private val cleanVersionRe = Regex("""(?:[\[(]\s*(?:clean(?:\s+(?:version|edit))?|censored|radio\s*edit)\s*[\])]|\bclean\s+(?:version|edit)\b)""", RegexOption.IGNORE_CASE)
@@ -284,7 +292,10 @@ object Tube {
         if (s.kind != "youtube") return s
         if (isLiveVersion(s)) {
             if (!allowLiveToStudio) return s
-            val liveHit = guard.run { liveToStudioMap[s.id] } ?: return s
+            val liveHit = guard.run {
+                loadAlbumMapLocked()
+                liveToStudioMap[s.id]
+            } ?: return s
             return liveHit.copy(track = s.track, disc = s.disc)
         }
         if (!SoundPrefs.preferAlbumVersion.value) return s
@@ -304,7 +315,10 @@ object Tube {
     fun needsAudioUpgrade(s: Song, allowLiveToStudio: Boolean = false): Boolean {
         if (s.kind != "youtube") return false
         if (isLiveVersion(s)) {
-            return allowLiveToStudio && guard.run { s.id !in liveToStudioMap && s.id !in liveToStudioTried }
+            return allowLiveToStudio && guard.run {
+                loadAlbumMapLocked()
+                s.id !in liveToStudioMap && s.id !in liveToStudioTried
+            }
         }
         if (!SoundPrefs.preferAlbumVersion.value) return false
         val cached = guard.run { loadAlbumMapLocked(); albumMap[s.id]?.takeIf { isCompatibleUpgrade(s, it) } }
@@ -317,6 +331,7 @@ object Tube {
 
     private fun resolveStudioFromLive(s: Song): Song {
         val cached = guard.run {
+            loadAlbumMapLocked()
             val hit = liveToStudioMap[s.id]
             if (hit != null) return@run hit.copy(track = s.track, disc = s.disc)
             if (s.id in liveToStudioTried) return@run s
@@ -364,8 +379,10 @@ object Tube {
             ?.takeIf { it.id != s.id && !isLiveVersion(it) }
             ?: return s
         guard.run {
+            loadAlbumMapLocked()
             liveToStudioMap[s.id] = resolved
             explicitChecked += resolved.id
+            saveLiveToStudioMapLocked()
         }
         return resolved.copy(track = s.track, disc = s.disc)
     }
@@ -1626,13 +1643,16 @@ object Tube {
         guard.run { found.remove(id) }
     }
 
+    /** Remaining rate-limit / bot-check cooldown in ms (0 when healthy). */
+    fun backoffRemainingMs(): Long = streams.backoffRemainingMs()
+
     /** A song's stream link (blocking), kept a few hours (YouTube's links last six), deduplicated per song id. */
-    fun stream(id: String): String? {
+    fun stream(id: String, preferAnonymous: Boolean = SoundPrefs.stealthStreams.value): String? {
         cachedStream(id)?.let { return it }
         val perId = guard.run { streamLocks.getOrPut(id) { Guard() } }
         return perId.run {
             cachedStream(id)?.let { return@run it }
-            val s = streams.stream(id) ?: return@run null
+            val s = streams.stream(id, preferAnonymous = preferAnonymous) ?: return@run null
             guard.run {
                 found[id] = s.url to nowMs()
                 rates[id] = s.kbps

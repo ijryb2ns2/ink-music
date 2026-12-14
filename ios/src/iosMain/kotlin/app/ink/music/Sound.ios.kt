@@ -1386,21 +1386,10 @@ actual object Sound {
             repeating == Now.REPEAT_ALL && queue.size > 1 -> 0
             else -> -1
         }
-        val extraIndices = listOf(nextIdx + 2, nextIdx + 3).filter {
-            it in queue.indices && it != index && it != nextIdx && it != secondIdx
-        }
         aheadJob = Here.work.launch {
             val nextSong = prepareAheadTrack(nextIdx)
-            if (secondIdx >= 0 && secondIdx != index && secondIdx != nextIdx) {
+            if (secondIdx >= 0 && secondIdx != index && secondIdx != nextIdx && Tube.backoffRemainingMs() == 0L) {
                 prepareAheadTrack(secondIdx)
-            }
-            for (idx in extraIndices) {
-                val q = queue.getOrNull(idx) ?: continue
-                if (q.kind != "youtube") continue
-                val target = Tube.cachedAlbum(q, allowLiveToStudio = isAutoQueued(q.id))
-                if (Offline.filePath(target) == null && Tube.cachedStream(target.id) == null) {
-                    runCatching { Tube.stream(target.id) }
-                }
             }
             if (nextSong != null && Moving.on.value &&
                 (Moving.canvasOn.value || (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true))

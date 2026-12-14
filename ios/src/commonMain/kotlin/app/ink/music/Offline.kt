@@ -1,11 +1,13 @@
 package app.ink.music
 
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlin.random.Random
 
 /**
  * Songs kept on this iPhone / iPad (`Application Support/ink/offline/`), ready to play with no signal:
@@ -24,7 +26,8 @@ object Offline {
     private val badPathChars = Regex("""[\\/:*?"<>|\u0000-\u001F]""")
 
     private val guard = Guard()
-    private val gate = Semaphore(2)
+    private val gate = Semaphore(1)
+    private var lastYoutubeDownloadAt = 0L
     private val jobs = HashMap<String, Job>()
     private val keptEntries = HashMap<String, Entry>()
     private val savedPlaylists = LinkedHashMap<String, KeptPlaylist>()
@@ -370,13 +373,28 @@ object Offline {
 
         when (s.kind) {
             "youtube" -> {
+                // Pace consecutive YouTube downloads gently so batch keeps never look like burst scraping
+                val sinceLast = nowMs() - guard.run { lastYoutubeDownloadAt }
+                if (sinceLast in 0L until 1_400L) {
+                    delay(Random.nextLong(1_400L, 3_000L))
+                }
+                val preferAnon = SoundPrefs.stealthStreams.value || SoundPrefs.safeOfflineDownloads.value
                 for (attempt in 0..1) {
-                    if (attempt > 0) Tube.invalidateStream(s.id)
-                    val rawUrl = runCatching { Tube.stream(s.id) }.getOrNull() ?: continue
+                    var cooldown = Tube.backoffRemainingMs()
+                    while (cooldown > 0L) {
+                        delay(cooldown.coerceAtMost(1_500L))
+                        cooldown = Tube.backoffRemainingMs()
+                    }
+                    if (attempt > 0) {
+                        Tube.invalidateStream(s.id)
+                        delay(Random.nextLong(900L, 1_800L))
+                    }
+                    val rawUrl = runCatching { Tube.stream(s.id, preferAnonymous = preferAnon) }.getOrNull() ?: continue
                     val fullUrl = fullYoutubeUrl(rawUrl)
                     downloadedPath = downloadToFile(fullUrl, basePath)
                     if (downloadedPath != null) break
                 }
+                guard.run { lastYoutubeDownloadAt = nowMs() }
                 if (downloadedPath != null && s.duration <= 0L) {
                     // Preserve known stream duration in metadata if track lacked it
                     Tube.streamDuration(s.id)?.takeIf { it > 0L }?.let { d ->

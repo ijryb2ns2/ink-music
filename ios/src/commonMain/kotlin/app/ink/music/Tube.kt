@@ -311,7 +311,7 @@ object Tube {
         return found.copy(track = s.track, disc = s.disc)
     }
 
-    /** True if this YouTube track looks like a music video / clean edit / non-album upload OR an unverified non-explicit track that may have an Explicit studio version. */
+    /** True if this YouTube track looks like a music video / clean edit / non-album upload (not already an official album square track). */
     fun needsAudioUpgrade(s: Song, allowLiveToStudio: Boolean = false): Boolean {
         if (s.kind != "youtube") return false
         if (isLiveVersion(s)) {
@@ -321,12 +321,14 @@ object Tube {
             }
         }
         if (!SoundPrefs.preferAlbumVersion.value) return false
+        if (isOfficialSquare(s)) return false
+        if (s.albumId.startsWith("MPREb") && !hasVideoMarkers(s.title) && !isCleanTitle(s.title) && !isVideoThumbUrl(s.cover) && guard.run { s.id !in videoThumbIds }) {
+            return false
+        }
         val cached = guard.run { loadAlbumMapLocked(); albumMap[s.id]?.takeIf { isCompatibleUpgrade(s, it) } }
-        if (cached != null && isOfficialSquare(cached) && (cached.id in explicitIds || cached.id in explicitChecked)) return false
-        val isCleanAlbumOrUnchecked = s.id !in explicitIds && s.id !in explicitChecked
-        if (s.albumId.startsWith("MPREb") && !hasVideoMarkers(s.title) && !isCleanTitle(s.title) && !isCleanAlbumOrUnchecked) return false
-        if (guard.run { s.id in albumTried && s.id in explicitChecked }) return false
-        return isVideoThumbUrl(s.cover) || hasVideoMarkers(s.title) || isCleanTitle(s.title) || guard.run { s.id in videoThumbIds } || isCleanAlbumOrUnchecked
+        if (cached != null && isOfficialSquare(cached)) return false
+        if (guard.run { s.id in albumTried }) return false
+        return isVideoThumbUrl(s.cover) || hasVideoMarkers(s.title) || isCleanTitle(s.title) || s.albumId.isBlank() || guard.run { s.id in videoThumbIds }
     }
 
     private fun resolveStudioFromLive(s: Song): Song {

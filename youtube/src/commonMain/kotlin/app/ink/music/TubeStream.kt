@@ -265,7 +265,7 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
      */
     private fun opens(url: String, length: Long?): Boolean = runCatching {
         fun at(from: Long): Boolean {
-            val r = http(url, headers = mapOf("Range" to "bytes=$from-${from + 1}"), connectMs = 3_500, readMs = 3_500, follow = 3)
+            val r = http(url, headers = mapOf("Range" to "bytes=$from-${from + 1}"), connectMs = 2_000, readMs = 2_000, follow = 3)
             when (r.code) {
                 in 200..206 -> {
                     recordHealthy()

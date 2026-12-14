@@ -693,10 +693,28 @@ actual object Sound {
                 heardOf = base
             }
             _now.value = Now(base, false, 0, base.duration, index, queue.size, shuffled, repeating, moving = false)
-            scope.launch {
-                val resolved = Here.off {
-                    if (Tube.needsAudioUpgrade(base, allowLiveToStudio = allowLive)) Tube.preferAlbumAudio(base, allowLiveToStudio = allowLive) else base
+            val needsUpgrade = Tube.needsAudioUpgrade(base, allowLiveToStudio = allowLive)
+            val cachedUrl = if (!needsUpgrade) Tube.cachedStream(base.id) else null
+            if (cachedUrl != null) {
+                val readySong = if (base.duration <= 0L) {
+                    Tube.streamDuration(base.id)?.takeIf { it > 0L }?.let { d ->
+                        val withDur = base.copy(duration = d)
+                        val q = queue.toMutableList()
+                        if (at in q.indices) q[at] = withDur
+                        queue = q
+                        heardOf = withDur
+                        withDur
+                    } ?: base
+                } else base
+                NSURL.URLWithString(cachedUrl)?.let { nsUrl ->
+                    start(readySong, nsUrl)
+                    return
                 }
+            }
+            scope.launch {
+                val resolved = if (needsUpgrade) {
+                    Here.off { Tube.preferAlbumAudio(base, allowLiveToStudio = allowLive) }
+                } else base
                 if (index != at || queue.getOrNull(index)?.id != base.id) return@launch
                 if (resolved != base) {
                     if (allowLive) markAutoQueued(resolved.id)

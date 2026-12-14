@@ -115,13 +115,13 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
     private final class StereoEchoState {
         static let maxDelay = 32768 // power of 2 (~680 ms at 48 kHz)
         static let mask = maxDelay - 1
-        var buffers = (0..<8).map { _ in [Float](repeating: 0, count: maxDelay) }
-        var lp = [Float](repeating: 0, count: 8)
+        var buffers = (0..<2).map { _ in [Float](repeating: 0, count: maxDelay) }
+        var lp = [Float](repeating: 0, count: 2)
         var writeIdx: Int = 0
         var active = false
 
         func reset() {
-            for c in 0..<8 {
+            for c in 0..<2 {
                 for i in 0..<StereoEchoState.maxDelay { buffers[c][i] = 0 }
                 lp[c] = 0
             }
@@ -131,11 +131,11 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
 
         @inline(__always)
         func processSample(_ dry: Float, ch: Int, dryGain: Float, wet: Float, delaySamples: Int, feedback: Float) -> Float {
+            guard ch >= 0 && ch < 2 else { return dry.isFinite ? dry : 0 }
             let safeDry = dry.isFinite ? dry : 0
             let readIdx = (writeIdx - delaySamples) & StereoEchoState.mask
             let d = buffers[ch][readIdx]
-            let crossCh = ch < 2 ? 1 - ch : ch
-            let dCross = buffers[crossCh][readIdx]
+            let dCross = buffers[1 - ch][readIdx]
             let fbIn = (d * 0.82 + dCross * 0.18) * feedback
             let nextLp = lp[ch] + 0.24 * (fbIn - lp[ch])
             lp[ch] = nextLp.isFinite ? max(-1.5, min(1.5, nextLp)) : 0
@@ -165,7 +165,11 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var targetPitchSemitones: Float = 0
         var targetPitchEngaged: Bool = false
         var measuredSampleRate: Double = 44100
+        var measuredChannels: Int = 2
         var measuredPitchLatencyMs: Double = 0
+        var preparedPitchNode: SignalsmithPitchNode?
+        var preparedPitchSr: Double = 0
+        var preparedPitchCh: Int = 0
     }
 
     /// Isolated DSP processor owned 1:1 by a single MTAudioProcessingTap (created in attach, released in tapFinalize).
@@ -228,6 +232,9 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
     ) {
         let idx = slot == 0 ? 0 : 1
         let c = slots[idx]
+        var needBuild = false
+        var sr: Double = 44100
+        var ch: Int = 2
         os_unfair_lock_lock(&c.lock)
         c.targetVocalCutDb = vocalCutDb
         c.targetDryGain = dryGain
@@ -236,7 +243,26 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         c.targetEchoFeedback = echoFeedback
         c.targetPitchSemitones = pitchSemitones
         c.targetPitchEngaged = pitchEngaged
+        if pitchEngaged {
+            sr = c.measuredSampleRate > 0 ? c.measuredSampleRate : 44100
+            ch = c.measuredChannels > 0 ? c.measuredChannels : 2
+            if c.preparedPitchNode == nil || c.preparedPitchSr != sr || c.preparedPitchCh != ch {
+                needBuild = true
+            }
+        }
         os_unfair_lock_unlock(&c.lock)
+        if needBuild {
+            let built = SignalsmithPitchNode(sampleRate: sr, channels: Int32(ch))
+            let lat = built.latencyMs()
+            os_unfair_lock_lock(&c.lock)
+            if c.preparedPitchNode == nil || c.preparedPitchSr != sr || c.preparedPitchCh != ch {
+                c.preparedPitchNode = built
+                c.preparedPitchSr = sr
+                c.preparedPitchCh = ch
+                c.measuredPitchLatencyMs = lat
+            }
+            os_unfair_lock_unlock(&c.lock)
+        }
     }
 
     func pitchLatencyMs(slot: Int32) -> Double {
@@ -244,7 +270,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         let c = slots[idx]
         os_unfair_lock_lock(&c.lock)
         let sr = c.measuredSampleRate > 0 ? c.measuredSampleRate : 44100.0
-        let lat = c.measuredPitchLatencyMs > 0 ? c.measuredPitchLatencyMs : (5120.0 * 1000.0 / sr)
+        let lat = c.measuredPitchLatencyMs > 0 ? c.measuredPitchLatencyMs : (2560.0 * 1000.0 / sr)
         os_unfair_lock_unlock(&c.lock)
         return lat
     }
@@ -363,15 +389,36 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         proc.lastLpHz = 20000
         proc.lastVocalCutDb = 0
         proc.wasPitchEngaged = false
-        let node = SignalsmithPitchNode(sampleRate: sr, channels: Int32(ch))
-        proc.pitchNode = node
-        let lat = node.latencyMs()
+        var wantPitch = false
+        var existingNode: SignalsmithPitchNode?
         os_unfair_lock_lock(&proc.controls.lock)
         if proc.controls.generation == proc.generation {
             proc.controls.measuredSampleRate = sr
-            proc.controls.measuredPitchLatencyMs = lat
+            proc.controls.measuredChannels = ch
+            wantPitch = proc.controls.targetPitchEngaged
+            if proc.controls.preparedPitchSr == sr && proc.controls.preparedPitchCh == ch {
+                existingNode = proc.controls.preparedPitchNode
+            }
         }
         os_unfair_lock_unlock(&proc.controls.lock)
+        if let node = existingNode {
+            node.reset()
+            proc.pitchNode = node
+        } else if wantPitch {
+            let node = SignalsmithPitchNode(sampleRate: sr, channels: Int32(ch))
+            let lat = node.latencyMs()
+            proc.pitchNode = node
+            os_unfair_lock_lock(&proc.controls.lock)
+            if proc.controls.generation == proc.generation {
+                proc.controls.preparedPitchNode = node
+                proc.controls.preparedPitchSr = sr
+                proc.controls.preparedPitchCh = ch
+                proc.controls.measuredPitchLatencyMs = lat
+            }
+            os_unfair_lock_unlock(&proc.controls.lock)
+        } else {
+            proc.pitchNode = nil
+        }
     }
 
     private let tapUnprepare: MTAudioProcessingTapUnprepareCallback = { tap in
@@ -416,6 +463,11 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                 proc.lastEchoFeedback = proc.controls.targetEchoFeedback
                 proc.lastPitchSemitones = proc.controls.targetPitchSemitones
                 proc.lastPitchEngaged = proc.controls.targetPitchEngaged
+                if proc.lastPitchEngaged && proc.pitchNode == nil &&
+                    proc.controls.preparedPitchSr == proc.sampleRate &&
+                    proc.controls.preparedPitchCh == proc.channels {
+                    proc.pitchNode = proc.controls.preparedPitchNode
+                }
             }
             os_unfair_lock_unlock(&proc.controls.lock)
         }

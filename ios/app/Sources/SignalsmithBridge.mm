@@ -24,7 +24,7 @@ static constexpr int kMaxFrames = 8192;
         _sampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
         _channels = std::max(1, std::min(8, channels));
         _lastSemitones = 0.0f;
-        _stretch.configure(_channels, 4096, 1024);
+        _stretch.configure(_channels, 2048, 512);
         _stretch.setTransposeSemitones(0.0f, static_cast<float>(8000.0 / _sampleRate));
         _inScratch.resize(_channels, std::vector<float>(kMaxFrames, 0.0f));
         _outScratch.resize(_channels, std::vector<float>(kMaxFrames, 0.0f));
@@ -35,7 +35,7 @@ static constexpr int kMaxFrames = 8192;
             _outPtrs[c] = _outScratch[c].data();
         }
         // Warm up internal STFT buffers once so CoreAudio's render callback never allocates
-        _stretch.process(_inPtrs.data(), 4096, _outPtrs.data(), 4096);
+        _stretch.process(_inPtrs.data(), 2048, _outPtrs.data(), 2048);
         _stretch.reset();
     }
     return self;

@@ -393,7 +393,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                 val t = m.through(nowMs())
                 value = t
                 if (t == null) break
-                delay(16)
+                delay(33)
             }
         }
         val frost = rememberHazeState()

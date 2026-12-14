@@ -414,6 +414,6 @@ object AudioAnalysis {
         val pn = at(en.headLv, newMs) ?: return 1.0
         val sum = po * gOld * gOld + pn * gNew * gNew
         val ref = po * (1.0 - t) + pn * ride * ride * t
-        return if (sum > ref * 1.26 && sum > 1e-9) sqrt(ref * 1.26 / sum) else 1.0
+        return if (sum > ref * 1.26 && sum > 1e-9) sqrt(ref * 1.26 / sum).coerceIn(0.45, 1.0) else 1.0
     }
 }

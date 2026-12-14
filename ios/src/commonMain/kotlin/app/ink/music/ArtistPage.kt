@@ -35,6 +35,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Brush
@@ -116,12 +117,39 @@ fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
                     val photo = i?.photo
                     val artistName = i?.name ?: name
                     val artistDither by Moving.artistDither.collectAsState()
+                    val photoImg by produceState<ImageBitmap?>(Images.cached(photo, 1080), photo) {
+                        value = Images.cached(photo, 1080)
+                        if (value == null && photo != null) value = Images.load(photo, 1080)
+                    }
                     if (photo != null || waiting) BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomStart) {
-                        val side = minOf(maxWidth, 560.dp)
-                        Box(Modifier.size(side).align(Alignment.Center)) {
+                        val img = photoImg
+                        val ratio = if (img != null && img.height > 0) img.width.toFloat() / img.height.toFloat() else 1f
+                        val isWidePhoto = img != null && ratio > 1.25f && !artistDither
+                        val wideScreen = maxWidth >= 600.dp
+                        val heroWidth = if (isWidePhoto) maxWidth else minOf(maxWidth, 560.dp)
+                        val heroHeight = when {
+                            isWidePhoto -> {
+                                val targetRatio = if (wideScreen) ratio.coerceIn(1.35f, 2.40f) else ratio.coerceIn(1.25f, 1.75f)
+                                (heroWidth / targetRatio).coerceIn(240.dp, 460.dp)
+                            }
+                            img != null && !artistDither && ratio < 0.95f -> minOf(heroWidth / ratio.coerceAtLeast(0.75f), 560.dp)
+                            else -> heroWidth
+                        }
+                        Box(Modifier.width(heroWidth).height(heroHeight).align(Alignment.Center).background(Ink.plate)) {
                             if (photo != null) {
-                                if (artistDither) Dithered(photo, Modifier.fillMaxSize())
-                                else Cover(photo, 1080, artistName, Modifier.fillMaxSize())
+                                if (artistDither) {
+                                    Dithered(photo, Modifier.fillMaxSize())
+                                } else if (img != null) {
+                                    Image(
+                                        img,
+                                        null,
+                                        Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.Crop,
+                                        alignment = BiasAlignment(0f, -0.55f),
+                                    )
+                                } else {
+                                    Cover(photo, 1080, artistName, Modifier.fillMaxSize())
+                                }
                             }
                             ArtistVideo(artistName, Modifier.fillMaxSize())
                             Box(
@@ -270,18 +298,25 @@ fun Dithered(url: String, modifier: Modifier, px: Int = 1080) {
         val shown = remember(img) { Animatable(0f) }
         LaunchedEffect(img) { if (img != null) shown.animateTo(1f, tween(900, easing = Motion.expo)) }
         img?.let {
-            Image(it, null, Modifier.fillMaxSize().alpha(shown.value), contentScale = ContentScale.Crop, filterQuality = FilterQuality.None)
+            Image(
+                it,
+                null,
+                Modifier.fillMaxSize().alpha(shown.value),
+                contentScale = ContentScale.Crop,
+                alignment = BiasAlignment(0f, -0.45f),
+                filterQuality = FilterQuality.None,
+            )
         }
     }
 }
 
-/** A wide photo cut to its middle square (the dither reads a square). */
+/** A wide photo cut to its middle square (biased upward for portraits so heads aren't cropped). */
 private fun square(img: ImageBitmap): ImageBitmap {
     if (img.width == img.height) return img
     val n = minOf(img.width, img.height)
     val px = IntArray(img.width * img.height)
     img.readPixels(px)
-    val x0 = (img.width - n) / 2; val y0 = (img.height - n) / 2
+    val x0 = (img.width - n) / 2; val y0 = ((img.height - n) / 4).coerceAtLeast(0)
     val out = IntArray(n * n) { k -> px[(y0 + k / n) * img.width + x0 + k % n] }
     return imageOf(out, n)
 }

@@ -3,7 +3,6 @@ package app.ink.music
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -326,28 +325,38 @@ private fun QuickMoodStrip(
             Tube.UpMood.PARTY,
         )
     }
-    Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        moods.forEach { mood ->
-            val on = activeMood == mood
-            val text = when {
-                on && loading -> "${mood.label}..."
-                mood == Tube.UpMood.ALL -> "quick mix"
-                else -> mood.label
-            }
-            Box(
-                Modifier
-                    .background(if (on) Ink.ink else Ink.plate)
-                    .border(1.dp, if (on) Ink.ink else Ink.line)
-                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onPick(mood) })
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-            ) {
-                BasicText(text, style = pixel(12.sp, if (on) Ink.black else Ink.mid))
+    Column(Modifier.fillMaxWidth().padding(bottom = 14.dp)) {
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            moods.forEach { mood ->
+                val on = activeMood == mood
+                val col = if (on) Ink.ink else Ink.dim
+                val text = when {
+                    on && loading -> "${mood.label}..."
+                    mood == Tube.UpMood.ALL -> "mix"
+                    else -> mood.label
+                }
+                Column(
+                    Modifier
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onPick(mood) })
+                        .padding(vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Sprite(moodSprite(mood), col, 2.dp)
+                        Spacer(Modifier.width(6.dp))
+                        BasicText(text, style = pixel(12.sp, col), maxLines = 1)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Box(Modifier.width(if (on) 18.dp else 0.dp).height(1.5.dp).background(if (on) Ink.ink else Color.Transparent))
+                }
             }
         }
+        Spacer(Modifier.height(6.dp))
+        Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp).height(1.dp).background(Ink.line))
     }
 }
 
@@ -362,47 +371,63 @@ private fun HeroSpotlight(
 ) {
     val art = rememberCover(song.cover, 200)
     val accentWash by animateColorAsState(
-        art?.accent?.copy(alpha = 0.14f) ?: Color.Transparent,
+        art?.accent?.copy(alpha = 0.11f) ?: Color.Transparent,
         tween(450),
         label = "heroWash",
     )
-    Box(
+    Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp)
-            .padding(bottom = 12.dp)
-            .background(Ink.plate)
             .background(Brush.horizontalGradient(listOf(accentWash, Color.Transparent)))
-            .border(1.dp, if (isPlayingNow) Ink.ink.copy(alpha = 0.35f) else Ink.line)
             .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onPrimary))
-            .padding(14.dp),
+            .padding(horizontal = 20.dp, vertical = 14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(84.dp)) {
-                Cover(song.cover, 400, song.title, Modifier.fillMaxSize())
-            }
-            Spacer(Modifier.width(14.dp))
+            Cover(song.cover, 400, song.title, Modifier.size(96.dp))
+            Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
-                val badge = when {
-                    isPlayingNow && moving -> "playing now"
-                    isPlayingNow -> "paused"
-                    else -> "pick up listening"
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isPlayingNow) {
+                        Sprite(PLAY, if (moving) Ink.ink else Ink.mid, 1.5.dp)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    val badge = when {
+                        isPlayingNow && moving -> "playing now"
+                        isPlayingNow -> "paused"
+                        else -> "on deck"
+                    }
+                    BasicText(badge, style = pixel(12.sp, if (isPlayingNow) Ink.ink else Ink.mid), maxLines = 1)
                 }
-                BasicText(badge, style = pixel(12.sp, if (isPlayingNow) Ink.ink else Ink.mid), maxLines = 1)
                 Spacer(Modifier.height(4.dp))
-                BasicText(song.title.uppercase(), style = headline(19.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                BasicText(song.title.uppercase(), style = headline(22.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
                 BasicText(
                     listOf(song.artist, song.album).filter { it.isNotBlank() }.joinToString(" · ").lowercase(),
                     style = pixel(12.sp, Ink.mid),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 3.dp),
+                    modifier = Modifier.padding(top = 4.dp),
                 )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Word(if (isPlayingNow) "OPEN PLAYER >" else "PLAY >", headline(13.sp), touch = 4.dp, onClick = onPrimary)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onPrimary))
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Sprite(PLAY, Ink.ink, 1.5.dp)
+                        Spacer(Modifier.width(6.dp))
+                        BasicText(if (isPlayingNow) "OPEN" else "PLAY", style = headline(13.sp))
+                    }
                     if (secondaryLabel != null) {
-                        Word(secondaryLabel, pixel(12.sp, Ink.mid), touch = 4.dp, onClick = onSecondary)
+                        Row(
+                            Modifier.clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onSecondary))
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Sprite(if (isPlayingNow) NEXT else SHUFFLE, Ink.mid, 1.5.dp)
+                            Spacer(Modifier.width(6.dp))
+                            BasicText(secondaryLabel, style = pixel(12.sp, Ink.mid))
+                        }
                     }
                 }
             }
@@ -412,58 +437,65 @@ private fun HeroSpotlight(
 
 @Composable
 private fun MonthSnapshotBar(monthPlays: Int, topArtist: String?) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp)
-            .padding(bottom = 6.dp)
-            .background(Ink.plate)
-            .border(1.dp, Ink.line)
-            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Pages.open(Page.Year("year")) })
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 8.dp)) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Pages.open(Page.Year("year")) })
+                .padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             val summary = buildList {
-                if (monthPlays > 0) add("$monthPlays plays this month")
-                if (!topArtist.isNullOrBlank()) add("top: ${topArtist.lowercase()}")
-            }.joinToString("  ·  ")
-            BasicText(summary, style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (monthPlays > 0) add("$monthPlays plays · 30d")
+                if (!topArtist.isNullOrBlank()) add(topArtist.lowercase())
+            }.joinToString("   ")
+            BasicText(summary, style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(12.dp))
+            BasicText("year >", style = pixel(12.sp, Ink.ink))
         }
-        Spacer(Modifier.width(10.dp))
-        BasicText("your year >", style = pixel(12.sp, Ink.ink))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
     }
 }
 
 @Composable
 private fun CompactRepeatGrid(songs: List<Song>, activeId: String?, onPick: (Int) -> Unit) {
-    Column(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        songs.chunked(2).forEachIndexed { rowIdx, pair ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                pair.forEachIndexed { colIdx, s ->
-                    val idx = rowIdx * 2 + colIdx
-                    val isNow = activeId == s.id
-                    Row(
-                        Modifier
-                            .weight(1f)
-                            .background(Ink.plate)
-                            .border(1.dp, if (isNow) Ink.ink else Ink.line)
-                            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onPick(idx) })
-                            .padding(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Cover(s.cover, 200, s.title, Modifier.size(44.dp))
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            BasicText(s.title.uppercase(), style = headline(13.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            BasicText(s.artist.lowercase(), style = pixel(12.sp, if (isNow) Ink.ink else Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 12.dp)) {
+        songs.forEachIndexed { idx, s ->
+            val isNow = activeId == s.id
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onPick(idx) })
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.width(26.dp), contentAlignment = Alignment.CenterStart) {
+                    if (isNow) {
+                        Sprite(PLAY, Ink.ink, 1.5.dp)
+                    } else {
+                        BasicText((idx + 1).toString().padStart(2, '0'), style = pixel(12.sp, Ink.dim))
                     }
                 }
-                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                Cover(s.cover, 200, s.title, Modifier.size(44.dp))
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    BasicText(
+                        s.title.uppercase(),
+                        style = headline(15.sp, if (isNow || activeId == null) Ink.ink else Ink.ink.copy(alpha = 0.90f)),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    BasicText(
+                        s.artist.lowercase(),
+                        style = pixel(12.sp, if (isNow) Ink.ink else Ink.mid),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (idx < songs.lastIndex) {
+                Box(Modifier.fillMaxWidth().padding(start = 26.dp).height(1.dp).background(Ink.line))
             }
         }
     }
@@ -496,26 +528,16 @@ fun <T> ShelfIndexed(items: List<T>, key: ((Int, T) -> Any)? = null, tile: @Comp
 @Composable
 fun Tile(cover: String?, name: String, said: String, number: Int? = null, dither: Boolean = false, playing: Boolean = false, onClick: () -> Unit) {
     Column(Modifier.width(140.dp).clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onClick))) {
-        Box(Modifier.fillMaxWidth().aspectRatio(1f).then(if (playing) Modifier.border(1.dp, Ink.ink) else Modifier)) {
-            if (dither && cover != null) Dithered(cover, Modifier.fillMaxSize(), px = 400)
-            else Cover(cover, 400, name, Modifier.fillMaxSize())
-            if (playing) {
-                Box(
-                    Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .background(Ink.black.copy(alpha = 0.85f))
-                        .border(1.dp, Ink.ink)
-                        .padding(horizontal = 5.dp, vertical = 2.dp),
-                ) {
-                    BasicText("now", style = pixel(12.sp, Ink.ink))
-                }
-            }
-        }
+        if (dither && cover != null) Dithered(cover, Modifier.fillMaxWidth().aspectRatio(1f), px = 400)
+        else Cover(cover, 400, name, Modifier.fillMaxWidth().aspectRatio(1f))
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.Top) {
-            number?.let { BasicText("$it", style = pixel(12.sp, Ink.mid), modifier = Modifier.width(26.dp).padding(top = 2.dp)) }
-            UnderCover(name, said, pixel(12.sp, if (playing) Ink.ink else Ink.mid))
+            if (playing) {
+                Sprite(PLAY, Ink.ink, 1.5.dp, Modifier.padding(top = 3.dp, end = 6.dp))
+            } else {
+                number?.let { BasicText("$it", style = pixel(12.sp, Ink.mid), modifier = Modifier.width(26.dp).padding(top = 2.dp)) }
+            }
+            UnderCover(name, if (playing) "now · $said" else said, pixel(12.sp, if (playing) Ink.ink else Ink.mid))
         }
     }
 }

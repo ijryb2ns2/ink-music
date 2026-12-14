@@ -164,7 +164,7 @@ private val MOOD_SAD = listOf("..###..", ".#####.", "#######", ".......", ".#.#.
 private val MOOD_FOCUS = listOf("..###..", ".#...#.", "#.....#", "#..#..#", "#.....#", ".#...#.", "..###..")
 private val MOOD_PARTY = listOf("..#####", "..#...#", "..#...#", ".##..##", "###.###", ".##..##", ".......")
 
-private fun moodSprite(m: Tube.UpMood): List<String> = when (m) {
+internal fun moodSprite(m: Tube.UpMood): List<String> = when (m) {
     Tube.UpMood.ALL -> MOOD_ALL
     Tube.UpMood.SLEEP -> MOOD_SLEEP
     Tube.UpMood.CHILL -> MOOD_CHILL
@@ -1624,10 +1624,10 @@ private val SPEAKER = listOf("##########", "#........#", "#...##...#", "#...##..
     "#.#.##.#.#", "#.#....#.#", "#..####..#", "#........#", "##########")
 /** The player's controls as pixels, on the speaker's grid. Play and pause nine high, back and next seven (at 3 dp). */
 private val BACK = listOf("#...#", "#..##", "#.###", "#####", "#.###", "#..##", "#...#")
-private val PLAY = listOf("#....", "##...", "###..", "####.", "#####", "####.", "###..", "##...", "#....")
+internal val PLAY = listOf("#....", "##...", "###..", "####.", "#####", "####.", "###..", "##...", "#....")
 private val PAUSE = listOf("##.##", "##.##", "##.##", "##.##", "##.##", "##.##", "##.##", "##.##", "##.##")
-private val NEXT = listOf("#...#", "##..#", "###.#", "#####", "###.#", "##..#", "#...#")
-private val SHUFFLE = listOf("........#..", "##....#####", "..#..#..#..", "...##......", "..#..#..#..", "##....#####", "........#..")
+internal val NEXT = listOf("#...#", "##..#", "###.#", "#####", "###.#", "##..#", "#...#")
+internal val SHUFFLE = listOf("........#..", "##....#####", "..#..#..#..", "...##......", "..#..#..#..", "##....#####", "........#..")
 private val REPEAT = listOf("..#........", ".##########", "#.#.......#", "#.........#", "#.......#.#", "##########.", "........#..")
 private val REPEAT_ONE = listOf("..#........", ".##########", "#.#.......#", "#....#....#", "#.......#.#", "##########.", "........#..")
 /** close: the player goes down, as it's pulled. Also the menu's chevron. */

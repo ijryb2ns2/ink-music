@@ -56,6 +56,8 @@ expect object Sound {
     fun move(from: Int, to: Int)
     /** The queue's song at `i` taken out (the one playing: on to the next). */
     fun remove(i: Int)
+    /** Multiple queued songs at `indices` taken out together, keeping playback and AutoMix consistent. */
+    fun removeAll(indices: Set<Int>)
     /** The queue's song at `i` played. */
     fun jump(i: Int)
     /** Radio: on, the queue's end brings more like it (YouTube's radio from its last songs); kept. */

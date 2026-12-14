@@ -67,7 +67,13 @@ fun QueuePage(onClose: () -> Unit) {
     var lifted by remember { mutableStateOf<Int?>(null) }
     var drag by remember { mutableFloatStateOf(0f) }
     var options by remember { mutableStateOf<Int?>(null) }
+    var selecting by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf(emptySet<Int>()) }
     val list = rememberLazyListState()
+    LaunchedEffect(queue.size) {
+        if (selected.isNotEmpty()) selected = selected.filterTo(HashSet()) { it in queue.indices }
+        if (queue.isEmpty()) selecting = false
+    }
     LaunchedEffect(Unit) { if (playing > 0) list.scrollToItem((playing - 1).coerceAtLeast(0)) }
     // where the carried row would land
     val target = lifted?.let { (it + (drag / rowPx).roundToInt()).coerceIn(0, (queue.size - 1).coerceAtLeast(0)) }
@@ -89,9 +95,25 @@ fun QueuePage(onClose: () -> Unit) {
                 BasicText("UP NEXT", style = headline(40.sp))
                 Spacer(Modifier.height(6.dp))
                 BasicText(
-                    if (queue.isEmpty()) "nothing queued" else "${queue.size} songs   hold one to move it",
+                    when {
+                        queue.isEmpty() -> "nothing queued"
+                        selecting -> "${selected.size} selected   tap songs to exclude"
+                        else -> "${queue.size} songs   hold one to move it"
+                    },
                     style = pixel(12.sp, Ink.mid),
                 )
+            }
+            if (queue.isNotEmpty()) {
+                Word(
+                    if (selecting) "done" else "select",
+                    pixel(13.sp, if (selecting) Ink.ink else Ink.mid),
+                    Modifier.padding(top = 8.dp, end = 6.dp),
+                    touch = 8.dp,
+                ) {
+                    selecting = !selecting
+                    options = null
+                    if (!selecting) selected = emptySet()
+                }
             }
             Pixel(CLOSE, "close", Ink.mid, onClick = onClose)
         }
@@ -110,7 +132,28 @@ fun QueuePage(onClose: () -> Unit) {
                 ) { Sound.toggleAvoidCoversAndAi() }
             }
         }
-        MoodBar(now?.song, Modifier.fillMaxWidth().padding(start = 14.dp, end = 20.dp, top = 8.dp))
+        if (selecting) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText("${selected.size} selected", style = pixel(12.sp, Ink.mid), modifier = Modifier.weight(1f))
+                if (selected.isNotEmpty()) {
+                    Word("clear", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) {
+                        selected = emptySet()
+                    }
+                    Word("remove ${selected.size}", pixel(12.sp, RED), touch = 8.dp) {
+                        val drop = selected
+                        selected = emptySet()
+                        selecting = false
+                        Sound.removeAll(drop)
+                    }
+                }
+            }
+            Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp).height(1.dp).background(Ink.line))
+        } else {
+            MoodBar(now?.song, Modifier.fillMaxWidth().padding(start = 14.dp, end = 20.dp, top = 8.dp))
+        }
         Spacer(Modifier.height(10.dp))
         // the list softens just under the heading as it goes behind it
         val soft = rememberHazeState()
@@ -120,6 +163,7 @@ fun QueuePage(onClose: () -> Unit) {
                 // no keys: one song can be queued twice
                 itemsIndexed(queue) { i, q ->
                     val l = lifted
+                    val picked = i in selected
                     // the others step aside for the carried one, easing there
                     val shift = when {
                         l == null || target == null || i == l -> 0f
@@ -129,6 +173,7 @@ fun QueuePage(onClose: () -> Unit) {
                     }
                     val eased by animateFloatAsState(shift, tween(Motion.ENTER, easing = Motion.expo), label = "make room")
                     val tone = when {
+                        selecting && picked -> Ink.ink
                         l != null && i != l -> Ink.dim
                         i == playing -> Ink.ink
                         i < playing -> Ink.dim
@@ -138,29 +183,43 @@ fun QueuePage(onClose: () -> Unit) {
                         Modifier.fillMaxWidth().height(ROW)
                             .zIndex(if (i == l) 1f else 0f)   // the carried one over the rest
                             .graphicsLayer { translationY = if (i == l) drag else eased }
-                            .pointerInput(i, queue.size) {
-                                detectDragGesturesAfterLongPress(
-                                    onDragStart = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        options = null; lifted = i; drag = 0f
-                                    },
-                                    onDragEnd = {
-                                        val to = target
-                                        if (to != null && to != i) Sound.move(i, to)
-                                        else if (kotlin.math.abs(drag) < rowPx / 3) options = i   // held still: its options
-                                        lifted = null; drag = 0f
-                                    },
-                                    onDragCancel = { lifted = null; drag = 0f },
-                                ) { c, d -> c.consume(); drag += d.y }
-                            }
-                            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { options = null; Sound.jump(i) }),
+                            .then(
+                                if (selecting) Modifier
+                                else Modifier.pointerInput(i, queue.size) {
+                                    detectDragGesturesAfterLongPress(
+                                        onDragStart = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            options = null; lifted = i; drag = 0f
+                                        },
+                                        onDragEnd = {
+                                            val to = target
+                                            if (to != null && to != i) Sound.move(i, to)
+                                            else if (kotlin.math.abs(drag) < rowPx / 3) options = i   // held still: its options
+                                            lifted = null; drag = 0f
+                                        },
+                                        onDragCancel = { lifted = null; drag = 0f },
+                                    ) { c, d -> c.consume(); drag += d.y }
+                                },
+                            )
+                            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                                if (selecting) {
+                                    selected = if (picked) selected - i else selected + i
+                                } else {
+                                    options = null
+                                    Sound.jump(i)
+                                }
+                            }),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        if (selecting) {
+                            PixelCheck(picked)
+                            Spacer(Modifier.width(12.dp))
+                        }
                         Column(Modifier.weight(1f)) {
                             BasicText(q.title.uppercase(), style = headline(18.sp, tone), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             BasicText(q.artist.lowercase(), style = pixel(12.sp, if (tone == Ink.ink) Ink.mid else Ink.dim), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        if (options == i) {
+                        if (!selecting && options == i) {
                             Spacer(Modifier.width(12.dp))
                             Word("remove", pixel(13.sp), touch = 10.dp) { options = null; Sound.remove(i) }
                         } else if (i == playing) {

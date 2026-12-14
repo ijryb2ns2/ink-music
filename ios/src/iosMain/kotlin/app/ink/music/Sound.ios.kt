@@ -205,21 +205,65 @@ actual object Sound {
             from > index && to <= index -> index + 1
             else -> index
         }
+        val nextSong = queue.getOrNull(nextIndex())
+        if (fadeJob == null && preloadedId != null && preloadedId != nextSong?.id) clearPreloaded()
         invalidatePlan()
         ahead()
         tell()
     }
 
     actual fun remove(i: Int) {
-        if (i !in queue.indices) return
-        val gone = queue[i]
-        queue = queue.toMutableList().also { it.removeAt(i) }
-        ordered = ordered?.let { o -> o.toMutableList().also { l -> l.indexOfFirst { it.id == gone.id }.takeIf { it >= 0 }?.let(l::removeAt) } }
-        when {
-            queue.isEmpty() -> stop()
-            i < index -> { index--; invalidatePlan(); ahead(); tell() }
-            i == index -> { index = index.coerceAtMost(queue.size - 1); load() }
-            else -> { invalidatePlan(); ahead(); tell() }
+        removeAll(setOf(i))
+    }
+
+    actual fun removeAll(indices: Set<Int>) {
+        val drop = indices.filter { it in queue.indices }.toSet()
+        if (drop.isEmpty()) return
+        val curIdx = index
+        val playingRemoved = curIdx in drop
+        val droppedIds = drop.map { queue[it].id }
+        val dropCounts = HashMap<String, Int>()
+        for (id in droppedIds) dropCounts[id] = (dropCounts[id] ?: 0) + 1
+        val newQueue = queue.filterIndexed { i, _ -> i !in drop }
+        if (newQueue.isEmpty()) {
+            ordered = null
+            stop()
+            return
+        }
+        ordered = ordered?.let { ord ->
+            val rem = HashMap(dropCounts)
+            ord.filter { s ->
+                val c = rem[s.id] ?: 0
+                if (c > 0) {
+                    rem[s.id] = c - 1
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+        val keepIds = newQueue.mapTo(HashSet()) { it.id }
+        retainAutoQueued(keepIds)
+        val newIndex = if (!playingRemoved) {
+            (curIdx - drop.count { it < curIdx }).coerceIn(0, newQueue.lastIndex)
+        } else {
+            val nextSurvivor = (curIdx until queue.size).firstOrNull { it !in drop }
+            if (nextSurvivor != null) (nextSurvivor - drop.count { it < nextSurvivor }).coerceIn(0, newQueue.lastIndex)
+            else newQueue.lastIndex
+        }
+        queue = newQueue
+        index = newIndex
+        if (playingRemoved) {
+            load()
+        } else {
+            val nextSong = queue.getOrNull(nextIndex())
+            if (fadeJob == null && preloadedId != null && preloadedId != nextSong?.id) {
+                clearPreloaded()
+            }
+            invalidatePlan()
+            ahead()
+            topUp()
+            tell()
         }
     }
 

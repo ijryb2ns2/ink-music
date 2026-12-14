@@ -907,11 +907,31 @@ private fun WidePlayer(
 }
 
 @Composable
+internal fun PixelCheck(checked: Boolean, modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .size(14.dp)
+            .border(1.dp, if (checked) Ink.ink else Ink.mid)
+            .padding(3.dp),
+    ) {
+        if (checked) {
+            Box(Modifier.fillMaxSize().background(Ink.ink))
+        }
+    }
+}
+
+@Composable
 private fun WideQueuePanel(queue: List<Song>, activeIndex: Int, radio: Boolean) {
     val list = rememberLazyListState()
     val avoidCoverAi by SoundPrefs.avoidCoversAndAi.collectAsState()
-    LaunchedEffect(activeIndex, queue.size) {
-        if (activeIndex in queue.indices) list.animateScrollToItem(activeIndex)
+    var selecting by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf(emptySet<Int>()) }
+    LaunchedEffect(queue.size) {
+        if (selected.isNotEmpty()) selected = selected.filterTo(HashSet()) { it in queue.indices }
+        if (queue.isEmpty()) selecting = false
+    }
+    LaunchedEffect(activeIndex, queue.size, selecting) {
+        if (!selecting && activeIndex in queue.indices) list.animateScrollToItem(activeIndex)
     }
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -924,24 +944,72 @@ private fun WideQueuePanel(queue: List<Song>, activeIndex: Int, radio: Boolean) 
                 pixel(12.sp, if (radio) Ink.ink else Ink.mid),
                 touch = 4.dp,
             ) { Sound.radio(!radio) }
-            Word(
-                if (avoidCoverAi) "NO COVERS/AI: ON" else "NO COVERS/AI: OFF",
-                pixel(11.sp, if (avoidCoverAi) Ink.ink else OFF),
-                touch = 4.dp,
-            ) { Sound.toggleAvoidCoversAndAi() }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Word(
+                    if (avoidCoverAi) "NO COVERS/AI: ON" else "NO COVERS/AI: OFF",
+                    pixel(11.sp, if (avoidCoverAi) Ink.ink else OFF),
+                    touch = 4.dp,
+                ) { Sound.toggleAvoidCoversAndAi() }
+                if (queue.isNotEmpty()) {
+                    Word(
+                        if (selecting) "DONE" else "SELECT",
+                        pixel(11.sp, if (selecting) Ink.ink else Ink.mid),
+                        touch = 4.dp,
+                    ) {
+                        selecting = !selecting
+                        if (!selecting) selected = emptySet()
+                    }
+                }
+            }
         }
-        MoodBar(queue.getOrNull(activeIndex), Modifier.fillMaxWidth().padding(bottom = 10.dp))
+        if (selecting) {
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText(
+                    "${selected.size} selected",
+                    style = pixel(11.sp, Ink.mid),
+                    modifier = Modifier.weight(1f),
+                )
+                if (selected.isNotEmpty()) {
+                    Word("clear", pixel(11.sp, Ink.mid), Modifier.padding(end = 14.dp), touch = 4.dp) {
+                        selected = emptySet()
+                    }
+                    Word("remove ${selected.size}", pixel(11.sp, RED), touch = 4.dp) {
+                        val drop = selected
+                        selected = emptySet()
+                        selecting = false
+                        Sound.removeAll(drop)
+                    }
+                }
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+            Spacer(Modifier.height(6.dp))
+        } else {
+            MoodBar(queue.getOrNull(activeIndex), Modifier.fillMaxWidth().padding(bottom = 10.dp))
+        }
         LazyColumn(state = list, modifier = Modifier.fillMaxSize().feather(list), contentPadding = PaddingValues(bottom = 12.dp)) {
             itemsIndexed(queue) { i, s ->
                 val on = i == activeIndex
                 val played = i < activeIndex
+                val picked = i in selected
                 Row(
                     Modifier.fillMaxWidth()
-                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.jump(i) })
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                            if (selecting) {
+                                selected = if (picked) selected - i else selected + i
+                            } else {
+                                Sound.jump(i)
+                            }
+                        })
                         .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (on) {
+                    if (selecting) {
+                        PixelCheck(picked)
+                        Spacer(Modifier.width(10.dp))
+                    } else if (on) {
                         Box(Modifier.width(2.dp).height(26.dp).background(Ink.ink))
                         Spacer(Modifier.width(10.dp))
                     } else {
@@ -950,13 +1018,13 @@ private fun WideQueuePanel(queue: List<Song>, activeIndex: Int, radio: Boolean) 
                     Column(Modifier.weight(1f)) {
                         BasicText(
                             s.title.uppercase(),
-                            style = headline(16.sp, if (on) Ink.ink else if (played) Ink.dim else Ink.mid),
+                            style = headline(16.sp, if (picked || on) Ink.ink else if (played) Ink.dim else Ink.mid),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         BasicText(
                             s.artist.lowercase(),
-                            style = pixel(11.sp, if (on) Ink.ink else Ink.dim),
+                            style = pixel(11.sp, if (picked || on) Ink.ink else Ink.dim),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1984,8 +2052,14 @@ fun NowPanel(n: Now, onClose: () -> Unit, onOpenPlayer: () -> Unit) {
                 } else {
                     val list = rememberLazyListState()
                     val avoidCoverAi by SoundPrefs.avoidCoversAndAi.collectAsState()
-                    LaunchedEffect(n.index, queue.size) {
-                        if (n.index in queue.indices) list.animateScrollToItem(n.index)
+                    var selecting by remember { mutableStateOf(false) }
+                    var selected by remember { mutableStateOf(emptySet<Int>()) }
+                    LaunchedEffect(queue.size) {
+                        if (selected.isNotEmpty()) selected = selected.filterTo(HashSet()) { it in queue.indices }
+                        if (queue.isEmpty()) selecting = false
+                    }
+                    LaunchedEffect(n.index, queue.size, selecting) {
+                        if (!selecting && n.index in queue.indices) list.animateScrollToItem(n.index)
                     }
                     Fit(least = 10f / 12) {
                         Row(
@@ -1994,29 +2068,73 @@ fun NowPanel(n: Now, onClose: () -> Unit, onOpenPlayer: () -> Unit) {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Word(
-                                if (radio) "KEEP PLAYING SIMILAR" else "STOPS AT END",
+                                if (radio) "KEEP SIMILAR" else "STOPS AT END",
                                 pixel(11.sp, if (radio) Ink.ink else Ink.mid),
                                 touch = 4.dp,
                             ) { Sound.radio(!radio) }
-                            Word(
-                                if (avoidCoverAi) "NO COVERS/AI: ON" else "NO COVERS/AI: OFF",
-                                pixel(11.sp, if (avoidCoverAi) Ink.ink else OFF),
-                                touch = 4.dp,
-                            ) { Sound.toggleAvoidCoversAndAi() }
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Word(
+                                    if (avoidCoverAi) "NO COVERS/AI: ON" else "NO COVERS/AI: OFF",
+                                    pixel(11.sp, if (avoidCoverAi) Ink.ink else OFF),
+                                    touch = 4.dp,
+                                ) { Sound.toggleAvoidCoversAndAi() }
+                                if (queue.isNotEmpty()) {
+                                    Word(
+                                        if (selecting) "DONE" else "SELECT",
+                                        pixel(11.sp, if (selecting) Ink.ink else Ink.mid),
+                                        touch = 4.dp,
+                                    ) {
+                                        selecting = !selecting
+                                        if (!selecting) selected = emptySet()
+                                    }
+                                }
+                            }
                         }
                     }
-                    MoodBar(n.song, Modifier.fillMaxWidth().padding(bottom = 6.dp))
+                    if (selecting) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BasicText("${selected.size} selected", style = pixel(11.sp, Ink.mid), modifier = Modifier.weight(1f))
+                            if (selected.isNotEmpty()) {
+                                Word("clear", pixel(11.sp, Ink.mid), Modifier.padding(end = 12.dp), touch = 4.dp) {
+                                    selected = emptySet()
+                                }
+                                Word("remove ${selected.size}", pixel(11.sp, RED), touch = 4.dp) {
+                                    val drop = selected
+                                    selected = emptySet()
+                                    selecting = false
+                                    Sound.removeAll(drop)
+                                }
+                            }
+                        }
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+                        Spacer(Modifier.height(4.dp))
+                    } else {
+                        MoodBar(n.song, Modifier.fillMaxWidth().padding(bottom = 6.dp))
+                    }
                     LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth().feather(list)) {
                         itemsIndexed(queue) { i, s ->
                             val on = i == n.index
                             val played = i < n.index
+                            val picked = i in selected
                             Row(
                                 Modifier.fillMaxWidth()
-                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.jump(i) })
+                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                                        if (selecting) {
+                                            selected = if (picked) selected - i else selected + i
+                                        } else {
+                                            Sound.jump(i)
+                                        }
+                                    })
                                     .padding(vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                if (on) {
+                                if (selecting) {
+                                    PixelCheck(picked)
+                                    Spacer(Modifier.width(8.dp))
+                                } else if (on) {
                                     Box(Modifier.width(2.dp).height(24.dp).background(accent))
                                     Spacer(Modifier.width(8.dp))
                                 } else {
@@ -2025,13 +2143,13 @@ fun NowPanel(n: Now, onClose: () -> Unit, onOpenPlayer: () -> Unit) {
                                 Column(Modifier.weight(1f)) {
                                     BasicText(
                                         s.title.uppercase(),
-                                        style = headline(15.sp, if (on) Ink.ink else if (played) Ink.dim else Ink.mid),
+                                        style = headline(15.sp, if (picked || on) Ink.ink else if (played) Ink.dim else Ink.mid),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     BasicText(
                                         s.artist.lowercase(),
-                                        style = pixel(11.sp, if (on) Ink.ink else Ink.dim),
+                                        style = pixel(11.sp, if (picked || on) Ink.ink else Ink.dim),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )

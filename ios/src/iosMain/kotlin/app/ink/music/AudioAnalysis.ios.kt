@@ -126,6 +126,9 @@ object AudioAnalysis {
             val offlineLocal = Offline.filePath(s)
             val streamLocal = streamUrl.removePrefix("file://").takeIf { streamUrl.startsWith("file://") }
             val localOnly = offlineLocal ?: streamLocal
+            if (localOnly == null && cachedPath(s.id) == null && s.kind == "youtube" && Tube.backoffRemainingMs() > 0L) {
+                return
+            }
             val path = localOnly ?: cachedPath(s.id) ?: downloadGate.withPermit {
                 cachedPath(s.id) ?: download(s.id, streamUrl)
             }
@@ -173,6 +176,11 @@ object AudioAnalysis {
                 }
                 val http = response as? NSHTTPURLResponse
                 val code = http?.statusCode?.toInt() ?: 200
+                if (code == 429) {
+                    guard.run { attempts[songId] = 3 }
+                    cont.resume(null)
+                    return@downloadTaskWithURL
+                }
                 if (code >= 400) {
                     cont.resume(null)
                     return@downloadTaskWithURL

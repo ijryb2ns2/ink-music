@@ -569,15 +569,19 @@ object Tube {
         return resolved.copy(track = s.track, disc = s.disc)
     }
 
-    /** Upgrade a list of YouTube songs in the background (capped so it never floods playback/stream fetches). */
+    /** Upgrade a list of YouTube songs in the background (capped and gently paced so it never floods InnerTube). */
     fun upgradeSongs(songs: List<Song>) {
         if (!SoundPrefs.preferAlbumVersion.value) return
-        val todo = songs.filter { it.kind == "youtube" && !isOfficialSquare(it) }
+        val todo = songs.filter { it.kind == "youtube" && !isLiveVersion(it) && !isOfficialSquare(it) && cachedAlbum(it) == it }
             .distinctBy { it.id }
-            .take(12)
+            .take(8)
         if (todo.isEmpty()) return
         Here.work.launch {
-            todo.forEach { preferAlbum(it) }
+            for ((idx, s) in todo.withIndex()) {
+                if (backoffRemainingMs() > 0L) break
+                if (idx > 0) kotlinx.coroutines.delay(250L)
+                preferAlbum(s)
+            }
         }
     }
 

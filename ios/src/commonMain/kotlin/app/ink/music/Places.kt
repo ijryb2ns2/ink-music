@@ -2,6 +2,7 @@ package app.ink.music
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -13,7 +14,9 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -50,6 +53,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -94,12 +99,13 @@ object Pages {
 /** The places, as the phone's (its albums are your server's records); find and settings open over them, as there. */
 val PLACES = listOf("listen", "ink", "albums", "radio", "podcasts", "lists", "download")
 
-/** How far down a place's own words start: under the bar with the place's word. */
-private val HEAD = 64.dp
+/** How far down a place's own words start: under the bar with the place's word + quick tabs. */
+private val HEAD = 96.dp
 
 /**
  * The places, as the phone's: one swiped to the next; the place you're on one big word at the top with its chevron (a
- * tap drops every place down as big words, ink's menu), find at the right. The mini player at the foot, the player over all.
+ * tap drops every place down as big words, ink's menu), a scrollable quick-place strip underneath, and find at the right.
+ * The mini player at the foot, the player over all.
  */
 @Composable
 fun Places() {
@@ -118,8 +124,20 @@ fun Places() {
         val i = shownPlaces.indexOf(Pages.place)
         if (i >= 0 && i != pager.currentPage) pager.animateScrollToPage(i, animationSpec = tween(Motion.ENTER, easing = Motion.expo))
     }
+    val activeArt = rememberCover(now?.song?.cover, 200)
+    val glowColor by animateColorAsState(
+        if (now != null && activeArt != null) activeArt.accent.copy(alpha = 0.14f) else Color.Transparent,
+        tween(450),
+        label = "ambientGlow",
+    )
     val frost = rememberHazeState()
     Box(Modifier.fillMaxSize()) {
+        if (glowColor.alpha > 0.005f) {
+            Box(
+                Modifier.fillMaxWidth().height(280.dp)
+                    .background(Brush.verticalGradient(listOf(glowColor, Color.Transparent))),
+            )
+        }
         Box(Modifier.fillMaxSize().hazeSource(frost).windowInsetsPadding(WindowInsets.safeDrawing)) {
             HorizontalPager(pager, Modifier.fillMaxSize(), key = { shownPlaces[it] },
                 flingBehavior = PagerDefaults.flingBehavior(pager, snapAnimationSpec = tween(Motion.ENTER, easing = Motion.expo))) { i ->
@@ -134,9 +152,9 @@ fun Places() {
                 }
             }
         }
-        // the bar on black: the place's word and its chevron, find
-        Column(Modifier.fillMaxWidth().background(Ink.black).windowInsetsPadding(WindowInsets.statusBars)) {
-            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        // the bar on translucent black: the place's word and its chevron, find, and quick place tabs
+        Column(Modifier.fillMaxWidth().background(Ink.black.copy(alpha = 0.90f)).windowInsetsPadding(WindowInsets.statusBars)) {
+            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { menu = !menu }),
                     verticalAlignment = Alignment.CenterVertically) {
                     AnimatedContent(Pages.place, label = "place",
@@ -148,6 +166,26 @@ fun Places() {
                     Sprite(CLOSE, Ink.mid, 2.dp, Modifier.graphicsLayer { rotationZ = turn })
                 }
                 Word("find", pixel(14.sp, Ink.mid), touch = 8.dp) { menu = false; Pages.open(Page.Find) }
+            }
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                shownPlaces.forEachIndexed { i, p ->
+                    val selected = p == Pages.place
+                    Column(
+                        Modifier.clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                            menu = false
+                            scope.launch { pager.animateScrollToPage(i, animationSpec = tween(Motion.ENTER, easing = Motion.expo)) }
+                        }).padding(vertical = 2.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        BasicText(p, style = pixel(12.sp, if (selected) Ink.ink else Ink.dim))
+                        Spacer(Modifier.height(3.dp))
+                        Box(Modifier.width(16.dp).height(2.dp).background(if (selected) Ink.ink else Color.Transparent))
+                    }
+                }
             }
             // what goes up behind the bar softens just under it
             Box(Modifier.fillMaxWidth().height(BAND).softEdge(frost, towardBottom = false))

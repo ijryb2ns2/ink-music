@@ -1,6 +1,11 @@
 package app.ink.music
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -28,6 +34,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -36,7 +44,13 @@ import androidx.compose.ui.unit.sp
 
 /** What listen shows from what you've heard (heard.jsonl, here and on the paired devices). */
 object Listening {
-    data class Shelves(val recent: List<Song>, val repeat: List<Song>, val forgotten: List<Song>)
+    data class Shelves(
+        val recent: List<Song>,
+        val repeat: List<Song>,
+        val forgotten: List<Song>,
+        val monthPlays: Int = 0,
+        val topArtist: String? = null,
+    )
 
     /** A line heard, as a song to play here: YouTube's and your server's (the phone's own files can't be). */
     fun song(o: JSONObject, liked: Map<String, Song> = emptyMap()): Song? {
@@ -64,14 +78,21 @@ object Listening {
         val seenIds = localRecent.mapTo(HashSet()) { it.id }
         val recent = (localRecent + tubeHistory.filter { it.id !in seenIds }).map { Tube.cachedAlbum(it) }.take(20)
         fun counted(lines: List<JSONObject>) = lines.groupBy { it.optString("id") }.mapValues { it.value.size }
-        val month = counted(all.filter { now - it.optLong("at") < 30 * day })
+        val monthLines = all.filter { now - it.optLong("at") < 30 * day }
+        val month = counted(monthLines)
         val repeat = month.filterValues { it >= 3 }.entries.sortedByDescending { it.value }
             .mapNotNull { (id, _) -> all.lastOrNull { it.optString("id") == id }?.let { song(it, liked) } }.take(20)
         val lately = (all.filter { now - it.optLong("at") < 60 * day }.map { it.optString("id") } + tubeHistory.map { "y" + it.id }).toHashSet()
         val forgotten = counted(all).filter { (id, n) -> n >= 4 && id !in lately }.entries.sortedByDescending { it.value }
             .mapNotNull { (id, _) -> all.lastOrNull { it.optString("id") == id }?.let { song(it, liked) } }.take(20)
+        val topArtist = monthLines
+            .mapNotNull { it.optString("artist").substringBefore(",").trim().takeIf(String::isNotEmpty) }
+            .groupingBy { it }
+            .eachCount()
+            .maxByOrNull { it.value }
+            ?.key
         Tube.upgradeSongs(recent + repeat + forgotten)
-        return Shelves(recent, repeat, forgotten)
+        return Shelves(recent, repeat, forgotten, monthLines.size, topArtist)
     }
 
     fun greeting(): String = Eggs.greeting() ?: when (localNow().hour) {
@@ -97,6 +118,8 @@ fun ListenPlace(top: Dp, foot: Dp) {
     val offer by Together.theirs.collectAsState()
     val changed by Together.changed.collectAsState()
     val now by Sound.now.collectAsState()
+    val activeMood by Sound.queueMood.collectAsState()
+    val moodLoading by Sound.moodLoading.collectAsState()
     val who by Tube.who.collectAsState()
     val justYours by PlaceFilter.justYours.collectAsState()
     val blocked by Blocked.kept.collectAsState()
@@ -114,6 +137,8 @@ fun ListenPlace(top: Dp, foot: Dp) {
                     s.recent.filterNot(Blocked::isBlocked),
                     s.repeat.filterNot(Blocked::isBlocked),
                     s.forgotten.filterNot(Blocked::isBlocked),
+                    s.monthPlays,
+                    s.topArtist,
                 )
             }
         }
@@ -129,14 +154,86 @@ fun ListenPlace(top: Dp, foot: Dp) {
     }
     val stations = remember(justYours) { if (justYours) emptyList() else Radio.stations().filter { it.star } }
     val opened = remember { nowMs() }
+    val quickSeeds = remember(heard, tube) {
+        (heard?.recent.orEmpty() + heard?.repeat.orEmpty() + tube?.liked.orEmpty())
+            .filter { it.kind != "station" && it.kind != "episode" }
+            .distinctBy { it.id }
+    }
+    val heroSong = now?.song ?: heard?.recent?.firstOrNull() ?: heard?.repeat?.firstOrNull() ?: tube?.liked?.firstOrNull()
+    val heroList = remember(now, heard, tube) {
+        when {
+            heard?.recent?.isNotEmpty() == true -> heard!!.recent
+            heard?.repeat?.isNotEmpty() == true -> heard!!.repeat
+            tube?.liked?.isNotEmpty() == true -> tube!!.liked
+            else -> emptyList()
+        }
+    }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = top - 14.dp, bottom = foot)) {
         item {
             Column(Modifier.cascade(0, opened).padding(horizontal = 20.dp).padding(top = 6.dp, bottom = 10.dp)) {
-                BasicText(Listening.greeting(), style = headline(40.sp), maxLines = 2)
+                BasicText(Listening.greeting(), style = headline(38.sp), maxLines = 2)
                 BasicText(Listening.day(), style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 6.dp))
             }
         }
+        if (!justYours && (now != null || quickSeeds.isNotEmpty())) {
+            item(key = "quick-moods") {
+                Box(Modifier.cascade(1, opened)) {
+                    QuickMoodStrip(
+                        activeMood = if (now != null) activeMood else null,
+                        loading = moodLoading,
+                        onPick = { mood ->
+                            val cur = now?.song
+                            if (cur != null && cur.kind != "station" && cur.kind != "episode") {
+                                Sound.setQueueMood(mood)
+                            } else {
+                                val seed = quickSeeds.firstOrNull() ?: return@QuickMoodStrip
+                                Sound.play(listOf(seed), 0)
+                                Sound.setQueueMood(mood)
+                            }
+                        },
+                    )
+                }
+            }
+        }
         offer?.let { o -> item(key = "continue") { Box(Modifier.cascade(1, opened)) { ContinueHere(o) } } }
+        if (heroSong != null) {
+            item(key = "hero-spotlight") {
+                Box(Modifier.cascade(2, opened)) {
+                    HeroSpotlight(
+                        song = heroSong,
+                        isPlayingNow = now?.song?.id == heroSong.id,
+                        moving = now?.playing == true,
+                        onPrimary = {
+                            if (now?.song?.id == heroSong.id) {
+                                Pages.player = true
+                            } else if (heroList.isNotEmpty()) {
+                                val idx = heroList.indexOfFirst { it.id == heroSong.id }.coerceAtLeast(0)
+                                Sound.play(heroList, idx)
+                            } else {
+                                Sound.play(listOf(heroSong), 0)
+                            }
+                        },
+                        onSecondary = {
+                            if (now?.song?.id == heroSong.id) {
+                                Sound.next()
+                            } else if (heroList.size > 1) {
+                                Sound.play(heroList.shuffled(), 0)
+                            } else if (quickSeeds.isNotEmpty()) {
+                                Sound.play(quickSeeds.shuffled(), 0)
+                            }
+                        },
+                        secondaryLabel = if (now?.song?.id == heroSong.id) "next track" else if (heroList.size > 1 || quickSeeds.size > 1) "shuffle" else null,
+                    )
+                }
+            }
+        }
+        heard?.takeIf { it.monthPlays > 0 || it.topArtist != null }?.let { h ->
+            item(key = "month-snapshot") {
+                Box(Modifier.cascade(2, opened)) {
+                    MonthSnapshotBar(h.monthPlays, h.topArtist)
+                }
+            }
+        }
         val shelves = ArrayList<Pair<String, @Composable () -> Unit>>()
         heard?.recent?.takeIf { it.isNotEmpty() }?.let { r ->
             shelves += "recent" to {
@@ -145,14 +242,25 @@ fun ListenPlace(top: Dp, foot: Dp) {
                     Spacer(Modifier.weight(1f))
                     Word("history", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Pages.open(Page.Year("history")) }
                 }
-                ShelfIndexed(r, key = { _, s -> s.id }) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(r, i) } }
+                ShelfIndexed(r, key = { _, s -> s.id }) { i, s ->
+                    Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id) { Sound.play(r, i) }
+                }
             }
         }
         tube?.mixes?.takeIf { it.isNotEmpty() }?.let { m ->
             shelves += "mixes" to { ShelfLabel("your mixes on youtube music"); Shelf(m, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist.ifEmpty { "mix" }, dither = true) { Pages.open(Page.Record(a)) } } }
         }
         heard?.repeat?.takeIf { it.isNotEmpty() }?.let { r ->
-            shelves += "repeat" to { ShelfLabel("on repeat"); ShelfIndexed(r, key = { _, s -> s.id }) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(r, i) } } }
+            shelves += "repeat" to {
+                ShelfLabel("on repeat")
+                if (r.size >= 4) {
+                    CompactRepeatGrid(r.take(6), activeId = now?.song?.id) { i -> Sound.play(r, i) }
+                } else {
+                    ShelfIndexed(r, key = { _, s -> s.id }) { i, s ->
+                        Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id) { Sound.play(r, i) }
+                    }
+                }
+            }
         }
         if (episodes.isNotEmpty()) shelves += "episodes" to {
             ShelfLabel("new episodes")
@@ -170,7 +278,12 @@ fun ListenPlace(top: Dp, foot: Dp) {
             }
         }
         heard?.forgotten?.takeIf { it.isNotEmpty() }?.let { f ->
-            shelves += "forgotten" to { ShelfLabel("forgotten favorites"); ShelfIndexed(f, key = { _, s -> s.id }) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(f, i) } } }
+            shelves += "forgotten" to {
+                ShelfLabel("forgotten favorites")
+                ShelfIndexed(f, key = { _, s -> s.id }) { i, s ->
+                    Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id) { Sound.play(f, i) }
+                }
+            }
         }
         tube?.liked?.takeIf { it.isNotEmpty() }?.let { l ->
             shelves += "liked" to {
@@ -179,7 +292,9 @@ fun ListenPlace(top: Dp, foot: Dp) {
                     Spacer(Modifier.weight(1f))
                     Word("shuffle all ${l.size}", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Sound.play(l.shuffled(), 0) }
                 }
-                ShelfIndexed(l.take(30), key = { _, s -> s.id }) { i, s -> Tile(s.cover, s.title, s.artist) { Sound.play(l, i) } }
+                ShelfIndexed(l.take(30), key = { _, s -> s.id }) { i, s ->
+                    Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id) { Sound.play(l, i) }
+                }
             }
         }
         tube?.lists?.takeIf { it.isNotEmpty() }?.let { ls ->
@@ -191,7 +306,166 @@ fun ListenPlace(top: Dp, foot: Dp) {
         server.forEach { (name, albums) ->
             shelves += "server:$name" to { ShelfLabel(name); Shelf(albums, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist) { Pages.open(Page.Record(a)) } } }
         }
-        shelves.forEachIndexed { i, (k, body) -> item(key = k) { Column(Modifier.cascade(2 + i, opened)) { body() } } }
+        shelves.forEachIndexed { i, (k, body) -> item(key = k) { Column(Modifier.cascade(3 + i, opened)) { body() } } }
+    }
+}
+
+@Composable
+private fun QuickMoodStrip(
+    activeMood: Tube.UpMood?,
+    loading: Boolean,
+    onPick: (Tube.UpMood) -> Unit,
+) {
+    val moods = remember {
+        listOf(
+            Tube.UpMood.ALL,
+            Tube.UpMood.CHILL,
+            Tube.UpMood.EXCITED,
+            Tube.UpMood.SAD,
+            Tube.UpMood.SLEEP,
+            Tube.UpMood.PARTY,
+        )
+    }
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        moods.forEach { mood ->
+            val on = activeMood == mood
+            val text = when {
+                on && loading -> "${mood.label}..."
+                mood == Tube.UpMood.ALL -> "quick mix"
+                else -> mood.label
+            }
+            Box(
+                Modifier
+                    .background(if (on) Ink.ink else Ink.plate)
+                    .border(1.dp, if (on) Ink.ink else Ink.line)
+                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onPick(mood) })
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+            ) {
+                BasicText(text, style = pixel(12.sp, if (on) Ink.black else Ink.mid))
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroSpotlight(
+    song: Song,
+    isPlayingNow: Boolean,
+    moving: Boolean,
+    onPrimary: () -> Unit,
+    onSecondary: () -> Unit,
+    secondaryLabel: String?,
+) {
+    val art = rememberCover(song.cover, 200)
+    val accentWash by animateColorAsState(
+        art?.accent?.copy(alpha = 0.14f) ?: Color.Transparent,
+        tween(450),
+        label = "heroWash",
+    )
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 12.dp)
+            .background(Ink.plate)
+            .background(Brush.horizontalGradient(listOf(accentWash, Color.Transparent)))
+            .border(1.dp, if (isPlayingNow) Ink.ink.copy(alpha = 0.35f) else Ink.line)
+            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onPrimary))
+            .padding(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(84.dp)) {
+                Cover(song.cover, 400, song.title, Modifier.fillMaxSize())
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                val badge = when {
+                    isPlayingNow && moving -> "playing now"
+                    isPlayingNow -> "paused"
+                    else -> "pick up listening"
+                }
+                BasicText(badge, style = pixel(12.sp, if (isPlayingNow) Ink.ink else Ink.mid), maxLines = 1)
+                Spacer(Modifier.height(4.dp))
+                BasicText(song.title.uppercase(), style = headline(19.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                BasicText(
+                    listOf(song.artist, song.album).filter { it.isNotBlank() }.joinToString(" · ").lowercase(),
+                    style = pixel(12.sp, Ink.mid),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 3.dp),
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Word(if (isPlayingNow) "OPEN PLAYER >" else "PLAY >", headline(13.sp), touch = 4.dp, onClick = onPrimary)
+                    if (secondaryLabel != null) {
+                        Word(secondaryLabel, pixel(12.sp, Ink.mid), touch = 4.dp, onClick = onSecondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MonthSnapshotBar(monthPlays: Int, topArtist: String?) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 6.dp)
+            .background(Ink.plate)
+            .border(1.dp, Ink.line)
+            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Pages.open(Page.Year("year")) })
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            val summary = buildList {
+                if (monthPlays > 0) add("$monthPlays plays this month")
+                if (!topArtist.isNullOrBlank()) add("top: ${topArtist.lowercase()}")
+            }.joinToString("  ·  ")
+            BasicText(summary, style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Spacer(Modifier.width(10.dp))
+        BasicText("your year >", style = pixel(12.sp, Ink.ink))
+    }
+}
+
+@Composable
+private fun CompactRepeatGrid(songs: List<Song>, activeId: String?, onPick: (Int) -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        songs.chunked(2).forEachIndexed { rowIdx, pair ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                pair.forEachIndexed { colIdx, s ->
+                    val idx = rowIdx * 2 + colIdx
+                    val isNow = activeId == s.id
+                    Row(
+                        Modifier
+                            .weight(1f)
+                            .background(Ink.plate)
+                            .border(1.dp, if (isNow) Ink.ink else Ink.line)
+                            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onPick(idx) })
+                            .padding(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Cover(s.cover, 200, s.title, Modifier.size(44.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            BasicText(s.title.uppercase(), style = headline(13.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            BasicText(s.artist.lowercase(), style = pixel(12.sp, if (isNow) Ink.ink else Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                if (pair.size == 1) Spacer(Modifier.weight(1f))
+            }
+        }
     }
 }
 
@@ -220,14 +494,28 @@ fun <T> ShelfIndexed(items: List<T>, key: ((Int, T) -> Any)? = null, tile: @Comp
 
 /** A tile: a cover, a name big, a word small; numbered on a chart; a mix's or playlist's picture in the dither. */
 @Composable
-fun Tile(cover: String?, name: String, said: String, number: Int? = null, dither: Boolean = false, onClick: () -> Unit) {
+fun Tile(cover: String?, name: String, said: String, number: Int? = null, dither: Boolean = false, playing: Boolean = false, onClick: () -> Unit) {
     Column(Modifier.width(140.dp).clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onClick))) {
-        if (dither && cover != null) Dithered(cover, Modifier.fillMaxWidth().aspectRatio(1f), px = 400)
-        else Cover(cover, 400, name, Modifier.fillMaxWidth().aspectRatio(1f))
+        Box(Modifier.fillMaxWidth().aspectRatio(1f).then(if (playing) Modifier.border(1.dp, Ink.ink) else Modifier)) {
+            if (dither && cover != null) Dithered(cover, Modifier.fillMaxSize(), px = 400)
+            else Cover(cover, 400, name, Modifier.fillMaxSize())
+            if (playing) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .background(Ink.black.copy(alpha = 0.85f))
+                        .border(1.dp, Ink.ink)
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                ) {
+                    BasicText("now", style = pixel(12.sp, Ink.ink))
+                }
+            }
+        }
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.Top) {
             number?.let { BasicText("$it", style = pixel(12.sp, Ink.mid), modifier = Modifier.width(26.dp).padding(top = 2.dp)) }
-            UnderCover(name, said, pixel(12.sp, Ink.mid))
+            UnderCover(name, said, pixel(12.sp, if (playing) Ink.ink else Ink.mid))
         }
     }
 }

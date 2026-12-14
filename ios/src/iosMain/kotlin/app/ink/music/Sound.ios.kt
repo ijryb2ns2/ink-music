@@ -272,6 +272,7 @@ actual object Sound {
         _moodLoading.value = true
         _moodStatus.value = MoodStatus(mood, MoodStatus.State.LOADING, 0, ++moodStatusSeq)
         moodJob = scope.launch {
+            delay(320)
             val fresh = Here.off { runCatching { Tube.moodQueue(seed, mood, max = 35) }.getOrDefault(emptyList()) }
             if (_queueMood.value != mood || queue.getOrNull(index)?.id != seed.id) {
                 _moodLoading.value = false

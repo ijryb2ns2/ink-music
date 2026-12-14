@@ -2,6 +2,7 @@ package app.ink.music
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -33,6 +34,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
@@ -48,6 +51,8 @@ object Listening {
         val repeat: List<Song>,
         val forgotten: List<Song>,
         val monthPlays: Int = 0,
+        val monthHoursTenths: Int = 0,
+        val weekBars: List<Int> = emptyList(),
         val topArtist: String? = null,
     )
 
@@ -90,8 +95,17 @@ object Listening {
             .eachCount()
             .maxByOrNull { it.value }
             ?.key
+        val monthHoursTenths = ((monthLines.sumOf { it.optLong("ms").coerceAtLeast(0L) } * 10L) / 3_600_000L).toInt()
+        val weekBars = IntArray(7)
+        for (o in monthLines) {
+            val age = now - o.optLong("at")
+            if (age in 0L until 7 * day) {
+                val bucket = (6 - (age / day).toInt()).coerceIn(0, 6)
+                weekBars[bucket]++
+            }
+        }
         Tube.upgradeSongs(recent + repeat + forgotten)
-        return Shelves(recent, repeat, forgotten, monthLines.size, topArtist)
+        return Shelves(recent, repeat, forgotten, monthLines.size, monthHoursTenths, weekBars.toList(), topArtist)
     }
 
     fun greeting(): String = Eggs.greeting() ?: when (localNow().hour) {
@@ -123,6 +137,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
     val justYours by PlaceFilter.justYours.collectAsState()
     val blocked by Blocked.kept.collectAsState()
     val heardTick by Heard.changed.collectAsState()
+    val keptSongs by Offline.songs.collectAsState()
     val tubeHistory by Tube.history.collectAsState()
     val albumUpgrades by Tube.albumUpgrades.collectAsState()
     val tubeLive by Tube.library.collectAsState()
@@ -137,6 +152,8 @@ fun ListenPlace(top: Dp, foot: Dp) {
                     s.repeat.filterNot(Blocked::isBlocked),
                     s.forgotten.filterNot(Blocked::isBlocked),
                     s.monthPlays,
+                    s.monthHoursTenths,
+                    s.weekBars,
                     s.topArtist,
                 )
             }
@@ -158,6 +175,11 @@ fun ListenPlace(top: Dp, foot: Dp) {
             .filter { it.kind != "station" && it.kind != "episode" }
             .distinctBy { it.id }
     }
+    val cratePool = remember(heard, tube) {
+        (heard?.forgotten.orEmpty() + tube?.liked.orEmpty() + heard?.repeat.orEmpty() + heard?.recent.orEmpty())
+            .filter { it.kind != "station" && it.kind != "episode" }
+            .distinctBy { it.id }
+    }
     val heroSong = now?.song ?: heard?.recent?.firstOrNull() ?: heard?.repeat?.firstOrNull() ?: tube?.liked?.firstOrNull()
     val heroList = remember(now, heard, tube) {
         when {
@@ -169,9 +191,45 @@ fun ListenPlace(top: Dp, foot: Dp) {
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = top - 14.dp, bottom = foot)) {
         item {
+            val companion = when {
+                now?.playing == true -> PX_VIBE
+                else -> when (localNow().hour) {
+                    in 5..11 -> PX_COFFEE
+                    in 12..16 -> PX_SUN
+                    in 17..21 -> PX_MOON
+                    else -> PX_SLEEPY
+                }
+            }
+            val telemetry = when {
+                now?.playing == true -> "live"
+                now != null -> "paused"
+                keptSongs.isNotEmpty() -> "kept ${keptSongs.size}"
+                else -> null
+            }
             Column(Modifier.cascade(0, opened).padding(horizontal = 20.dp).padding(top = 6.dp, bottom = 10.dp)) {
                 BasicText(Listening.greeting(), style = headline(38.sp), maxLines = 2)
-                BasicText(Listening.day(), style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 6.dp))
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Sprite(companion, if (now?.playing == true) Ink.ink else Ink.mid, 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    BasicText(
+                        Listening.day(),
+                        style = pixel(12.sp, Ink.mid),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (telemetry != null) {
+                        Spacer(Modifier.width(12.dp))
+                        BasicText(
+                            telemetry,
+                            style = pixel(11.sp, if (now?.playing == true) Ink.ink else Ink.dim),
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
         if (!justYours && (now != null || quickSeeds.isNotEmpty())) {
@@ -226,10 +284,34 @@ fun ListenPlace(top: Dp, foot: Dp) {
                 }
             }
         }
+        if (quickSeeds.size > 1 || cratePool.isNotEmpty() || tube?.liked?.isNotEmpty() == true || keptSongs.isNotEmpty()) {
+            item(key = "quick-crate") {
+                Box(Modifier.cascade(2, opened)) {
+                    QuickCrateBar(
+                        canShuffle = quickSeeds.size > 1,
+                        canPick = cratePool.isNotEmpty(),
+                        likedCount = tube?.liked?.size ?: 0,
+                        keptCount = keptSongs.size,
+                        onShuffle = { Sound.play(quickSeeds.shuffled(), 0) },
+                        onPick = {
+                            val pick = cratePool.shuffled()
+                            if (pick.isNotEmpty()) Sound.play(pick, 0)
+                        },
+                        onLiked = {
+                            val liked = tube?.liked.orEmpty()
+                            if (liked.isNotEmpty()) Sound.play(liked.shuffled(), 0) else Pages.open(Page.Loved)
+                        },
+                        onKept = {
+                            if (keptSongs.isNotEmpty()) Sound.play(keptSongs.shuffled(), 0) else Pages.open(Page.Kept)
+                        },
+                    )
+                }
+            }
+        }
         heard?.takeIf { it.monthPlays > 0 || it.topArtist != null }?.let { h ->
             item(key = "month-snapshot") {
                 Box(Modifier.cascade(2, opened)) {
-                    MonthSnapshotBar(h.monthPlays, h.topArtist)
+                    MonthSnapshotBar(h.monthPlays, h.monthHoursTenths, h.weekBars, h.topArtist)
                 }
             }
         }
@@ -237,7 +319,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
         heard?.recent?.takeIf { it.isNotEmpty() }?.let { r ->
             shelves += "recent" to {
                 Row(verticalAlignment = Alignment.Bottom) {
-                    ShelfLabel("jump back in")
+                    ShelfLabel("jump back in", PX_NOTE)
                     Spacer(Modifier.weight(1f))
                     Word("history", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Pages.open(Page.Year("history")) }
                 }
@@ -247,11 +329,11 @@ fun ListenPlace(top: Dp, foot: Dp) {
             }
         }
         tube?.mixes?.takeIf { it.isNotEmpty() }?.let { m ->
-            shelves += "mixes" to { ShelfLabel("your mixes on youtube music"); Shelf(m, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist.ifEmpty { "mix" }, dither = true) { Pages.open(Page.Record(a)) } } }
+            shelves += "mixes" to { ShelfLabel("your mixes on youtube music", PX_DISC); Shelf(m, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist.ifEmpty { "mix" }, dither = true) { Pages.open(Page.Record(a)) } } }
         }
         heard?.repeat?.takeIf { it.isNotEmpty() }?.let { r ->
             shelves += "repeat" to {
-                ShelfLabel("on repeat")
+                ShelfLabel("on repeat", PX_TAPE)
                 if (r.size >= 4) {
                     CompactRepeatGrid(r.take(6), activeId = now?.song?.id) { i -> Sound.play(r, i) }
                 } else {
@@ -262,12 +344,12 @@ fun ListenPlace(top: Dp, foot: Dp) {
             }
         }
         if (episodes.isNotEmpty()) shelves += "episodes" to {
-            ShelfLabel("new episodes")
+            ShelfLabel("new episodes", PX_POD)
             Shelf(episodes, key = { (_, e) -> e.id }) { (show, e) -> Tile(show.art, e.title, show.title) { Sound.play(listOf(episodeSong(show, e)), 0) } }
         }
         if (stations.isNotEmpty()) shelves += "radio" to {
             Row(verticalAlignment = Alignment.Bottom) {
-                ShelfLabel("ink radio")
+                ShelfLabel("ink radio", PX_SPARK)
                 Spacer(Modifier.weight(1f))
                 Word("all", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Pages.place = "radio" }
             }
@@ -278,7 +360,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
         }
         heard?.forgotten?.takeIf { it.isNotEmpty() }?.let { f ->
             shelves += "forgotten" to {
-                ShelfLabel("forgotten favorites")
+                ShelfLabel("forgotten favorites", PX_SPARK)
                 ShelfIndexed(f, key = { _, s -> s.id }) { i, s ->
                     Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id) { Sound.play(f, i) }
                 }
@@ -287,7 +369,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
         tube?.liked?.takeIf { it.isNotEmpty() }?.let { l ->
             shelves += "liked" to {
                 Row(verticalAlignment = Alignment.Bottom) {
-                    ShelfLabel("liked on youtube music")
+                    ShelfLabel("liked on youtube music", PX_HEART)
                     Spacer(Modifier.weight(1f))
                     Word("shuffle all ${l.size}", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Sound.play(l.shuffled(), 0) }
                 }
@@ -297,13 +379,13 @@ fun ListenPlace(top: Dp, foot: Dp) {
             }
         }
         tube?.lists?.takeIf { it.isNotEmpty() }?.let { ls ->
-            shelves += "lists" to { ShelfLabel("your playlists"); Shelf(ls, key = { it.id }) { a -> Tile(a.cover, a.title, "playlist", dither = true) { Pages.open(Page.Record(a)) } } }
+            shelves += "lists" to { ShelfLabel("your playlists", PX_TAPE); Shelf(ls, key = { it.id }) { a -> Tile(a.cover, a.title, "playlist", dither = true) { Pages.open(Page.Record(a)) } } }
         }
         tube?.home?.forEach { (name, records) ->
-            shelves += "home:$name" to { ShelfLabel(name.lowercase()); Shelf(records, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist) { Pages.open(Page.Record(a)) } } }
+            shelves += "home:$name" to { ShelfLabel(name.lowercase(), PX_DISC); Shelf(records, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist) { Pages.open(Page.Record(a)) } } }
         }
         server.forEach { (name, albums) ->
-            shelves += "server:$name" to { ShelfLabel(name); Shelf(albums, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist) { Pages.open(Page.Record(a)) } } }
+            shelves += "server:$name" to { ShelfLabel(name, PX_DISC); Shelf(albums, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist) { Pages.open(Page.Record(a)) } } }
         }
         shelves.forEachIndexed { i, (k, body) -> item(key = k) { Column(Modifier.cascade(3 + i, opened)) { body() } } }
     }
@@ -325,7 +407,7 @@ private fun QuickMoodStrip(
             Tube.UpMood.PARTY,
         )
     }
-    Column(Modifier.fillMaxWidth().padding(bottom = 14.dp)) {
+    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -346,6 +428,10 @@ private fun QuickMoodStrip(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (on) {
+                            Sprite(PX_CURSOR, col, 1.5.dp)
+                            Spacer(Modifier.width(5.dp))
+                        }
                         Sprite(moodSprite(mood), col, 2.dp)
                         Spacer(Modifier.width(6.dp))
                         BasicText(text, style = pixel(12.sp, col), maxLines = 1)
@@ -375,6 +461,7 @@ private fun HeroSpotlight(
         tween(450),
         label = "heroWash",
     )
+    val bracketColor = if (isPlayingNow && moving) Ink.ink else Ink.dim
     Column(
         Modifier
             .fillMaxWidth()
@@ -383,14 +470,29 @@ private fun HeroSpotlight(
             .padding(horizontal = 20.dp, vertical = 14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Cover(song.cover, 400, song.title, Modifier.size(96.dp))
-            Spacer(Modifier.width(16.dp))
+            Box(Modifier.size(104.dp)) {
+                Cover(song.cover, 400, song.title, Modifier.fillMaxSize().padding(3.dp))
+                Canvas(Modifier.fillMaxSize()) {
+                    val arm = 8.dp.toPx()
+                    val stroke = 1.5.dp.toPx()
+                    val w = size.width
+                    val h = size.height
+                    // outer 4-corner pixel aiming brackets [ ], clear of the cover inside
+                    drawRect(bracketColor, Offset(0f, 0f), Size(arm, stroke))
+                    drawRect(bracketColor, Offset(0f, 0f), Size(stroke, arm))
+                    drawRect(bracketColor, Offset(w - arm, 0f), Size(arm, stroke))
+                    drawRect(bracketColor, Offset(w - stroke, 0f), Size(stroke, arm))
+                    drawRect(bracketColor, Offset(0f, h - stroke), Size(arm, stroke))
+                    drawRect(bracketColor, Offset(0f, h - arm), Size(stroke, arm))
+                    drawRect(bracketColor, Offset(w - arm, h - stroke), Size(arm, stroke))
+                    drawRect(bracketColor, Offset(w - stroke, h - arm), Size(stroke, arm))
+                }
+            }
+            Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (isPlayingNow) {
-                        Sprite(PLAY, if (moving) Ink.ink else Ink.mid, 1.5.dp)
-                        Spacer(Modifier.width(6.dp))
-                    }
+                    Sprite(if (isPlayingNow) PLAY else PX_DISC, if (isPlayingNow) Ink.ink else Ink.mid, 1.5.dp)
+                    Spacer(Modifier.width(6.dp))
                     val badge = when {
                         isPlayingNow && moving -> "playing now"
                         isPlayingNow -> "paused"
@@ -436,7 +538,63 @@ private fun HeroSpotlight(
 }
 
 @Composable
-private fun MonthSnapshotBar(monthPlays: Int, topArtist: String?) {
+private fun QuickCrateBar(
+    canShuffle: Boolean,
+    canPick: Boolean,
+    likedCount: Int,
+    keptCount: Int,
+    onShuffle: () -> Unit,
+    onPick: () -> Unit,
+    onLiked: () -> Unit,
+    onKept: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 8.dp)) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(vertical = 9.dp),
+            horizontalArrangement = Arrangement.spacedBy(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (canShuffle) {
+                CrateChip(SHUFFLE, "shuffle all", onShuffle)
+            }
+            if (canPick) {
+                CrateChip(PX_DICE, "crate pick", onPick)
+            }
+            if (likedCount > 0) {
+                CrateChip(PX_HEART, "liked $likedCount", onLiked)
+            }
+            if (keptCount > 0) {
+                CrateChip(PX_TAPE, "kept $keptCount", onKept)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CrateChip(icon: List<String>, label: String, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onClick))
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Sprite(icon, Ink.mid, 1.5.dp)
+        Spacer(Modifier.width(6.dp))
+        BasicText(label, style = pixel(11.sp, Ink.mid), maxLines = 1)
+    }
+}
+
+@Composable
+private fun MonthSnapshotBar(
+    monthPlays: Int,
+    monthHoursTenths: Int,
+    weekBars: List<Int>,
+    topArtist: String?,
+) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 8.dp)) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
         Row(
@@ -446,13 +604,46 @@ private fun MonthSnapshotBar(monthPlays: Int, topArtist: String?) {
                 .padding(vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Sprite(if (monthPlays > 0) PX_SMILE else PX_SLEEPY, Ink.mid, 2.dp)
+            Spacer(Modifier.width(8.dp))
+            val hoursText = if (monthHoursTenths > 0) "${monthHoursTenths / 10}.${monthHoursTenths % 10}h" else null
             val summary = buildList {
-                if (monthPlays > 0) add("$monthPlays plays · 30d")
+                if (monthPlays > 0) add("30d // ${monthPlays}p")
+                if (hoursText != null) add(hoursText)
                 if (!topArtist.isNullOrBlank()) add(topArtist.lowercase())
-            }.joinToString("   ")
-            BasicText(summary, style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-            Spacer(Modifier.width(12.dp))
-            BasicText("year >", style = pixel(12.sp, Ink.ink))
+            }.joinToString(" · ")
+            BasicText(
+                summary,
+                style = pixel(11.sp, Ink.mid),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (weekBars.size == 7 && weekBars.any { it > 0 }) {
+                Spacer(Modifier.width(10.dp))
+                val peak = weekBars.maxOrNull()?.coerceAtLeast(1) ?: 1
+                Canvas(Modifier.size(width = 33.dp, height = 14.dp)) {
+                    val barW = 3.dp.toPx()
+                    val gap = 2.dp.toPx()
+                    val minH = 2.dp.toPx()
+                    val maxH = size.height
+                    weekBars.forEachIndexed { idx, count ->
+                        val h = if (count <= 0) minH else (minH + (maxH - minH) * (count.toFloat() / peak)).coerceAtMost(maxH)
+                        val col = when {
+                            count <= 0 -> Ink.dim.copy(alpha = 0.45f)
+                            idx == 6 -> Ink.ink
+                            else -> Ink.mid
+                        }
+                        drawRect(
+                            color = col,
+                            topLeft = Offset(idx * (barW + gap), maxH - h),
+                            size = Size(barW, h),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            BasicText("year >", style = pixel(11.sp, Ink.ink), maxLines = 1)
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
     }
@@ -470,7 +661,7 @@ private fun CompactRepeatGrid(songs: List<Song>, activeId: String?, onPick: (Int
                     .padding(vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.width(26.dp), contentAlignment = Alignment.CenterStart) {
+                Box(Modifier.width(28.dp), contentAlignment = Alignment.CenterStart) {
                     if (isNow) {
                         Sprite(PLAY, Ink.ink, 1.5.dp)
                     } else {
@@ -495,7 +686,7 @@ private fun CompactRepeatGrid(songs: List<Song>, activeId: String?, onPick: (Int
                 }
             }
             if (idx < songs.lastIndex) {
-                Box(Modifier.fillMaxWidth().padding(start = 26.dp).height(1.dp).background(Ink.line))
+                Box(Modifier.fillMaxWidth().padding(start = 28.dp).height(1.dp).background(Ink.line))
             }
         }
     }
@@ -503,8 +694,17 @@ private fun CompactRepeatGrid(songs: List<Song>, activeId: String?, onPick: (Int
 
 /** A shelf's name, as the phone's: small, in pixels, at 70%, at the page's margin. */
 @Composable
-fun ShelfLabel(text: String) {
-    BasicText(text, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(start = 20.dp, top = 14.dp, bottom = 6.dp))
+fun ShelfLabel(text: String, icon: List<String>? = null) {
+    Row(
+        Modifier.padding(start = 20.dp, top = 14.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            Sprite(icon, Ink.dim, 1.5.dp)
+            Spacer(Modifier.width(7.dp))
+        }
+        BasicText(text, style = pixel(12.sp, Ink.mid))
+    }
 }
 
 /** A shelf: a row of tiles, sliding sideways, the page's margins at its ends. */
@@ -587,3 +787,122 @@ private fun ContinueHere(o: Together.Offer) {
         }
     }
 }
+
+private val PX_CURSOR = listOf("#...", "##..", "###.", "####", "###.", "##..", "#...")
+private val PX_VIBE = listOf(
+    "..#####..",
+    ".#.....#.",
+    "##.#.#.##",
+    "##.....##",
+    ".##...##.",
+    ".#.###.#.",
+    "..#####..",
+)
+private val PX_COFFEE = listOf(
+    ".#.#...",
+    "..#.#..",
+    ".......",
+    "#####..",
+    "#...###",
+    "#...#.#",
+    ".###...",
+)
+private val PX_SUN = listOf(
+    "...#...",
+    ".#...#.",
+    "..###..",
+    "#.#.#.#",
+    "..###..",
+    ".#...#.",
+    "...#...",
+)
+private val PX_MOON = listOf(
+    "..###..",
+    ".###..#",
+    "###....",
+    "###....",
+    "###...#",
+    ".###...",
+    "..###..",
+)
+private val PX_SLEEPY = listOf(
+    "..###..",
+    ".#...#.",
+    "#.....#",
+    "###.###",
+    "#.....#",
+    ".#.#.#.",
+    "..###..",
+)
+private val PX_SMILE = listOf(
+    "..###..",
+    ".#...#.",
+    "#.#.#.#",
+    "#.....#",
+    "#.###.#",
+    ".#...#.",
+    "..###..",
+)
+private val PX_NOTE = listOf(
+    "...##..",
+    "...###.",
+    "...#.#.",
+    "...#...",
+    ".###...",
+    "####...",
+    ".##....",
+)
+private val PX_HEART = listOf(
+    ".##.##.",
+    "#######",
+    "#######",
+    ".#####.",
+    "..###..",
+    "...#...",
+)
+private val PX_TAPE = listOf(
+    ".#######.",
+    "#.......#",
+    "#.##.##.#",
+    "#.......#",
+    "#.#####.#",
+    "#.#...#.#",
+    ".#######.",
+)
+private val PX_DICE = listOf(
+    ".#####.",
+    "#.....#",
+    "#.#.#.#",
+    "#..#..#",
+    "#.#.#.#",
+    "#.....#",
+    ".#####.",
+)
+private val PX_SPARK = listOf(
+    "...#...",
+    "...#...",
+    ".#.#.#.",
+    "###.###",
+    ".#.#.#.",
+    "...#...",
+    "...#...",
+)
+private val PX_DISC = listOf(
+    "..###..",
+    ".#####.",
+    "##...##",
+    "##.#.##",
+    "##...##",
+    ".#####.",
+    "..###..",
+)
+private val PX_POD = listOf(
+    "..###..",
+    ".#####.",
+    ".#####.",
+    "..###..",
+    "#..#..#",
+    ".#####.",
+    "...#...",
+)
+

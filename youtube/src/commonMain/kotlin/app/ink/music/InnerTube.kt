@@ -111,11 +111,53 @@ class InnerTube(
      * A search of YouTube Music, as its own search box asks (2026-11-07, the iPhone, which has no NewPipe): its songs,
      * or its records, artists or playlists ([kind]), by its filters (the same `params` its page sends).
      */
+    data class SearchAllResult(val tracks: List<Track>, val records: List<Item>, val artists: List<Item>)
+
     fun searchSongs(q: String, max: Int = 30): List<Track> = runCatching {
         val raw = all(post("search", JSONObject().put("query", q).put("params", SEARCH_SONGS)), "musicResponsiveListItemRenderer")
             .mapNotNull(::track).distinctBy { it.videoId }
         preferExplicitTracks(raw).take(max)
     }.getOrDefault(emptyList())
+
+    fun searchVideos(q: String, max: Int = 20): List<Track> = runCatching {
+        all(post("search", JSONObject().put("query", q).put("params", SEARCH_VIDEOS)), "musicResponsiveListItemRenderer")
+            .mapNotNull(::track).distinctBy { it.videoId }.take(max)
+    }.getOrDefault(emptyList())
+
+    /** Unfiltered YouTube Music search (Top Result card + Songs + Videos + Albums + Artists in a single call). */
+    fun searchAll(q: String, maxSongs: Int = 20, maxRecords: Int = 12, maxArtists: Int = 6): SearchAllResult = runCatching {
+        val res = post("search", JSONObject().put("query", q))
+        val tracks = ArrayList<Track>()
+        val records = ArrayList<Item>()
+        val artists = ArrayList<Item>()
+        for (card in all(res, "musicCardShelfRenderer")) {
+            cardTrack(card)?.let { tracks += it }
+            cardItem(card)?.let { item ->
+                when (item.kind) {
+                    Kind.RECORD -> records += item
+                    Kind.ARTIST -> artists += item
+                    else -> Unit
+                }
+            }
+        }
+        for (r in all(res, "musicResponsiveListItemRenderer")) {
+            val rowItem = row(r)
+            if (rowItem != null) {
+                when (rowItem.kind) {
+                    Kind.RECORD -> records += rowItem
+                    Kind.ARTIST -> artists += rowItem
+                    else -> Unit
+                }
+            } else {
+                track(r)?.let { tracks += it }
+            }
+        }
+        SearchAllResult(
+            tracks = preferExplicitTracks(tracks.distinctBy { it.videoId }).take(maxSongs),
+            records = preferExplicitItems(records.distinctBy { it.id }).take(maxRecords),
+            artists = artists.distinctBy { it.id }.take(maxArtists),
+        )
+    }.getOrDefault(SearchAllResult(emptyList(), emptyList(), emptyList()))
 
     fun searchItems(q: String, kind: Kind, max: Int = 20): List<Item> = runCatching {
         val params = when (kind) { Kind.RECORD -> SEARCH_RECORDS; Kind.ARTIST -> SEARCH_ARTISTS; else -> SEARCH_PLAYLISTS }
@@ -562,8 +604,9 @@ class InnerTube(
         /** Each request's time and size, for the log (the app's: "ink-youtube"). */
         @Volatile var trace: ((String) -> Unit)? = null
         const val BASE = "https://music.youtube.com"
-        // the search page's filters (songs, records, artists, community playlists), as it sends them
+        // the search page's filters (songs, videos, records, artists, community playlists), as it sends them
         private const val SEARCH_SONGS = "EgWKAQIIAWoMEA4QChADEAQQCRAF"
+        private const val SEARCH_VIDEOS = "EgWKAQIQAWoMEA4QChADEAQQCRAF"
         private const val SEARCH_RECORDS = "EgWKAQIYAWoMEA4QChADEAQQCRAF"
         private const val SEARCH_ARTISTS = "EgWKAQIgAWoMEA4QChADEAQQCRAF"
         private const val SEARCH_PLAYLISTS = "EgeKAQQoAEABagwQDhAKEAMQBBAJEAU="
@@ -725,6 +768,54 @@ class InnerTube(
             }
             val id = b.optString("browseId").ifEmpty { return null }
             return Item(id, text(r.optJSONObject("title")), text(r.optJSONObject("subtitle")), art(r.optJSONObject("thumbnailRenderer")), kind(pageType(b)), isExplicit = explicitBadge(r))
+        }
+
+        /** Parses YouTube Music's Top Result card (`musicCardShelfRenderer`) when it points to a track/video. */
+        fun cardTrack(c: JSONObject): Track? {
+            val onTap = c.optJSONObject("onTap") ?: all(c.optJSONObject("title"), "navigationEndpoint").firstOrNull()
+            val watch = onTap?.optJSONObject("watchEndpoint") ?: all(c, "watchEndpoint").firstOrNull()
+            val videoId = watch?.optString("videoId")?.takeIf { it.isNotEmpty() } ?: return null
+            if (onTap?.has("browseEndpoint") == true) return null
+            val title = text(c.optJSONObject("title")).ifEmpty { return null }
+            val subRuns = runs(c.optJSONObject("subtitle"))
+            val artists = ArrayList<String>()
+            var album: String? = null; var albumId: String? = null; var length = 0
+            for (run in subRuns) {
+                val t = run.optString("text")
+                val b = browse(run)
+                when {
+                    b != null && kind(pageType(b)) == Kind.ARTIST -> artists += t
+                    b != null && kind(pageType(b)) == Kind.RECORD -> { album = t; albumId = b.optString("browseId") }
+                    TIME.matches(t.trim()) -> length = seconds(t.trim())
+                }
+            }
+            if (artists.isEmpty()) {
+                subRuns.map { it.optString("text").trim() }
+                    .firstOrNull { it.isNotEmpty() && it != "Song" && it != "Video" && it != "•" && !TIME.matches(it) }
+                    ?.let { artists += it }
+            }
+            val thumb = biggestObj(c.optJSONObject("thumbnail"))
+            val rawUrl = thumb?.optString("url").orEmpty()
+            val w = thumb?.optInt("width") ?: 0
+            val h = thumb?.optInt("height") ?: 0
+            val mvType = watch.optJSONObject("watchEndpointMusicConfig")?.optString("musicVideoType")
+                ?: all(c, "watchEndpointMusicConfig").firstOrNull()?.optString("musicVideoType").orEmpty()
+            val isUgc = mvType == "MUSIC_VIDEO_TYPE_UGC"
+            val isVid = "i.ytimg.com" in rawUrl || (w > 0 && h > 0 && w > h * 1.15) || (mvType.isNotEmpty() && mvType != "MUSIC_VIDEO_TYPE_ATV")
+            val artUrl = rawUrl.takeIf { it.isNotEmpty() }?.replace(Regex("=w\\d+-h\\d+"), "=w600-h600")
+            return Track(videoId, title, artists, album, albumId, length, artUrl, isVideo = isVid, isExplicit = explicitBadge(c), isUgc = isUgc)
+        }
+
+        /** Parses YouTube Music's Top Result card (`musicCardShelfRenderer`) when it points to an album or artist. */
+        fun cardItem(c: JSONObject): Item? {
+            val onTap = c.optJSONObject("onTap") ?: all(c.optJSONObject("title"), "navigationEndpoint").firstOrNull()
+            val b = onTap?.optJSONObject("browseEndpoint") ?: return null
+            val id = b.optString("browseId").ifEmpty { return null }
+            val k = kind(pageType(b))
+            if (k == Kind.OTHER) return null
+            val title = text(c.optJSONObject("title")).ifEmpty { return null }
+            val sub = text(c.optJSONObject("subtitle"))
+            return Item(id, title, sub, art(c.optJSONObject("thumbnail")), k, isExplicit = explicitBadge(c))
         }
 
         /** A row that opens a page (a library's artist), not a song. */

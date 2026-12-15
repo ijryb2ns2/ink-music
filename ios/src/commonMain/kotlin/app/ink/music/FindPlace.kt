@@ -60,52 +60,50 @@ fun FindPlace(top: Dp, foot: Dp) {
                     ?.let { (r, s) -> FindResults(r, s.filterNot(Blocked::isBlocked)) }
             }
             val b = async {
-                if (justYours) null else Here.off {
-                    runCatching {
-                        coroutineScope {
-                            val recsJob = async { Tube.api.searchItems(rawQ, InnerTube.Kind.RECORD, 12).map(Tube::record) }
-                            val artistsJob = async { Tube.api.searchItems(rawQ, InnerTube.Kind.ARTIST, 4) }
-                            val songsJob = async { Tube.api.searchSongs(rawQ, 20).map { Tube.song(it) }.filterNot(Blocked::isBlocked) }
-                            val plainSongsJob = if (plainQ != rawQ && Search.enough(plainQ)) {
-                                async { Tube.api.searchSongs(plainQ, 12).map { Tube.song(it) }.filterNot(Blocked::isBlocked) }
-                            } else null
+                if (justYours) null else runCatching {
+                    coroutineScope {
+                        val recsJob = async { Here.off { Tube.api.searchItems(rawQ, InnerTube.Kind.RECORD, 12).map(Tube::record) } }
+                        val artistsJob = async { Here.off { Tube.api.searchItems(rawQ, InnerTube.Kind.ARTIST, 4) } }
+                        val songsJob = async { Here.off { Tube.api.searchSongs(rawQ, 20).map { Tube.song(it) }.filterNot(Blocked::isBlocked) } }
+                        val plainSongsJob = if (plainQ != rawQ && Search.enough(plainQ)) {
+                            async { Here.off { Tube.api.searchSongs(plainQ, 12).map { Tube.song(it) }.filterNot(Blocked::isBlocked) } }
+                        } else null
 
-                            var recs = recsJob.await()
-                            var artists = artistsJob.await()
-                            val primarySongs = songsJob.await()
-                            val plainSongs = plainSongsJob?.await().orEmpty()
-                            var songs = (primarySongs + plainSongs).distinctBy { it.id }
+                        var recs = recsJob.await()
+                        var artists = artistsJob.await()
+                        val primarySongs = songsJob.await()
+                        val plainSongs = plainSongsJob?.await().orEmpty()
+                        var songs = (primarySongs + plainSongs).distinctBy { it.id }
 
-                            val foldedQ = Search.fold(rawQ)
-                            val hasGoodMatch = primarySongs.size >= 4 && primarySongs.any { s ->
-                                Search.rank(foldedQ, s.title, s.artist, s.album) != null
-                            }
-                            if (!hasGoodMatch) {
-                                val allRawJob = async { Tube.api.searchAll(rawQ) }
-                                val allPlainJob = if (plainQ != rawQ && Search.enough(plainQ)) {
-                                    async { Tube.api.searchAll(plainQ) }
-                                } else null
-                                val vidQuery = if (Search.enough(plainQ)) plainQ else rawQ
-                                val vidJob = async { Tube.api.searchVideos(vidQuery, 12).map { Tube.song(it) }.filterNot(Blocked::isBlocked) }
-
-                                val allRaw = allRawJob.await()
-                                val allPlain = allPlainJob?.await()
-                                val extraTracks = (allRaw.tracks + allPlain?.tracks.orEmpty())
-                                    .map { Tube.song(it) }
-                                    .filterNot(Blocked::isBlocked)
-                                val extraRecs = (allRaw.records + allPlain?.records.orEmpty()).map(Tube::record)
-                                val extraArtists = allRaw.artists + allPlain?.artists.orEmpty()
-                                val videos = vidJob.await()
-
-                                val fallbackSongs = Search.best(rawQ, (extraTracks + videos).distinctBy { it.id }, { it.title }, { it.artist }, { it.album })
-                                songs = (songs + fallbackSongs).distinctBy { it.id }
-                                recs = (recs + extraRecs).distinctBy { it.id }
-                                artists = (artists + extraArtists).distinctBy { it.id }
-                            }
-                            FindResults(recs, songs, artists.take(4))
+                        val foldedQ = Search.fold(rawQ)
+                        val hasGoodMatch = primarySongs.size >= 4 && primarySongs.any { s ->
+                            Search.rank(foldedQ, s.title, s.artist, s.album) != null
                         }
-                    }.getOrNull()
-                }
+                        if (!hasGoodMatch) {
+                            val allRawJob = async { Here.off { Tube.api.searchAll(rawQ) } }
+                            val allPlainJob = if (plainQ != rawQ && Search.enough(plainQ)) {
+                                async { Here.off { Tube.api.searchAll(plainQ) } }
+                            } else null
+                            val vidQuery = if (Search.enough(plainQ)) plainQ else rawQ
+                            val vidJob = async { Here.off { Tube.api.searchVideos(vidQuery, 12).map { Tube.song(it) }.filterNot(Blocked::isBlocked) } }
+
+                            val allRaw = allRawJob.await()
+                            val allPlain = allPlainJob?.await()
+                            val extraTracks = (allRaw.tracks + allPlain?.tracks.orEmpty())
+                                .map { Tube.song(it) }
+                                .filterNot(Blocked::isBlocked)
+                            val extraRecs = (allRaw.records + allPlain?.records.orEmpty()).map(Tube::record)
+                            val extraArtists = allRaw.artists + allPlain?.artists.orEmpty()
+                            val videos = vidJob.await()
+
+                            val fallbackSongs = Search.best(rawQ, (extraTracks + videos).distinctBy { it.id }, { it.title }, { it.artist }, { it.album })
+                            songs = (songs + fallbackSongs).distinctBy { it.id }
+                            recs = (recs + extraRecs).distinctBy { it.id }
+                            artists = (artists + extraArtists).distinctBy { it.id }
+                        }
+                        FindResults(recs, songs, artists.take(4))
+                    }
+                }.getOrNull()
             }
             mine = a.await(); tube = b.await()
         }

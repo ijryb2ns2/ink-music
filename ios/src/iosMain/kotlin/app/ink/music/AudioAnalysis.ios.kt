@@ -2,6 +2,8 @@
 
 package app.ink.music
 
+import kotlinx.cinterop.CPointer
+import kotlinx.cinterop.FloatVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.usePinned
@@ -64,8 +66,18 @@ object AudioFilterBridge {
     var driver: AudioCrossoverDriver? = null
 }
 
+/** Swift-backed neural Beat This! + vDSP onset phase-locked beat & downbeat detector. */
+interface AudioBeatDriver {
+    fun isReady(): Boolean
+    fun analyze(samplesPtr: CPointer<FloatVar>?, count: Int, sampleRate: Int, startMs: Long): String?
+}
+
+object AudioBeatBridge {
+    var driver: AudioBeatDriver? = null
+}
+
 /**
- * Downloads audio files into a bounded LRU cache (`mix-cache/`) and decodes the head 32 s + tail 40 s
+ * Downloads audio files into a bounded LRU cache (`mix-cache/`) and decodes the head 32 s + tail 75 s
  * at 22,050 Hz mono PCM via AVAssetReader, feeding Automix silence/cold/fade/beat/key/phrase analysis.
  */
 object AudioAnalysis {
@@ -226,12 +238,42 @@ object AudioAnalysis {
         }
     }
 
+    private fun detectBeats(pcm: FloatArray, startMs: Long): Automix.Beats? {
+        if (pcm.size < RATE * 6) return null
+        val driver = AudioBeatBridge.driver
+        if (driver != null && driver.isReady()) {
+            val maxNeural = RATE * 42
+            val sliceStart = (pcm.size - maxNeural).coerceAtLeast(0)
+            val sliceStartMs = startMs + sliceStart.toLong() * 1000L / RATE
+            val neuralPcm = if (sliceStart == 0) pcm else pcm.copyOfRange(sliceStart, pcm.size)
+            val raw = neuralPcm.usePinned { pinned ->
+                driver.analyze(pinned.addressOf(0), neuralPcm.size, RATE, sliceStartMs)
+            }
+            if (raw != null) {
+                val parts = raw.split(',').mapNotNull { it.toDoubleOrNull() }
+                if (parts.size >= 4) {
+                    val period = parts[0]
+                    val first = parts[1]
+                    val sure = parts[2]
+                    val downbeat = parts[3]
+                    if (period in 250.0..1500.0 && sure >= 0.5) {
+                        val bars = Beat.barsOf(pcm, RATE, startMs, downbeat, period)
+                        return Automix.Beats(period, first, sure, downbeat, bars)
+                    }
+                }
+            }
+        }
+        return Beat.find(pcm, RATE, startMs, model = false)?.let {
+            Automix.Beats(it.period, it.first, it.sure, it.downbeat, it.bars)
+        }
+    }
+
     private fun computeEnds(path: String, fallbackDurationMs: Long, needBeats: Boolean): Automix.Ends? {
-        val tailDecoded = decodeSlice(path, -40.0, 40.0, fallbackDurationMs) ?: return null
+        val tailDecoded = decodeSlice(path, -75.0, 75.0, fallbackDurationMs) ?: return null
         val endPcm = tailDecoded.first
         val dur = tailDecoded.second.takeIf { it > 0L } ?: fallbackDurationMs
         if (dur < 18_000L || endPcm.size < RATE) return null
-        val start = (dur - 40_000L).coerceAtLeast(0L)
+        val start = (dur - 75_000L).coerceAtLeast(0L)
         val headPcm = decodeSlice(path, 0.0, 32.0, dur)?.first
         val end = levels(endPcm)
         val window = 50L
@@ -246,7 +288,8 @@ object AudioAnalysis {
             if (lastIdx < 200) return@run null
             val pw = end.map { 10.0.pow(it / 10.0) }
             val sec = (0..lastIdx - 20).map { i -> 10.0 * log10((i until i + 20).sumOf { pw[it] } / 20.0 + 1e-12) }
-            val body = sec.take(500).sorted().let { it[(it.size * 0.8).toInt().coerceAtMost(it.size - 1)] }
+            val bodyLen = (sec.size * 2 / 3).coerceIn(100, 900).coerceAtMost(sec.size)
+            val body = sec.take(bodyLen).sorted().let { it[(it.size * 0.8).toInt().coerceAtMost(it.size - 1)] }
             val from = sec.indices.firstOrNull { i -> (i until sec.size).all { sec[it] < body - 4.0 } } ?: return@run null
             if (sec.last() > body - 10.0 || sec.size - from < 60) null else start + from * window
         }
@@ -271,14 +314,8 @@ object AudioAnalysis {
         }
         val startsCold = headPcm != null && firstSound < 500L && fullAt <= firstSound + 500L
 
-        val tailBeats = if (needBeats) Beat.find(endPcm, RATE, start, model = false)?.let {
-            Automix.Beats(it.period, it.first, it.sure, it.downbeat, it.bars)
-        } else null
-        val headBeats = if (needBeats) headPcm?.let {
-            Beat.find(it, RATE, 0L, model = false)?.let { b ->
-                Automix.Beats(b.period, b.first, b.sure, b.downbeat, b.bars)
-            }
-        } else null
+        val tailBeats = if (needBeats) detectBeats(endPcm, start) else null
+        val headBeats = if (needBeats) headPcm?.let { detectBeats(it, 0L) } else null
 
         val tailKey = Key.find(endPcm, RATE)
         val headKey = headPcm?.let { Key.find(it, RATE) }

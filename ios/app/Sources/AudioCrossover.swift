@@ -5,10 +5,10 @@ import MediaToolbox
 import os.lock
 import InkMusic
 
-/// Real-time DJ DSP processor attached to each AVPlayerItem via MTAudioProcessingTap:
-/// - 2nd-order Butterworth HPF & LPF crossovers
+/// Real-time DJ DSP processor (AutoMix V3, adapted from Lily-ios) attached to each AVPlayerItem via MTAudioProcessingTap:
+/// - 24 dB/oct Linkwitz-Riley / cascaded Butterworth TPT-SVF HPF & LPF crossovers (unconditionally stable on sweeps)
 /// - 2.2 kHz peaking vocal-pocket presence EQ (avoids vocal-on-vocal masking)
-/// - Tempo-synced stereo dub Echo-Out ring buffer (zero real-time allocations)
+/// - Tempo-synced damped stereo dub Echo-Out ring buffer (4 kHz LP + 150 Hz HP feedback damping, zero real-time allocations)
 /// - Signalsmith Stretch (MIT) ±1 semitone harmonic key-lock pitch shifter
 ///
 /// Each MTAudioProcessingTap owns an isolated TapProcessor instance (retained at tapInit and released at tapFinalize),
@@ -17,7 +17,114 @@ import InkMusic
 final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
     static let shared = SwiftAudioCrossover()
 
-    private final class BiquadState {
+    /// Stereo TPT state-variable 2nd-order Butterworth stage in Double (unconditionally stable through fast sweeps).
+    private final class TptFilter4State {
+        private static let butterworthK = 2.0.squareRoot()
+        private var a1: Double = 0
+        private var a2: Double = 0
+        private var a3: Double = 0
+        private var z0a = [Double](repeating: 0, count: 8)
+        private var z1a = [Double](repeating: 0, count: 8)
+        private var z0b = [Double](repeating: 0, count: 8)
+        private var z1b = [Double](repeating: 0, count: 8)
+        private var isHighPass = false
+        private var dryBlend: Float = 0
+        var active = false
+
+        func reset() {
+            for i in 0..<8 {
+                z0a[i] = 0; z1a[i] = 0
+                z0b[i] = 0; z1b[i] = 0
+            }
+        }
+
+        private func updateCoeffs(fc: Double, sampleRate: Double) {
+            let g = tan(Double.pi * min(fc, 0.45 * sampleRate) / sampleRate)
+            a1 = 1.0 / (1.0 + g * (g + Self.butterworthK))
+            a2 = g * a1
+            a3 = g * a2
+        }
+
+        func configureHighPass(freq: Double, sampleRate: Double) {
+            if freq <= 15.0 || sampleRate <= 0 {
+                if active { reset() }
+                active = false
+                dryBlend = 0
+                return
+            }
+            let fc = min(max(freq, 15.0), sampleRate * 0.45)
+            isHighPass = true
+            updateCoeffs(fc: fc, sampleRate: sampleRate)
+            // Lily-style dry tail blend between 15 Hz..36 Hz so opening HPF leaves zero corner notch
+            dryBlend = fc < 36.0 ? Float((36.0 - fc) / 21.0).clamped01 : 0
+            if !active { reset() }
+            active = true
+        }
+
+        func configureLowPass(freq: Double, sampleRate: Double) {
+            if sampleRate <= 0 || freq >= min(19500.0, sampleRate * 0.45) {
+                if active { reset() }
+                active = false
+                dryBlend = 0
+                return
+            }
+            let fc = min(max(freq, 80.0), sampleRate * 0.45)
+            isHighPass = false
+            dryBlend = 0
+            updateCoeffs(fc: fc, sampleRate: sampleRate)
+            if !active { reset() }
+            active = true
+        }
+
+        @inline(__always)
+        private func stepHigh(_ x: Double, _ z0: inout Double, _ z1: inout Double) -> Double {
+            let v3 = x - z1
+            let v1 = a1 * z0 + a2 * v3
+            let v2 = z1 + a2 * z0 + a3 * v3
+            z0 = 2.0 * v1 - z0
+            z1 = 2.0 * v2 - z1
+            return x - Self.butterworthK * v1 - v2
+        }
+
+        @inline(__always)
+        private func stepLow(_ x: Double, _ z0: inout Double, _ z1: inout Double) -> Double {
+            let v3 = x - z1
+            let v1 = a1 * z0 + a2 * v3
+            let v2 = z1 + a2 * z0 + a3 * v3
+            z0 = 2.0 * v1 - z0
+            z1 = 2.0 * v2 - z1
+            return v2
+        }
+
+        @inline(__always)
+        func processSample(_ x: Float, ch: Int) -> Float {
+            guard ch >= 0 && ch < 8 else { return x.isFinite ? x : 0 }
+            if !x.isFinite {
+                reset()
+                return 0
+            }
+            let xd = Double(x)
+            let out: Double
+            if isHighPass {
+                let s1 = stepHigh(xd, &z0a[ch], &z1a[ch])
+                out = stepHigh(s1, &z0b[ch], &z1b[ch])
+            } else {
+                let s1 = stepLow(xd, &z0a[ch], &z1a[ch])
+                out = stepLow(s1, &z0b[ch], &z1b[ch])
+            }
+            if !out.isFinite || !z0a[ch].isFinite || !z1b[ch].isFinite {
+                reset()
+                return x
+            }
+            var yf = Float(out)
+            if dryBlend > 0 {
+                yf = yf + (x - yf) * dryBlend
+            }
+            return yf
+        }
+    }
+
+    private final class PeakingBiquadState {
         var b0: Float = 1
         var b1: Float = 0
         var b2: Float = 0
@@ -32,46 +139,6 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                 z1[i] = 0
                 z2[i] = 0
             }
-        }
-
-        func configureHighPass(freq: Double, sampleRate: Double) {
-            if freq <= 15.0 || sampleRate <= 0 {
-                if active { reset() }
-                active = false
-                return
-            }
-            let fc = min(max(freq, 15.0), sampleRate * 0.45)
-            let w0 = 2.0 * Double.pi * fc / sampleRate
-            let cosW0 = cos(w0)
-            let alpha = sin(w0) / (2.0 * 0.7071067811865476)
-            let a0 = 1.0 + alpha
-            b0 = Float(((1.0 + cosW0) / 2.0) / a0)
-            b1 = Float((-(1.0 + cosW0)) / a0)
-            b2 = Float(((1.0 + cosW0) / 2.0) / a0)
-            a1 = Float((-2.0 * cosW0) / a0)
-            a2 = Float((1.0 - alpha) / a0)
-            if !active { reset() }
-            active = true
-        }
-
-        func configureLowPass(freq: Double, sampleRate: Double) {
-            if sampleRate <= 0 || freq >= min(19500.0, sampleRate * 0.45) {
-                if active { reset() }
-                active = false
-                return
-            }
-            let fc = min(max(freq, 80.0), sampleRate * 0.45)
-            let w0 = 2.0 * Double.pi * fc / sampleRate
-            let cosW0 = cos(w0)
-            let alpha = sin(w0) / (2.0 * 0.7071067811865476)
-            let a0 = 1.0 + alpha
-            b0 = Float(((1.0 - cosW0) / 2.0) / a0)
-            b1 = Float((1.0 - cosW0) / a0)
-            b2 = Float(((1.0 - cosW0) / 2.0) / a0)
-            a1 = Float((-2.0 * cosW0) / a0)
-            a2 = Float((1.0 - alpha) / a0)
-            if !active { reset() }
-            active = true
         }
 
         func configurePeaking(freq: Double, q: Double, gainDb: Double, sampleRate: Double) {
@@ -112,21 +179,38 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         }
     }
 
+    /// Lily-ios inspired damped stereo echo loop: cascaded 2-stage 4 kHz low-pass + 150 Hz high-pass damping per repeat.
     private final class StereoEchoState {
-        static let maxDelay = 32768 // power of 2 (~680 ms at 48 kHz)
+        static let maxDelay = 65536 // power of 2 (~1.36 s at 48 kHz)
         static let mask = maxDelay - 1
         var buffers = (0..<2).map { _ in [Float](repeating: 0, count: maxDelay) }
-        var lp = [Float](repeating: 0, count: 2)
+        var lpA = [Float](repeating: 0, count: 2)
+        var lpB = [Float](repeating: 0, count: 2)
+        var hpA = [Float](repeating: 0, count: 2)
+        var hpB = [Float](repeating: 0, count: 2)
+        var lpCoeff: Float = 0.45
+        var hpCoeff: Float = 0.02
+        var configuredSr: Double = 0
         var writeIdx: Int = 0
+        var seamSamples: Int = 0
         var active = false
 
         func reset() {
             for c in 0..<2 {
                 for i in 0..<StereoEchoState.maxDelay { buffers[c][i] = 0 }
-                lp[c] = 0
+                lpA[c] = 0; lpB[c] = 0
+                hpA[c] = 0; hpB[c] = 0
             }
             writeIdx = 0
+            seamSamples = 0
             active = false
+        }
+
+        func configure(sampleRate: Double) {
+            guard sampleRate > 0 && abs(sampleRate - configuredSr) > 1.0 else { return }
+            configuredSr = sampleRate
+            lpCoeff = 1.0 - exp(-2.0 * Float.pi * 4000.0 / Float(sampleRate))
+            hpCoeff = 1.0 - exp(-2.0 * Float.pi * 150.0 / Float(sampleRate))
         }
 
         @inline(__always)
@@ -136,18 +220,24 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             let readIdx = (writeIdx - delaySamples) & StereoEchoState.mask
             let d = buffers[ch][readIdx]
             let dCross = buffers[1 - ch][readIdx]
-            let fbIn = (d * 0.82 + dCross * 0.18) * feedback
-            let nextLp = lp[ch] + 0.24 * (fbIn - lp[ch])
-            lp[ch] = nextLp.isFinite ? max(-1.5, min(1.5, nextLp)) : 0
-            let stored = safeDry * dryGain + lp[ch]
-            buffers[ch][writeIdx] = stored.isFinite ? max(-1.5, min(1.5, stored)) : 0
-            let out = safeDry * dryGain + lp[ch] * wet
+            let echoSample = d * 0.84 + dCross * 0.16
+            let ramp = seamSamples < 441 ? Float(seamSamples) / 441.0 : 1.0
+            let inputSend = safeDry * dryGain * ramp + echoSample * feedback
+            lpA[ch] += lpCoeff * (inputSend - lpA[ch])
+            lpB[ch] += lpCoeff * (lpA[ch] - lpB[ch])
+            hpA[ch] += hpCoeff * (lpB[ch] - hpA[ch])
+            hpB[ch] += hpCoeff * (hpA[ch] - hpB[ch])
+            let damped = lpB[ch] - hpB[ch]
+            let clamped = damped.isFinite ? max(-1.5, min(1.5, damped)) : 0
+            buffers[ch][writeIdx] = clamped
+            let out = safeDry * dryGain + echoSample * wet
             return out.isFinite ? out : safeDry
         }
 
         @inline(__always)
         func advanceSample() {
             writeIdx = (writeIdx + 1) & StereoEchoState.mask
+            if seamSamples < 441 { seamSamples += 1 }
         }
     }
 
@@ -198,9 +288,9 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var pitchNode: SignalsmithPitchNode?
         var nonInterleavedPtrs = [UnsafeMutablePointer<Float>?](repeating: nil, count: 8)
 
-        let hp = BiquadState()
-        let lp = BiquadState()
-        let vocalBell = BiquadState()
+        let hp = TptFilter4State()
+        let lp = TptFilter4State()
+        let vocalBell = PeakingBiquadState()
         let echo = StereoEchoState()
 
         init(controls: SlotControls, generation: UInt64) {
@@ -382,6 +472,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         proc.lp.reset()
         proc.vocalBell.reset()
         proc.echo.reset()
+        proc.echo.configure(sampleRate: sr)
         proc.appliedHpHz = -1
         proc.appliedLpHz = -1
         proc.appliedVocalCutDb = -999
@@ -618,4 +709,8 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             }
         }
     }
+}
+
+private extension Float {
+    var clamped01: Float { min(max(self, 0), 1) }
 }

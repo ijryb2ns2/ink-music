@@ -6,24 +6,35 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToLong
 import kotlin.math.sin
 
 /**
- * Transitions on the iPhone / iPad (matching desktop Crossfade.kt): off, crossfade, or automix (silence/fade-out/cold
- * trimming, beat-matching on bar boundaries, drop alignment, key harmony, bidirectional Vocals.check, equal-power /
- * v1 / cold gain curves, bass/top crossover filtering, and loudness ride/keep).
+ * AutoMix v3 (modeled on Visxoz/Lily-ios):
+ * - On-device neural Beat This! + vDSP onset phase-locked grids across 75 s tail / 32 s head
+ * - 4th-order TPT-SVF bass-trading (`blend`), sweeping high-pass (`sweep`), and 4 kHz/150 Hz damped stereo `echo`
+ * - Quadratic TempoClock beat matching, Camelot key harmony + Signalsmith pitch shift, and 1.5 s vocal slack
+ * - Automatic reactive replanning whenever mode, style, overlap length, records toggle, vocals, or queue mood change
  */
 object Automix {
     const val OFF = "off"
     const val CROSSFADE = "crossfade"
     const val AUTOMIX = "automix"
+
+    const val STYLE_AUTO = "auto"
+    const val STYLE_BLEND = "blend"
+    const val STYLE_SWEEP = "sweep"
+    const val STYLE_ECHO = "echo"
+    val STYLES = listOf(STYLE_AUTO, STYLE_BLEND, STYLE_SWEEP, STYLE_ECHO)
+
     val LENGTHS = listOf(0, 6, 12, 20)
 
     private const val FADE = 6_000L
     private const val COLD = 2_000L
     private const val SURE = Beat.SURE
     private const val LOOSE = 2.8
+    private const val VOCAL_SLACK_MS = 1_500L
 
     data class Beats(
         val period: Double,
@@ -68,6 +79,7 @@ object Automix {
         val start: Long,
         val length: Long,
         val mode: String,
+        val style: String = STYLE_BLEND,
         val bpmFrom: Double = 0.0,
         val bpmTo: Double = 0.0,
         val beatFirst: Double = 0.0,
@@ -94,9 +106,9 @@ object Automix {
         val filter: Boolean = false,
         val hold: Double = 0.0,
         val cold: Boolean = false,
-        val v1: Boolean = false,
         val matched: Boolean = false,
         val echoOut: Boolean = false,
+        val style: String = STYLE_BLEND,
         val pitchShift: Int = 0,
         val echoPeriodMs: Long = 375L,
         val bpmFrom: Double = 0.0,
@@ -113,6 +125,11 @@ object Automix {
     )
     val mode: StateFlow<String> = _mode
 
+    private val _style = MutableStateFlow(
+        Store.get("transitions.style")?.takeIf { it in STYLES } ?: STYLE_AUTO,
+    )
+    val style: StateFlow<String> = _style
+
     private val _records = MutableStateFlow(Store.get("transitions.records") == "1")
     val records: StateFlow<Boolean> = _records
 
@@ -122,11 +139,6 @@ object Automix {
         } ?: 0,
     )
     val lengthSec: StateFlow<Int> = _lengthSec
-
-    // Adaptive V2 is the default (intro-aware phrase matching, echo-out, drop alignment, and vocal protection);
-    // users can still toggle classic long V1 blends in Settings.
-    private val _v1 = MutableStateFlow(Store.get("transitions.v1") == "1")
-    val v1: StateFlow<Boolean> = _v1
 
     private val _beatMonitor = MutableStateFlow(Store.get("transitions.beatMonitor") != "0")
     val beatMonitor: StateFlow<Boolean> = _beatMonitor
@@ -140,9 +152,13 @@ object Automix {
     private val _endsVersion = MutableStateFlow(0)
     val endsVersion: StateFlow<Int> = _endsVersion
     private var endsLookup: ((String) -> Ends?)? = null
+    private var replanHook: (() -> Unit)? = null
+
     fun registerEndsLookup(fn: (String) -> Ends?) { endsLookup = fn }
+    fun registerReplanHook(fn: () -> Unit) { replanHook = fn }
     fun endsOf(songId: String): Ends? = endsLookup?.invoke(songId)
     fun notifyEndsUpdated() { _endsVersion.value += 1 }
+    fun triggerReplan() { replanHook?.invoke() }
 
     private val _history = MutableStateFlow<List<String>>(emptyList())
     val history: StateFlow<List<String>> = _history
@@ -155,9 +171,14 @@ object Automix {
 
     fun setMode(m: String) {
         if (m !in listOf(OFF, CROSSFADE, AUTOMIX)) return
+        if (_mode.value == m) return
         _mode.value = m
         Store.set("transitions", m)
-        if (m == OFF) { _point.value = null; _mixing.value = null }
+        if (m == OFF) {
+            _point.value = null
+            _mixing.value = null
+        }
+        replanHook?.invoke()
     }
 
     fun cycleMode() {
@@ -168,20 +189,32 @@ object Automix {
         })
     }
 
+    fun setStyle(s: String) {
+        if (s !in STYLES) return
+        if (_style.value == s) return
+        _style.value = s
+        Store.set("transitions.style", s)
+        replanHook?.invoke()
+    }
+
+    fun cycleStyle() {
+        val i = STYLES.indexOf(_style.value)
+        setStyle(STYLES[(i + 1) % STYLES.size])
+    }
+
     fun setRecords(on: Boolean) {
+        if (_records.value == on) return
         _records.value = on
         Store.set("transitions.records", if (on) "1" else "0")
+        replanHook?.invoke()
     }
 
     fun setLength(sec: Int) {
         val v = if (sec in LENGTHS) sec else 0
+        if (_lengthSec.value == v) return
         _lengthSec.value = v
         Store.set("transitions.length", v.toString())
-    }
-
-    fun setV1(on: Boolean) {
-        _v1.value = on
-        Store.set("transitions.v1", if (on) "1" else "0")
+        replanHook?.invoke()
     }
 
     fun setBeatMonitor(on: Boolean) {
@@ -189,25 +222,56 @@ object Automix {
         Store.set("transitions.beatMonitor", if (on) "1" else "0")
     }
 
-    /** Automix v1 gains (desktop Crossfade.gainsV1). */
-    fun gainsV1(k: Double, hold: Double, matched: Boolean): Pair<Double, Double> {
+    /**
+     * Lily-ios AutoMix v3 equal-power skewed gain curves (`skew = 0.6`).
+     * Returns `(gainIn, gainOut)` in `[0, 1]`.
+     */
+    fun gains(
+        k: Double,
+        hold: Double,
+        matched: Boolean,
+        cold: Boolean,
+        style: String = STYLE_BLEND,
+    ): Pair<Double, Double> {
         if (k >= 1.0) return 1.0 to 0.0
-        val kOld = if (hold > 0.0) ((k - 0.8 * hold) / (1.0 - 0.8 * hold)).coerceIn(0.0, 1.0) else k
-        val kNew = if (hold > 0.0) (k / (1.0 - 0.5 * hold)).coerceIn(0.0, 1.0) else k
-        return if (matched) (sin(kNew * PI / 2.0) + kNew) / 2.0 to (cos(kOld * PI / 2.0) + 1.0 - kOld) / 2.0
-        else sin(kNew * PI / 2.0) to cos(kOld * PI / 2.0)
+        if (k <= 0.0) return 0.0 to 1.0
+        if (cold) return sin(k * PI / 2.0) to (1.0 - k * k * k * k)
+
+        val kOld = if (hold > 0.0) ((k - 0.78 * hold) / (1.0 - 0.78 * hold)).coerceIn(0.0, 1.0) else k
+        val kNew = if (hold > 0.0) (k / (1.0 - 0.50 * hold)).coerceIn(0.0, 1.0) else k
+        val skew = 0.6
+
+        if (matched && style == STYLE_BLEND) {
+            val gIn = sin((2.0 * kNew).coerceAtMost(1.0).pow(skew) * PI / 2.0)
+            val gOut = if (kOld < 0.48) 1.0 else cos(((kOld - 0.48) / 0.52).pow(1.0 / skew) * PI / 2.0)
+            return gIn to gOut
+        }
+        if (style == STYLE_SWEEP) {
+            val gIn = sin(kNew.pow(skew) * PI / 2.0)
+            val gOut = cos(kOld.pow(1.25) * PI / 2.0)
+            return gIn to gOut
+        }
+        val gIn = sin(kNew.pow(skew) * PI / 2.0)
+        val gOut = cos(kOld.pow(1.0 / skew) * PI / 2.0)
+        return gIn to gOut
     }
 
-    /** Automix v2 / Crossfade / Cold gains (desktop Crossfade.gains). */
-    fun gains(k: Double, hold: Double, matched: Boolean, cold: Boolean): Pair<Double, Double> {
-        if (k >= 1.0) return 1.0 to 0.0
-        if (cold) return sin(k * PI / 2.0) to (1.0 - k * k * k * k)
-        val kOld = if (hold > 0.0) ((k - 0.8 * hold) / (1.0 - 0.8 * hold)).coerceIn(0.0, 1.0) else k
-        val kNew = if (hold > 0.0) (k / (1.0 - 0.5 * hold)).coerceIn(0.0, 1.0) else k
-        if (matched) {
-            return sin((2.0 * kNew).coerceAtMost(1.0) * PI / 2.0) to (if (kOld < 0.5) 1.0 else cos((2.0 * kOld - 1.0) * PI / 2.0))
+    private fun resolveStyle(
+        preferred: String,
+        matched: Boolean,
+        cold: Boolean,
+        clash: Boolean,
+        speed: Double,
+        fit: Boolean,
+    ): String {
+        if (preferred != STYLE_AUTO) return preferred
+        return when {
+            cold -> STYLE_ECHO
+            !matched -> STYLE_ECHO
+            clash -> STYLE_SWEEP
+            fit && abs(speed - 1.0) <= 0.055 -> STYLE_BLEND
+            else -> STYLE_SWEEP
         }
-        return sin(kNew * PI / 2.0) to cos(kOld * PI / 2.0)
     }
 
     fun plan(
@@ -239,19 +303,20 @@ object Automix {
             return null
         }
 
-        val v1On = m == AUTOMIX && _v1.value
         val chosen = _lengthSec.value * 1_000L
+        val prefStyle = _style.value
 
         if (es != null && en != null) {
             if (m == AUTOMIX) {
-                matched(cur, es, en, chosen, v1On, vo, vn)?.let {
+                matched(cur, es, en, chosen, prefStyle, vo, vn)?.let {
                     _point.value = it
                     return it
                 }
             }
-            if (es.cold && !v1On) {
-                val fade = if (en.startsCold) 500L else COLD
-                val useEcho = m == AUTOMIX && fade >= 1_800L
+            if (es.cold) {
+                val fade = if (en.startsCold) 600L else COLD
+                val activeStyle = if (m == AUTOMIX) resolveStyle(prefStyle, matched = false, cold = true, clash = false, speed = 1.0, fit = false) else STYLE_BLEND
+                val useEcho = m == AUTOMIX && activeStyle == STYLE_ECHO && fade >= 1_600L
                 val echoMs = es.tail?.period?.let { (it * 0.5).toLong().coerceIn(220L, 460L) } ?: 375L
                 return MixPoint(
                     songId = cur.id,
@@ -259,12 +324,15 @@ object Automix {
                     duration = dur,
                     fadeMs = fade,
                     startMs = en.firstSound,
+                    filter = m == AUTOMIX && activeStyle == STYLE_SWEEP,
                     cold = true,
                     echoOut = useEcho,
+                    style = activeStyle,
                     echoPeriodMs = echoMs,
-                    note = if (useEcho) "cold · echo-out" else "cold",
+                    note = if (useEcho) "cold · echo" else "cold · $activeStyle",
                 ).also { _point.value = it }
             }
+
             val firstInVocal = vn?.firstOrNull()?.first
             val coldIncoming = en.startsCold || (firstInVocal != null && firstInVocal - en.firstSound <= 2_500L)
             val longIntroIncoming = !coldIncoming && (
@@ -272,33 +340,45 @@ object Automix {
                     (firstInVocal != null && firstInVocal - en.firstSound >= 6_000L)
                 )
             val anchorEnd = minOf(es.lastSound, (es.fading ?: es.lastSound) + 1_500L)
+
+            // Look back up to last outro vocal + 1.5 s slack (Lily-ios sungSlackSeconds) when auto length is chosen
+            val lastOutVocalEnd = vo?.lastOrNull { it.last in es.tailFrom..(anchorEnd - 3_000L) }?.last
+            val vocalSafeOut = lastOutVocalEnd?.let { (it + VOCAL_SLACK_MS).coerceAtMost(anchorEnd - 3_500L) }
+
             var cut = when {
-                chosen > 0 -> (es.lastSound - chosen).coerceAtLeast(es.tailFrom)
+                chosen > 0 -> (anchorEnd - chosen).coerceAtLeast(es.tailFrom)
                 m == AUTOMIX && longIntroIncoming -> {
                     val targetFade = ((firstInVocal?.minus(en.firstSound)) ?: (en.fullAt - en.firstSound))
-                        .coerceIn(7_500L, 13_000L)
+                        .coerceIn(7_500L, 16_000L)
                     val desired = (anchorEnd - targetFade).coerceAtLeast(es.tailFrom)
-                    es.tail?.barNear(desired.toDouble())?.toLong()?.coerceIn(es.tailFrom, anchorEnd - 4_000L) ?: desired
+                    val barCut = es.tail?.barNear(desired.toDouble())?.toLong()?.coerceIn(es.tailFrom, anchorEnd - 4_000L) ?: desired
+                    if (vocalSafeOut != null && vocalSafeOut in (es.tailFrom)..(anchorEnd - 4_500L)) {
+                        maxOf(barCut, vocalSafeOut)
+                    } else barCut
                 }
                 m == AUTOMIX && coldIncoming -> {
                     val desired = (anchorEnd - 4_200L).coerceAtLeast(es.tailFrom)
                     es.tail?.barNear(desired.toDouble())?.toLong()?.coerceIn(es.tailFrom, anchorEnd - 2_200L) ?: desired
                 }
-                v1On && es.plain > 0 -> es.plain
                 else -> es.handover
             }
+
             val shift = if (m == AUTOMIX) Key.semitoneShift(es.tailKey, en.headKey) else 0
             val clash = Key.clash(es.tailKey, en.headKey) && shift == 0
+            val activeStyle = if (m == AUTOMIX) resolveStyle(prefStyle, matched = false, cold = false, clash = clash, speed = 1.0, fit = !clash) else STYLE_BLEND
             val echoMs = es.tail?.period?.let { (it * 0.5).toLong().coerceIn(220L, 460L) } ?: 375L
-            val useEcho = m == AUTOMIX && (!v1On || coldIncoming)
-            var fade = (es.lastSound - cut).coerceIn(2_000L, maxOf(13_000L, chosen)).let {
+            val useEcho = m == AUTOMIX && activeStyle == STYLE_ECHO
+            val useSweep = m == AUTOMIX && (activeStyle == STYLE_SWEEP || clash)
+
+            var fade = (es.lastSound - cut).coerceIn(2_000L, maxOf(16_000L, chosen)).let {
                 if (chosen > 0L) it
-                else if (clash) it.coerceAtMost(5_000L)
+                else if (clash) it.coerceAtMost(5_500L)
                 else if (m == AUTOMIX && coldIncoming) it.coerceIn(2_200L, 4_500L)
-                else if (m == AUTOMIX && longIntroIncoming) it.coerceIn(7_500L, 13_000L)
-                else if (useEcho) it.coerceIn(4_000L, 8_500L)
+                else if (m == AUTOMIX && longIntroIncoming) it.coerceIn(7_500L, 16_000L)
+                else if (useEcho) it.coerceIn(4_500L, 9_000L)
                 else it
             }
+
             var note = buildString {
                 append(
                     when {
@@ -308,15 +388,18 @@ object Automix {
                         else -> "trimmed"
                     },
                 )
-                if (useEcho) append(" · echo-out")
+                if (m == AUTOMIX) append(" · $activeStyle")
                 if (shift != 0) append(" · ${if (shift > 0) "+$shift" else "$shift"}st")
             }
+
             if (m == AUTOMIX && !vo.isNullOrEmpty() && !vn.isNullOrEmpty()) {
                 val hold0 = ((en.fullAt - en.firstSound).toDouble() / fade).coerceIn(0.0, 0.7)
-                fun check(a: Long, f: Long) = Vocals.check(vo, a.toDouble(), 1.0, vn, en.firstSound.toDouble(), f) { k -> gains(k, hold0, false, false) }
+                fun check(a: Long, f: Long) = Vocals.check(vo, a.toDouble(), 1.0, vn, en.firstSound.toDouble(), f) { k ->
+                    gains(k, hold0, matched = false, cold = false, style = activeStyle)
+                }
                 val was = check(cut, fade)
                 if (!was.clean) {
-                    val lineEnd = vo.firstOrNull { cut in it }?.last?.plus(100)?.takeIf { it <= es.lastSound - 3_000L }
+                    val lineEnd = vo.firstOrNull { cut in it }?.last?.plus(VOCAL_SLACK_MS)?.takeIf { it <= es.lastSound - 3_000L }
                     val tries = listOfNotNull(cut, lineEnd).flatMap { a ->
                         val most = (es.lastSound - a).coerceIn(2_000L, fade)
                         generateSequence(most) { it - 1_000L }.takeWhile { it >= 2_000L }.map { a to it }.toList()
@@ -330,6 +413,7 @@ object Automix {
                     }
                 }
             }
+
             val hold = ((en.fullAt - en.firstSound).toDouble() / fade).coerceIn(0.0, 0.7)
             val safeStart = en.duration.takeIf { it > 0L }?.let { d -> en.firstSound.coerceIn(0L, (d - 8_000L).coerceAtLeast(0L)) } ?: en.firstSound
             return MixPoint(
@@ -338,10 +422,10 @@ object Automix {
                 duration = dur,
                 fadeMs = fade,
                 startMs = safeStart,
-                filter = m == AUTOMIX,
+                filter = useSweep,
                 hold = hold,
-                v1 = v1On,
                 echoOut = useEcho,
+                style = activeStyle,
                 pitchShift = shift,
                 echoPeriodMs = echoMs,
                 camelotFrom = es.tailKey?.camelot,
@@ -350,31 +434,34 @@ object Automix {
             ).also { _point.value = it }
         }
 
-        // Fallback before PCM decode completes
+        // Fallback before PCM decode completes (respects explicit overlap length + vocal slack)
+        val activeStyle = if (m == AUTOMIX) {
+            if (prefStyle == STYLE_AUTO) STYLE_BLEND else prefStyle
+        } else STYLE_BLEND
         val baseMs = when {
             chosen > 0 -> chosen
-            v1On -> 12_000L
-            m == AUTOMIX -> 8_000L
+            m == AUTOMIX -> 9_000L
             else -> 6_000L
         }
         val fadeMs = minOf(baseMs, (dur * 2 / 5).coerceAtLeast(4_000L))
         var cutMs = dur - fadeMs
-        if (m == AUTOMIX && !v1On && chosen == 0L && !vo.isNullOrEmpty()) {
-            val lastSung = vo.lastOrNull { it.last in (dur - 25_000L) until (dur - 3_500L) }
+        if (m == AUTOMIX && chosen == 0L && !vo.isNullOrEmpty()) {
+            val lastSung = vo.lastOrNull { it.last in (dur - 45_000L) until (dur - 3_500L) }
             if (lastSung != null) {
-                val safeCut = (lastSung.last + 200L).coerceIn(dur - 14_000L, dur - 4_500L)
-                if (safeCut > cutMs) cutMs = safeCut
+                val safeCut = (lastSung.last + VOCAL_SLACK_MS).coerceIn(dur - 38_000L, dur - 4_500L)
+                cutMs = safeCut
             }
         }
-        val finalFade = (dur - cutMs).coerceIn(2_000L, maxOf(12_000L, chosen))
+        val finalFade = (dur - cutMs).coerceIn(2_000L, maxOf(14_000L, chosen))
         return MixPoint(
             songId = cur.id,
             cutMs = cutMs,
             duration = dur,
             fadeMs = finalFade,
-            filter = m == AUTOMIX,
-            v1 = v1On,
-            note = "duration-fallback",
+            filter = m == AUTOMIX && activeStyle == STYLE_SWEEP,
+            echoOut = m == AUTOMIX && activeStyle == STYLE_ECHO,
+            style = activeStyle,
+            note = "pending-pcm · $activeStyle",
         ).also { _point.value = it }
     }
 
@@ -386,9 +473,10 @@ object Automix {
         inMs: Double,
         fadeMs: Long,
         hold: Double,
+        style: String,
     ): Double {
         if (e.tailVocalMask.isEmpty() || next.headVocalMask.isEmpty()) return 0.0
-        val steps = (fadeMs / 200L).toInt().coerceIn(5, 40)
+        val steps = (fadeMs / 200L).toInt().coerceIn(5, 45)
         var clash = 0.0
         for (i in 0 until steps) {
             val k = (i + 0.5) / steps
@@ -396,7 +484,7 @@ object Automix {
             val tIn = ((inMs + k * fadeMs) / 100.0).toInt()
             val vOut = e.tailVocalMask.getOrNull(tOut)?.toDouble() ?: 0.0
             val vIn = next.headVocalMask.getOrNull(tIn)?.toDouble() ?: 0.0
-            val (gIn, gOut) = gains(k, hold, true, false)
+            val (gIn, gOut) = gains(k, hold, matched = true, cold = false, style = style)
             clash += (vOut * gOut) * (vIn * gIn)
         }
         return clash / steps
@@ -418,7 +506,7 @@ object Automix {
         e: Ends,
         next: Ends,
         chosen: Long,
-        v1On: Boolean,
+        prefStyle: String,
         vo: List<LongRange>?,
         vn: List<LongRange>?,
     ): MixPoint? {
@@ -430,16 +518,20 @@ object Automix {
         val needed = if (abs(speed - 1.0) <= 0.03) LOOSE else SURE
         if (a.sure < needed || b.sure < needed) return null
 
+        val shift = Key.semitoneShift(e.tailKey, next.headKey)
+        val fit = Key.fit(e.tailKey, next.headKey) || shift != 0
+        val clash = Key.clash(e.tailKey, next.headKey) && shift == 0
+        val activeStyle = resolveStyle(prefStyle, matched = true, cold = e.cold, clash = clash, speed = speed, fit = fit)
+
         val bar = 4.0 * b.period
         var b0 = b.downbeat
         while (b0 < next.firstSound - 60.0) b0 += bar
         while (b0 - bar >= next.firstSound - 60.0) b0 -= bar
 
-        // Classify next song's opening: quiet/instrumental build vs cold instant hit
         val peakHeadLoud = b.bars.take(16).maxOfOrNull { it.loud } ?: 0f
         val firstGrooveBar = if (!next.startsCold && peakHeadLoud > 0f) {
             b.bars.firstOrNull { br ->
-                br.at >= b0 + 2.0 * bar && br.at <= 26_000.0 && br.loud >= peakHeadLoud * 0.72f
+                br.at >= b0 + 2.0 * bar && br.at <= 28_000.0 && br.loud >= peakHeadLoud * 0.72f
             }?.at
         } else null
         val firstVocalMs = vn?.firstOrNull()?.first?.toDouble() ?: Double.POSITIVE_INFINITY
@@ -450,7 +542,6 @@ object Automix {
                 (firstVocalMs.isFinite() && firstVocalMs - b0 >= 6_500.0)
             )
 
-        // Incoming entry candidates: b0 (full intro) plus bar-locked pickup before groove when intro starts quietly
         val entryCandidates = buildList {
             add(b0)
             if (firstGrooveBar != null) {
@@ -461,19 +552,18 @@ object Automix {
             }
         }.distinct()
 
-        // Anchor outgoing phrase search near real musical energy end (e.fading) rather than dead reverb tail
+        // Search across the entire 75 s tail for the real musical outro drop/phrase boundary!
         val minTailMs = maxOf((e.tailFrom + 500L).toDouble(), a.first)
         val anchorEnd = minOf(e.lastSound.toDouble(), (e.fading?.toDouble() ?: e.lastSound.toDouble()) + 2.0 * pa)
         val latest = anchorEnd - 6.0 * pa
         val outro = a.bars.withIndex().filter { (i, br) ->
-            i >= 4 && br.at in maxOf(minTailMs, anchorEnd - 56.0 * pa)..latest &&
+            i >= 4 && br.at in maxOf(minTailMs, anchorEnd - 104.0 * pa)..latest &&
                 br.loud < 0.72f * (i - 4 until i).map { a.bars[it].loud }.average()
         }.lastOrNull()?.value?.at
 
         val defaultPhraseBars = when {
             coldIncoming -> 12.0
             longIntroIncoming -> 28.0
-            v1On -> 24.0
             else -> 20.0
         }
         val defaultOut = (outro ?: a.barNear(anchorEnd - defaultPhraseBars * pa).let { if (it > latest) it - 4.0 * a.period else it }).let { o ->
@@ -485,17 +575,13 @@ object Automix {
             add(defaultOut)
             if (outro != null && outro != defaultOut) add(outro)
             val barOut = 4.0 * pa
-            for (barsBack in listOf(8.0, 12.0, 16.0, 20.0, 24.0, 28.0, 32.0, 36.0)) {
+            for (barsBack in listOf(8.0, 12.0, 16.0, 20.0, 24.0, 28.0, 32.0, 36.0, 44.0, 52.0, 64.0)) {
                 val cand = a.barNear(anchorEnd - barsBack * pa)
                 if (cand in minTailMs..latest && (e.fading == null || cand <= e.fading - 500.0)) {
                     if (none { abs(it - cand) < barOut * 0.5 }) add(cand)
                 }
             }
         }
-
-        val shift = Key.semitoneShift(e.tailKey, next.headKey)
-        val fit = Key.fit(e.tailKey, next.headKey) || shift != 0
-        val clash = Key.clash(e.tailKey, next.headKey) && shift == 0
 
         fun fadeFor(o: Double, eBar: Double): Long {
             val cut = o.toLong()
@@ -507,12 +593,12 @@ object Automix {
                 min(targetBeats * b.period, availMs).toLong().coerceIn(3_800L, if (fit) 9_000L else 6_500L)
             } else {
                 val targetBeats = if (longIntroIncoming) (if (fit) 32 else 24) else (if (fit) 28 else 20)
-                min(targetBeats * b.period, availMs).toLong().coerceIn(5_000L, if (fit) 22_000L else 15_000L)
+                min(targetBeats * b.period, availMs).toLong().coerceIn(5_000L, if (fit) 24_000L else 16_000L)
             }).let { len ->
                 listOf(e.duration, next.duration).filter { it > 0 }.minOrNull()?.let { d -> len.coerceAtMost((d * 2 / 5).coerceAtLeast(4_000L)) } ?: len
             }
             if (chosen == 0L && b.sure >= LOOSE) {
-                val maxDropSpan = if (coldIncoming) 10_000.0 else if (fit) 22_000.0 else 16_000.0
+                val maxDropSpan = if (coldIncoming) 10_000.0 else if (fit) 24_000.0 else 16_000.0
                 val bounds = (eBar + 3_500.0)..(eBar + min(maxDropSpan, availMs))
                 val drop = b.bars.withIndex().firstOrNull { (j, br) ->
                     j >= 2 && j + 1 < b.bars.size && br.at >= eBar + 1.5 * bar && br.at in bounds &&
@@ -520,15 +606,16 @@ object Automix {
                 }?.value?.at
                 if (drop != null) {
                     f = (drop - eBar).toLong().coerceIn(3_800L, maxDropSpan.toLong())
-                } else if (longIntroIncoming && firstVocalMs.isFinite() && firstVocalMs in (eBar + 4_500.0)..(eBar + min(20_000.0, availMs))) {
-                    // No sharp drum drop — finish the outgoing fade right as the incoming vocal enters
-                    f = (firstVocalMs - eBar).toLong().coerceIn(4_500L, 18_000L)
+                } else if (longIntroIncoming && firstVocalMs.isFinite() && firstVocalMs in (eBar + 4_500.0)..(eBar + min(22_000.0, availMs))) {
+                    f = (firstVocalMs - eBar).toLong().coerceIn(4_500L, 20_000L)
                 }
             }
             return f
         }
 
-        // Score every (outBar, entryBar) pair across phrase bass-drop, lyric vocal-clash, and spectral vocal-mask clash
+        // Last sung outgoing lyric end in the outro (respect 1.5 s Lily-ios sungSlack)
+        val lastOutSung = vo?.lastOrNull { it.last in minTailMs.toLong()..(anchorEnd.toLong() - 3_500L) }?.last?.toDouble()
+
         var bestOut = defaultOut
         var bestEntry = entryCandidates.first()
         var bestFade = fadeFor(bestOut, bestEntry)
@@ -541,18 +628,21 @@ object Automix {
                 if (f < 3_800L) continue
                 val hold0 = ((next.fullAt - eBar).coerceAtLeast(0.0) / f).coerceIn(0.0, 0.7)
                 val lyricCost = if (!vo.isNullOrEmpty() && !vn.isNullOrEmpty()) {
-                    Vocals.check(vo, o, speed, vn, eBar, f) { k -> gains(k, hold0, true, false) }.cost
+                    Vocals.check(vo, o, speed, vn, eBar, f) { k ->
+                        gains(k, hold0, matched = true, cold = false, style = activeStyle)
+                    }.cost
                 } else 0.0
-                val specCost = spectralVocalOverlap(e, o, speed, next, eBar, f, hold0) * 1.8
+                val specCost = spectralVocalOverlap(e, o, speed, next, eBar, f, hold0, activeStyle) * 1.8
                 val dropBonus = bassDropBonus(e, o)
                 val cueBonus = if (eBar > b0 + 500.0) 0.25 else 0.0
+                val slackBonus = if (lastOutSung != null && o >= lastOutSung + VOCAL_SLACK_MS) 0.30 else 0.0
                 val introFitBonus = when {
                     longIntroIncoming && f >= 8_000L -> 0.22
                     coldIncoming && f <= 7_000L -> 0.20
                     else -> 0.0
                 }
                 val tieBonus = if (abs(o - defaultOut) < 100.0) 0.03 else 0.0
-                val totalScore = dropBonus + cueBonus + introFitBonus + tieBonus - lyricCost - specCost
+                val totalScore = dropBonus + cueBonus + slackBonus + introFitBonus + tieBonus - lyricCost - specCost
                 if (totalScore > bestScore) {
                     bestScore = totalScore
                     bestOut = o
@@ -568,10 +658,11 @@ object Automix {
         var fade = bestFade
         if (cut < minTailMs.toLong()) return null
 
-        // Fine vocal safety pass around the winning phrase boundary if lyric clash remains high
         if (!vo.isNullOrEmpty() && !vn.isNullOrEmpty()) {
             val hold0 = ((next.fullAt - entryBar).coerceAtLeast(0.0) / fade).coerceIn(0.0, 0.7)
-            fun check(o: Double, f: Long) = Vocals.check(vo, o, speed, vn, entryBar, f) { k -> gains(k, hold0, true, false) }
+            fun check(o: Double, f: Long) = Vocals.check(vo, o, speed, vn, entryBar, f) { k ->
+                gains(k, hold0, matched = true, cold = false, style = activeStyle)
+            }
             val wasCheck = check(out, fade)
             if (!wasCheck.clean) {
                 val step = (4.0 * b.period).toLong().coerceAtLeast(1_000L)
@@ -603,7 +694,7 @@ object Automix {
         val bpmB = ((b.bpm * 10.0).roundToLong() / 10.0)
         val keys = listOfNotNull(e.tailKey?.camelot, next.headKey?.camelot).takeIf { it.size == 2 }?.joinToString("->")
         val note = buildString {
-            append("beat ${bpmA}->${bpmB}bpm ${speedStr}x")
+            append("$activeStyle · ${bpmA}->${bpmB}bpm ${speedStr}x")
             if (entryMs > 1_000L) append(" · cue ${(entryMs / 100) / 10.0}s")
             if (shift != 0) append(" · ${if (shift > 0) "+$shift" else "$shift"}st")
             if (keys != null) append(" · $keys")
@@ -616,12 +707,12 @@ object Automix {
             fadeMs = fade,
             startMs = entryMs,
             speed = speed,
-            filter = clash,
+            filter = clash || activeStyle == STYLE_SWEEP,
             hold = hold,
             cold = false,
-            v1 = v1On,
             matched = true,
-            echoOut = false,
+            echoOut = activeStyle == STYLE_ECHO,
+            style = activeStyle,
             pitchShift = shift,
             echoPeriodMs = (a.period * 0.5).toLong().coerceIn(220L, 460L),
             bpmFrom = a.bpm,
@@ -641,6 +732,7 @@ object Automix {
         into: Song,
         lengthMs: Long,
         note: String = "",
+        style: String = STYLE_BLEND,
         bpmFrom: Double = 0.0,
         bpmTo: Double = 0.0,
         beatFirst: Double = 0.0,
@@ -658,6 +750,7 @@ object Automix {
             start = nowMs(),
             length = lengthMs,
             mode = _mode.value,
+            style = style,
             bpmFrom = bpmFrom,
             bpmTo = bpmTo,
             beatFirst = beatFirst,

@@ -30,6 +30,11 @@ targets:
         buildPhase: resources
       - path: ../../app/src/full/assets/po_token.html
         buildPhase: resources
+      # Beat This! small model weights (CPJKU/beat_this, MIT) for iOS Accelerate neural beat & downbeat tracking
+      - path: ../../core/src/jvmMain/resources/beat_this_small.bin
+        buildPhase: resources
+      - path: ../../core/src/jvmMain/resources/beat_this_LICENSE.txt
+        buildPhase: resources
     dependencies:
       - framework: ../build/bin/iosArm64/releaseFramework/InkMusic.framework
         embed: true

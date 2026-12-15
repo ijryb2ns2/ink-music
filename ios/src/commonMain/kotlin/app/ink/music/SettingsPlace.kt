@@ -607,9 +607,9 @@ private fun SoundPart(opened: Long) {
     val avoidCoverAi by SoundPrefs.avoidCoversAndAi.collectAsState()
     val radio by Sound.radio.collectAsState()
     val mixMode by Automix.mode.collectAsState()
+    val mixStyle by Automix.style.collectAsState()
     val mixRecords by Automix.records.collectAsState()
     val mixLength by Automix.lengthSec.collectAsState()
-    val mixV1 by Automix.v1.collectAsState()
     val mixBeatMonitor by Automix.beatMonitor.collectAsState()
     val mixHistory by Automix.history.collectAsState()
     val rowOpen = rememberOpened("TRANSITIONS")
@@ -649,11 +649,15 @@ private fun SoundPart(opened: Long) {
                 Pick(Automix.LENGTHS.map { (if (it == 0) "as they fit" else "$it s") to (mixLength == it) }) { Automix.setLength(Automix.LENGTHS[it]) }
 
                 if (mixMode == Automix.AUTOMIX) {
-                    PickLabel("which automix")
-                    Pick(listOf("automix v1" to mixV1, "automix v2" to !mixV1)) { Automix.setV1(it == 0) }
+                    PickLabel("automix v3 style")
+                    Pick(Automix.STYLES.map { it to (mixStyle == it) }) { Automix.setStyle(Automix.STYLES[it]) }
                     BasicText(
-                        if (mixV1) "longer blends, the two songs overlapping further, endings faded smoothly"
-                        else "vocal-protected cuts from timed lyrics, tighter endings kept clear",
+                        when (mixStyle) {
+                            Automix.STYLE_BLEND -> "4th-order bass-swap crossover across beat-matched phrases"
+                            Automix.STYLE_SWEEP -> "resonant high-pass sweep fade with warm dry tail blend"
+                            Automix.STYLE_ECHO -> "damped stereo ping-pong echo-out across the outgoing phrase"
+                            else -> "picks blend, high-pass sweep, or stereo echo from beat, key & vocal fit"
+                        },
                         style = pixel(12.sp, Ink.mid),
                         modifier = Modifier.padding(top = 6.dp),
                     )
@@ -673,7 +677,7 @@ private fun SoundPart(opened: Long) {
                 var copied by remember { mutableStateOf(false) }
                 Spacer(Modifier.height(6.dp))
                 Word(if (copied) "copied" else "copy what happened", pixel(13.sp, Ink.mid), touch = 8.dp) {
-                    val text = (listOf("${deviceName()}, ink music ${appVersion()}, $mixMode, len=$mixLength, v1=$mixV1") +
+                    val text = (listOf("${deviceName()}, ink music ${appVersion()}, $mixMode, v3, style=$mixStyle, len=$mixLength") +
                         mixHistory.ifEmpty { listOf("nothing recorded yet") }).joinToString("\n")
                     copyText(text)
                     copied = true

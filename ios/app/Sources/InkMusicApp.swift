@@ -37,6 +37,7 @@ struct InkMusicApp: App {
     init() {
         NetworkMonitor.shared.start()
         AudioFilterBridge.shared.driver = SwiftAudioCrossover.shared
+        AudioBeatBridge.shared.driver = SwiftBeatTracker.shared
         LockArtworkBridge.shared.driver = SwiftLockArtwork.shared
         FullScreenBridge.shared.driver = FullScreenState.shared
         LyricTranslationBridge.shared.driver = SwiftLyricTranslator.shared

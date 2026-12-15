@@ -1163,9 +1163,8 @@ private fun Scrubber(
             if (activeMix != null && activeThrough != null) {
                 val mixLabel = buildString {
                     when {
-                        activeMix.bpmTo > 0.0 -> append("${kotlin.math.round(activeMix.bpmFrom).toInt()} -> ${kotlin.math.round(activeMix.bpmTo).toInt()} BPM")
-                        activeMix.echoOut -> append("AUTOMIX · ECHO-OUT")
-                        activeMix.mode == Automix.AUTOMIX -> append("AUTOMIX · FADE")
+                        activeMix.bpmTo > 0.0 -> append("${kotlin.math.round(activeMix.bpmFrom).toInt()} -> ${kotlin.math.round(activeMix.bpmTo).toInt()} BPM · ${activeMix.style.uppercase()}")
+                        activeMix.mode == Automix.AUTOMIX -> append("AUTOMIX · ${activeMix.style.uppercase()}")
                         else -> append("CROSSFADE")
                     }
                     if (activeMix.pitchShift != 0) append(" · KEY LOCK")
@@ -1175,8 +1174,9 @@ private fun Scrubber(
             } else {
                 BasicText(clock(shown), style = pixel(SMALL, times), modifier = Modifier.align(Alignment.CenterStart))
                 if (showMiddle) {
-                    val middle = if (activePoint != null && activePoint.cutMs - shown in 0L..15_000L) {
-                        "$mixMode in ${((activePoint.cutMs - shown) / 1000L + 1L)}s"
+                    val middle = if (activePoint != null && activePoint.cutMs - shown in 0L..30_000L) {
+                        val tag = if (mixMode == Automix.AUTOMIX) activePoint.style else mixMode
+                        "$tag in ${((activePoint.cutMs - shown) / 1000L + 1L)}s"
                     } else quality(n.song)
                     BasicText(middle, style = pixel(SMALL, SAID), modifier = Modifier.align(Alignment.Center))
                 }
@@ -1185,6 +1185,9 @@ private fun Scrubber(
         }
         val held = scrub.at != null
         val thick by animateDpAsState(if (held) maxOf(line, 3.dp) else line, tween(if (held) Motion.ENTER else Motion.EXIT, easing = Motion.expo), label = "line")
+        val targetCutFrac = activePoint?.let { (it.cutMs.toFloat() / n.duration).coerceIn(0.02f, 0.99f) } ?: 0.98f
+        val animatedCutFrac by animateFloatAsState(targetCutFrac, tween(280, easing = Motion.expo), label = "cutFrac")
+        val targetFadeEndFrac = activePoint?.let { ((it.cutMs + it.fadeMs).toFloat() / n.duration).coerceIn(targetCutFrac, 1f) } ?: 1f
         Canvas(Modifier.fillMaxWidth().height(thick + 8.dp)) {
             val linePx = thick.toPx()
             val y = size.height - linePx
@@ -1208,21 +1211,25 @@ private fun Scrubber(
                 val kh = 6.dp.toPx() + linePx
                 drawRect(Ink.ink, Offset((x - kw / 2).coerceIn(0f, (w - kw).coerceAtLeast(0f)), y + linePx / 2 - kh / 2), Size(kw, kh))
             } else if (activePoint != null) {
-                val cutFrac = (activePoint.cutMs.toFloat() / n.duration).coerceIn(0.02f, 0.98f)
+                val cutFrac = animatedCutFrac.coerceIn(0.02f, 0.99f)
                 val cut = w * cutFrac
+                val fadeEnd = w * targetFadeEndFrac.coerceIn(cutFrac, 1f)
                 drawRect(Ink.line, Offset(0f, y), Size(cut, linePx))
                 drawRect(accent, Offset(0f, y), Size(w * frac.coerceAtMost(cutFrac), linePx))
-                // past the mix point: dotted fade tail (desktop MixPointBar)
+                // active AutoMix overlap window: dotted fade tail from cut -> cut + fadeMs
                 val dot = 2.dp.toPx()
                 var dx = cut + dot * 2
-                while (dx < w) {
+                while (dx < fadeEnd) {
                     drawRect(Ink.dim, Offset(dx, y), Size(dot, linePx))
                     dx += dot * 3
                 }
-                // vertical cut tick
+                if (fadeEnd < w) {
+                    drawRect(Ink.line.copy(alpha = 0.35f), Offset(fadeEnd, y), Size(w - fadeEnd, linePx))
+                }
+                // dynamic vertical cut tick at the actual AutoMix cut position
                 val tickW = 1.5.dp.toPx()
                 val tickH = 5.dp.toPx() + linePx
-                drawRect(lerp(Ink.mid, Ink.ink, 0.5f), Offset(cut - tickW / 2, y - 5.dp.toPx()), Size(tickW, tickH))
+                drawRect(lerp(Ink.mid, accent, 0.35f), Offset(cut - tickW / 2, y - 5.dp.toPx()), Size(tickW, tickH))
                 // square playhead knob
                 val ks = (if (held) 8.dp else 6.dp).toPx()
                 drawRect(accent, Offset((w * frac - ks / 2).coerceIn(0f, (w - ks).coerceAtLeast(0f)), y + linePx / 2 - ks / 2), Size(ks, ks))
@@ -1278,6 +1285,7 @@ private fun BeatCounter(n: Now, modifier: Modifier = Modifier) {
 
 @Composable
 private fun MixBar(m: Automix.Mixing, current: Song, through: Float, accent: Color, colMax: Dp = 560.dp) {
+    val label = if (m.mode == Automix.AUTOMIX) "${m.mode} · ${m.style}" else m.mode
     Column(
         Modifier.fillMaxWidth().background(Ink.black).padding(horizontal = 20.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1285,7 +1293,7 @@ private fun MixBar(m: Automix.Mixing, current: Song, through: Float, accent: Col
         Column(Modifier.widthIn(max = colMax).fillMaxWidth()) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween) {
                 BasicText(
-                    "${m.mode} · ${m.fromTitle.lowercase()} -> ${current.title.lowercase()}",
+                    "$label · ${m.fromTitle.lowercase()} -> ${current.title.lowercase()}",
                     style = pixel(11.sp, SAID),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1362,25 +1370,60 @@ private fun Song(
                 Sleeve(t, side, Modifier.clickwheel({ live }, scrub, onBack, onNext), mixing, mixThrough)
             }
             Spacer(Modifier.height(if (largeWords) 18.dp else 12.dp))
-            SongWords(t, large = largeWords)
+            SongWords(t, large = largeWords, mixing = mixing, mixThrough = mixThrough)
         }
     }
 }
 
 /** The song's words under its cover: the title (a long one sliding along its line) and the heart, the artist and record, share. */
 @Composable
-private fun SongWords(t: Now, large: Boolean = false) {
+private fun SongWords(
+    t: Now,
+    large: Boolean = false,
+    mixing: Automix.Mixing? = null,
+    mixThrough: Float? = null,
+) {
     val subSize = if (large) 14.sp else SMALL
+    val activeMix = mixing?.takeIf { it.intoId == t.song.id }
+    val through = if (activeMix != null) mixThrough else null
+    val smooth = through?.let { v -> val c = v.coerceIn(0f, 1f); c * c * (3f - 2f * c) }
+    val titleAlpha = smooth?.let { (it * 1.15f).coerceIn(0f, 1f) } ?: 1f
+    val titleShiftPx = smooth?.let { (1f - it) * 14f } ?: 0f
     Column {
-        Row(verticalAlignment = Alignment.Top) {
-            val slides = t.playing
-            FadeText(t.song.title.uppercase(), headline(if (large) 38.sp else 32.sp), maxLines = 1, softWrap = false,
-                overflow = if (slides) TextOverflow.Clip else TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f).then(if (slides) Modifier.basicMarquee(iterations = Int.MAX_VALUE, repeatDelayMillis = 2_000, initialDelayMillis = 2_000) else Modifier))
-            Heart(t.song, 3.dp, Modifier.padding(start = 8.dp))
+        Box(Modifier.fillMaxWidth()) {
+            if (smooth != null && activeMix != null && smooth < 0.92f) {
+                val outAlpha = (1f - smooth * 1.25f).coerceIn(0f, 1f)
+                FadeText(
+                    activeMix.fromTitle.uppercase(),
+                    headline(if (large) 38.sp else 32.sp),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth().graphicsLayer {
+                        alpha = outAlpha
+                        translationY = -12f * smooth
+                    },
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth().graphicsLayer {
+                    alpha = titleAlpha
+                    translationY = titleShiftPx
+                },
+                verticalAlignment = Alignment.Top,
+            ) {
+                val slides = t.playing
+                FadeText(t.song.title.uppercase(), headline(if (large) 38.sp else 32.sp), maxLines = 1, softWrap = false,
+                    overflow = if (slides) TextOverflow.Clip else TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).then(if (slides) Modifier.basicMarquee(iterations = Int.MAX_VALUE, repeatDelayMillis = 2_000, initialDelayMillis = 2_000) else Modifier))
+                Heart(t.song, 3.dp, Modifier.padding(start = 8.dp))
+            }
         }
         Spacer(Modifier.height(if (large) 10.dp else 6.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth().graphicsLayer { alpha = titleAlpha },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(Modifier.weight(1f)) {
                 FadeText(t.song.artist.lowercase(), pixel(subSize, SAID), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false)
                     .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(t.song) }))
@@ -1421,18 +1464,54 @@ private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing?
     val through = if (activeMix != null) mixThrough else null
     val smooth = through?.let { v -> val c = v.coerceIn(0f, 1f); c * c * (3f - 2f * c) }
     val prevCover = activeMix?.fromCover?.let { rememberCover(it, 1200) }
-    val inAlpha = smooth ?: 1f
-    val inScale = if (smooth != null) 0.96f + 0.04f * smooth else 1f
+    val style = activeMix?.style ?: Automix.STYLE_BLEND
+    val inAlpha = when {
+        smooth == null -> 1f
+        style == Automix.STYLE_ECHO -> (smooth * 1.15f).coerceIn(0f, 1f)
+        else -> smooth
+    }
+    val inScale = when {
+        smooth == null -> 1f
+        style == Automix.STYLE_SWEEP -> 0.96f + 0.04f * smooth
+        else -> 0.94f + 0.06f * smooth
+    }
+    val inShiftX = when {
+        smooth == null -> 0f
+        style == Automix.STYLE_SWEEP -> pxSide * 0.08f * (1f - smooth)
+        style == Automix.STYLE_BLEND -> pxSide * 0.05f * (1f - smooth)
+        else -> 0f
+    }
     Box(modifier.size(side)) {
         if (smooth != null && activeMix != null) {
-            val outAlpha = (1f - smooth * smooth).coerceIn(0f, 1f)
-            val outScale = 1f - 0.04f * smooth
-            Box(Modifier.fillMaxSize().graphicsLayer { alpha = outAlpha; scaleX = outScale; scaleY = outScale }) {
+            val outAlpha = when (style) {
+                Automix.STYLE_ECHO -> (1f - smooth * 0.88f).coerceIn(0f, 1f)
+                else -> (1f - smooth * smooth).coerceIn(0f, 1f)
+            }
+            val outScale = when (style) {
+                Automix.STYLE_ECHO -> 1f - 0.07f * smooth
+                else -> 1f - 0.05f * smooth
+            }
+            val outShiftX = when (style) {
+                Automix.STYLE_SWEEP -> -pxSide * 0.08f * smooth
+                Automix.STYLE_BLEND -> -pxSide * 0.05f * smooth
+                else -> 0f
+            }
+            Box(Modifier.fillMaxSize().graphicsLayer {
+                alpha = outAlpha
+                scaleX = outScale
+                scaleY = outScale
+                translationX = outShiftX
+            }) {
                 if (prevCover != null) Image(prevCover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = FilterQuality.Low)
                 else NameCover(activeMix.fromAlbum.ifEmpty { activeMix.fromTitle }, side)
             }
         }
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = inAlpha; scaleX = inScale; scaleY = inScale }) {
+        Box(Modifier.fillMaxSize().graphicsLayer {
+            alpha = inAlpha
+            scaleX = inScale
+            scaleY = inScale
+            translationX = inShiftX
+        }) {
             if (t.song.kind == "station") StationCover(t.song, Modifier.fillMaxSize(), moving = t.playing)
             else if (styledCover != null) {
                 val (img, crisp) = styledCover!!
@@ -1748,7 +1827,10 @@ fun MiniPlayer(n: Now, onOpen: () -> Unit) {
                 .padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // AutoMix-aware top bar progress line (matching image-4.png)
+            // AutoMix-aware top bar progress line (dynamic cut position + overlap window)
+            val targetCutFrac = activePoint?.let { (it.cutMs.toFloat() / n.duration).coerceIn(0.02f, 0.99f) } ?: 0.98f
+            val animatedCutFrac by animateFloatAsState(targetCutFrac, tween(280, easing = Motion.expo), label = "miniCutFrac")
+            val targetFadeEndFrac = activePoint?.let { ((it.cutMs + it.fadeMs).toFloat() / n.duration).coerceIn(targetCutFrac, 1f) } ?: 1f
             Canvas(Modifier.fillMaxWidth().height(6.dp)) {
                 val linePx = 1.dp.toPx()
                 val y = 1.dp.toPx()
@@ -1758,17 +1840,21 @@ fun MiniPlayer(n: Now, onOpen: () -> Unit) {
                     drawRect(accent, Offset(0f, y), Size(x, linePx))
                     drawRect(oldAccent, Offset(x, y), Size(w - x, linePx))
                 } else if (activePoint != null) {
-                    val cutFrac = (activePoint.cutMs.toFloat() / n.duration).coerceIn(0.02f, 0.98f)
+                    val cutFrac = animatedCutFrac.coerceIn(0.02f, 0.99f)
                     val cut = w * cutFrac
+                    val fadeEnd = w * targetFadeEndFrac.coerceIn(cutFrac, 1f)
                     drawRect(Ink.line, Offset(0f, y), Size(cut, linePx))
                     drawRect(accent, Offset(0f, y), Size(w * frac.coerceAtMost(cutFrac), linePx))
                     val dot = 2.dp.toPx()
                     var dx = cut + dot * 2
-                    while (dx < w) {
+                    while (dx < fadeEnd) {
                         drawRect(Ink.dim, Offset(dx, y), Size(dot, linePx))
                         dx += dot * 3
                     }
-                    drawRect(Ink.mid, Offset(cut - 0.75.dp.toPx(), 0f), Size(1.5.dp.toPx(), 4.dp.toPx()))
+                    if (fadeEnd < w) {
+                        drawRect(Ink.line.copy(alpha = 0.35f), Offset(fadeEnd, y), Size(w - fadeEnd, linePx))
+                    }
+                    drawRect(lerp(Ink.mid, accent, 0.35f), Offset(cut - 0.75.dp.toPx(), 0f), Size(1.5.dp.toPx(), 4.dp.toPx()))
                 } else {
                     drawRect(Ink.line, Offset(0f, y), Size(w, linePx))
                     drawRect(accent, Offset(0f, y), Size(w * frac, linePx))
@@ -1781,18 +1867,31 @@ fun MiniPlayer(n: Now, onOpen: () -> Unit) {
                     Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onOpen)),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // LEFT: cover + title + artist
+                    // LEFT: cover + title + artist (cross-dissolved during AutoMix)
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(if (wide) 56.dp else 62.dp)) {
-                            if (n.song.kind == "station") StationCover(n.song, Modifier.fillMaxSize(), moving = n.playing)
-                            else if (cover != null) Image(cover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                            else NameCover(n.song.album.ifEmpty { n.song.title }, if (wide) 56.dp else 62.dp)
+                        val miniSide = if (wide) 56.dp else 62.dp
+                        val smoothMini = activeThrough?.let { v -> val c = v.coerceIn(0f, 1f); c * c * (3f - 2f * c) }
+                        Box(Modifier.size(miniSide)) {
+                            if (smoothMini != null && activeMix != null) {
+                                Box(Modifier.fillMaxSize().graphicsLayer { alpha = (1f - smoothMini * smoothMini).coerceIn(0f, 1f) }) {
+                                    if (oldCover != null) Image(oldCover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                    else NameCover(activeMix.fromAlbum.ifEmpty { activeMix.fromTitle }, miniSide)
+                                }
+                            }
+                            Box(Modifier.fillMaxSize().graphicsLayer { alpha = smoothMini ?: 1f }) {
+                                if (n.song.kind == "station") StationCover(n.song, Modifier.fillMaxSize(), moving = n.playing)
+                                else if (cover != null) Image(cover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                else NameCover(n.song.album.ifEmpty { n.song.title }, miniSide)
+                            }
                         }
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             BasicText(n.song.title.uppercase(), style = headline(if (wide) 18.sp else 19.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Spacer(Modifier.height(3.dp))
-                            val sub = activeMix?.let { "${it.mode} from ${it.fromTitle.lowercase()}" } ?: n.song.artist.lowercase()
+                            val sub = activeMix?.let {
+                                val tag = if (it.mode == Automix.AUTOMIX) "${it.mode} · ${it.style}" else it.mode
+                                "$tag from ${it.fromTitle.lowercase()}"
+                            } ?: n.song.artist.lowercase()
                             BasicText(sub, style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
@@ -1862,6 +1961,7 @@ private fun MoreMenu(
 ) {
     val radio by Sound.radio.collectAsState()
     val mixMode by Automix.mode.collectAsState()
+    val mixStyle by Automix.style.collectAsState()
     val sleepAt by Sleep.at.collectAsState()
     val queue by Sound.songs.collectAsState()
     val keptSet by Offline.kept.collectAsState()
@@ -1882,9 +1982,10 @@ private fun MoreMenu(
             },
             "stop" to { Sound.stop(); Pages.nowOpen = false },
         ),
-        listOf(
+        listOfNotNull(
             "similar: ${if (radio) "on" else "off"}" to { Sound.radio(!radio) },
             "transition: ${if (mixMode == Automix.OFF) "no fades" else mixMode}" to { Automix.cycleMode() },
+            ("mix style: $mixStyle" to { Automix.cycleStyle() }).takeIf { mixMode == Automix.AUTOMIX },
         ),
         listOf(
             "mini player" to onOpenNow,

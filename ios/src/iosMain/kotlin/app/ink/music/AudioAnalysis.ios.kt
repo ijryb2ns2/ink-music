@@ -2,8 +2,6 @@
 
 package app.ink.music
 
-import kotlinx.cinterop.CPointer
-import kotlinx.cinterop.FloatVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.usePinned
@@ -34,10 +32,12 @@ import platform.CoreMedia.CMSampleBufferGetDataBuffer
 import platform.CoreMedia.CMTimeGetSeconds
 import platform.CoreMedia.CMTimeMakeWithSeconds
 import platform.CoreMedia.CMTimeRangeMake
+import platform.Foundation.NSData
 import platform.Foundation.NSFileManager
 import platform.Foundation.NSHTTPURLResponse
 import platform.Foundation.NSURL
 import platform.Foundation.NSURLSession
+import platform.Foundation.dataWithBytes
 import platform.Foundation.downloadTaskWithURL
 import kotlin.coroutines.resume
 import kotlin.math.log10
@@ -69,7 +69,7 @@ object AudioFilterBridge {
 /** Swift-backed neural Beat This! + vDSP onset phase-locked beat & downbeat detector. */
 interface AudioBeatDriver {
     fun isReady(): Boolean
-    fun analyze(samplesPtr: CPointer<FloatVar>?, count: Int, sampleRate: Int, startMs: Long): String?
+    fun analyze(pcmData: NSData, sampleRate: Int, startMs: Long): String?
 }
 
 object AudioBeatBridge {
@@ -246,9 +246,10 @@ object AudioAnalysis {
             val sliceStart = (pcm.size - maxNeural).coerceAtLeast(0)
             val sliceStartMs = startMs + sliceStart.toLong() * 1000L / RATE
             val neuralPcm = if (sliceStart == 0) pcm else pcm.copyOfRange(sliceStart, pcm.size)
-            val raw = neuralPcm.usePinned { pinned ->
-                driver.analyze(pinned.addressOf(0), neuralPcm.size, RATE, sliceStartMs)
+            val pcmData = neuralPcm.usePinned { pinned ->
+                NSData.dataWithBytes(pinned.addressOf(0), (neuralPcm.size * 4).convert())
             }
+            val raw = driver.analyze(pcmData, RATE, sliceStartMs)
             if (raw != null) {
                 val parts = raw.split(',').mapNotNull { it.toDoubleOrNull() }
                 if (parts.size >= 4) {

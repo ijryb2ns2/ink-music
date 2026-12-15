@@ -45,11 +45,16 @@ final class SwiftBeatTracker: NSObject, AudioBeatDriver {
         modelURL() != nil
     }
 
-    func analyze(samplesPtr: UnsafeMutablePointer<Float>?, count: Int32, sampleRate: Int32, startMs: Int64) -> String? {
-        guard let ptr = samplesPtr, count > Int32(SwiftBeatTracker.sampleRate), sampleRate > 0 else { return nil }
-        let n = Int(count)
+    func analyze(pcmData: Data, sampleRate: Int32, startMs: Int64) -> String? {
+        let count = pcmData.count / MemoryLayout<Float>.stride
+        guard count > Int(Self.sampleRate), sampleRate > 0 else { return nil }
         let inputSr = Double(sampleRate)
-        let copied = Array(UnsafeBufferPointer(start: ptr, count: n))
+        let copied: [Float] = pcmData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return [] }
+            let buf = UnsafeBufferPointer(start: base.assumingMemoryBound(to: Float.self), count: count)
+            return Array(buf)
+        }
+        guard copied.count == count else { return nil }
         return queue.sync {
             guard ensureWeights() else { return nil }
             let mono22 = resampleTo22k(copied, from: inputSr)

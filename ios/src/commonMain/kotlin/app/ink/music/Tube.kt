@@ -596,14 +596,15 @@ object Tube {
     fun upgradeSongs(songs: List<Song>) {
         if (!SoundPrefs.preferAlbumVersion.value) return
         val todo = guard.run {
-            if (upgrading) return
+            if (upgrading) return@run emptyList()
             val picked = songs.filter { it.kind == "youtube" && !isLiveVersion(it) && !isOfficialSquare(it) && it.id !in albumTried && cachedAlbum(it) == it }
                 .distinctBy { it.id }
                 .take(6)
-            if (picked.isEmpty()) return
+            if (picked.isEmpty()) return@run emptyList()
             upgrading = true
             picked
         }
+        if (todo.isEmpty()) return
         Here.work.launch {
             try {
                 for ((idx, s) in todo.withIndex()) {

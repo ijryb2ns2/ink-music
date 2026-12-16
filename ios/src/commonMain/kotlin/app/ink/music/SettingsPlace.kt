@@ -649,14 +649,16 @@ private fun SoundPart(opened: Long) {
                 Pick(Automix.LENGTHS.map { (if (it == 0) "as they fit" else "$it s") to (mixLength == it) }) { Automix.setLength(Automix.LENGTHS[it]) }
 
                 if (mixMode == Automix.AUTOMIX) {
-                    PickLabel("automix v3 style")
+                    PickLabel("automix v4 style")
                     Pick(Automix.STYLES.map { it to (mixStyle == it) }) { Automix.setStyle(Automix.STYLES[it]) }
                     BasicText(
                         when (mixStyle) {
-                            Automix.STYLE_BLEND -> "4th-order bass-swap crossover across beat-matched phrases"
-                            Automix.STYLE_SWEEP -> "resonant high-pass sweep fade with warm dry tail blend"
+                            Automix.STYLE_BLEND -> "filter expansion & 4th-order bass-swap across beat-matched phrases"
+                            Automix.STYLE_SWEEP -> "resonant high-to-low filter sweep with warm dry tail wash"
+                            Automix.STYLE_REVERB -> "sweeping filter wash into stereo Schroeder reverb tail"
+                            Automix.STYLE_REPEATER -> "beat-synced 1x-2x-4x stutter repeater with resonant sweep"
                             Automix.STYLE_ECHO -> "damped stereo ping-pong echo-out across the outgoing phrase"
-                            else -> "picks blend, high-pass sweep, or stereo echo from beat, key & vocal fit"
+                            else -> "auto-picks blend, sweep, reverb, repeater, or echo from beat, key, energy & vocals"
                         },
                         style = pixel(12.sp, Ink.mid),
                         modifier = Modifier.padding(top = 6.dp),
@@ -677,7 +679,7 @@ private fun SoundPart(opened: Long) {
                 var copied by remember { mutableStateOf(false) }
                 Spacer(Modifier.height(6.dp))
                 Word(if (copied) "copied" else "copy what happened", pixel(13.sp, Ink.mid), touch = 8.dp) {
-                    val text = (listOf("${deviceName()}, ink music ${appVersion()}, $mixMode, v3, style=$mixStyle, len=$mixLength") +
+                    val text = (listOf("${deviceName()}, ink music ${appVersion()}, $mixMode, v4, style=$mixStyle, len=$mixLength") +
                         mixHistory.ifEmpty { listOf("nothing recorded yet") }).joinToString("\n")
                     copyText(text)
                     copied = true

@@ -1575,7 +1575,7 @@ object Tube {
             }
         }
 
-        val seedEnds = if (mood == UpMood.ALL) Automix.endsOf(seed.id) else null
+        val seedEnds = Automix.endsOf(seed.id)
         val seedBpm = seedEnds?.head?.takeIf { it.sure >= Beat.SURE }?.bpm
             ?: seedEnds?.tail?.takeIf { it.sure >= Beat.SURE }?.bpm
 
@@ -1648,6 +1648,12 @@ object Tube {
                         if (ta.any { it in similarArtistTokens }) score += 55
                         if (ta.any { it in relatedArtists }) score += 45
                         score += vibe
+                    }
+                    if (seedEnds != null) {
+                        val candEnds = Automix.endsOf(s.id)
+                        if (candEnds != null) {
+                            score += (Automix.sequenceScore(seed, seedEnds, s, candEnds) * 28).toInt().coerceIn(-30, 50)
+                        }
                     }
                     if (t.isUgc) score -= 350
                     else if (t.isVideo && t.albumId == null && t.videoId !in moodChipIds) score -= 240

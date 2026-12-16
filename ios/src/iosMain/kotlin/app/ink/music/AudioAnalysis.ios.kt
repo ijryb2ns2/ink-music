@@ -44,7 +44,7 @@ import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.sqrt
 
-/** Swift-backed real-time crossover, vocal-pocket EQ, Echo-Out, and Signalsmith pitch-shift driver. */
+/** Swift-backed real-time crossover, vocal-pocket EQ, Echo-Out, Reverb/Repeater FX, and Signalsmith pitch-shift driver. */
 interface AudioCrossoverDriver {
     fun attach(item: AVPlayerItem, slot: Int)
     fun setCutoffs(slot: Int, highPassHz: Float, lowPassHz: Float)
@@ -57,6 +57,13 @@ interface AudioCrossoverDriver {
         echoFeedback: Float,
         pitchSemitones: Float,
         pitchEngaged: Boolean,
+    )
+    fun setRemixFx(
+        slot: Int,
+        reverbWet: Float,
+        reverbDecay: Float,
+        repeaterMix: Float,
+        repeaterSliceMs: Float,
     )
     fun pitchLatencyMs(slot: Int): Double
     fun isItemReady(item: AVPlayerItem, requireBuffered: Boolean): Boolean
@@ -87,7 +94,7 @@ object AudioAnalysis {
     private val EXTS = listOf("m4a", "mp3", "flac", "ogg", "wav")
 
     private val guard = Guard()
-    private val downloadGate = Semaphore(1)
+    private val downloadGate = Semaphore(2)
     private val analysisGate = Semaphore(1)
     private val endsMap = HashMap<String, Automix.Ends>()
     private val inFlight = HashSet<String>()
@@ -330,6 +337,12 @@ object AudioAnalysis {
         val headKey = headPcm?.let { Key.find(it, RATE) }
         val (tailVocalMask, tailBass) = Beat.vocalBassProfile(endPcm, RATE)
         val (headVocalMask, headBass) = headPcm?.let { Beat.vocalBassProfile(it, RATE) } ?: (FloatArray(0) to FloatArray(0))
+        val tailPhrases = tailBeats?.bars?.takeIf { it.size >= 8 }?.let { Beat.phraseBounds(endPcm, RATE, start, it) } ?: LongArray(0)
+        val headPhrases = if (headPcm != null && headBeats != null && headBeats.bars.size >= 8) {
+            Beat.phraseBounds(headPcm, RATE, 0L, headBeats.bars)
+        } else LongArray(0)
+        val tailDb = Beat.lufsDb(endPcm)
+        val headDb = headPcm?.let { Beat.lufsDb(it) } ?: tailDb
 
         return Automix.Ends(
             lastSound = lastSound,
@@ -352,6 +365,10 @@ object AudioAnalysis {
             tailVocalMask = tailVocalMask,
             headBass = headBass,
             tailBass = tailBass,
+            tailPhrases = tailPhrases,
+            headPhrases = headPhrases,
+            tailDb = tailDb,
+            headDb = headDb,
         )
     }
 

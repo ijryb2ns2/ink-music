@@ -327,6 +327,109 @@ object Beat {
         val normBass = FloatArray(count) { i -> (rawBass[i] / maxBass).coerceIn(0f, 1f) }
         return rawVocal to normBass
     }
+    /**
+     * Foote-style bar-level structural novelty (inspired by James-H42 TrackAnalysis): finds real phrase/section
+     * transition timestamps (in ms) across [bars] using multi-band cosine self-similarity + loudness contrast.
+     */
+    fun phraseBounds(mono: FloatArray, rate: Int, startMs: Long, bars: List<Bar>): LongArray {
+        if (bars.size < 8 || mono.size < rate * 4 || rate <= 0) return LongArray(0)
+        val nBands = 8
+        val win = 1024
+        val re = FloatArray(win)
+        val im = FloatArray(win)
+        val hann = FloatArray(win) { (0.5 - 0.5 * cos(2.0 * PI * it / (win - 1))).toFloat() }
+        val edges = IntArray(nBands + 1) { b ->
+            (80.0 * (6000.0 / 80.0).pow(b.toDouble() / nBands) * win / rate).toInt().coerceIn(1, win / 2)
+        }
+
+        // Build normalized 9-D feature vector (8 spectral log-energies + bar RMS) per bar
+        val feats = Array(bars.size) { DoubleArray(nBands + 1) }
+        for (idx in bars.indices) {
+            val bStartMs = bars[idx].at
+            val bEndMs = bars.getOrNull(idx + 1)?.at ?: (bStartMs + (bars[idx].at - bars[max(0, idx - 1)].at).coerceAtLeast(1500.0))
+            val s0 = (((bStartMs - startMs) * rate) / 1000.0).toInt().coerceIn(0, mono.size)
+            val s1 = (((bEndMs - startMs) * rate) / 1000.0).toInt().coerceIn(s0, mono.size)
+            if (s1 - s0 >= win) {
+                val step = max(win / 2, (s1 - s0) / 4)
+                var frames = 0
+                var pos = s0
+                while (pos + win <= s1) {
+                    for (i in 0 until win) {
+                        re[i] = mono[pos + i] * hann[i]
+                        im[i] = 0f
+                    }
+                    fft(re, im)
+                    for (band in 0 until nBands) {
+                        var e = 0.0
+                        for (j in edges[band] until max(edges[band] + 1, edges[band + 1])) {
+                            e += re[j] * re[j] + im[j] * im[j]
+                        }
+                        feats[idx][band] += ln(e + 1e-6)
+                    }
+                    frames++
+                    pos += step
+                }
+                if (frames > 0) for (band in 0 until nBands) feats[idx][band] /= frames
+            }
+            feats[idx][nBands] = bars[idx].loud.toDouble() * 3.0
+            var norm = 0.0
+            for (d in feats[idx]) norm += d * d
+            val inv = if (norm > 1e-12) 1.0 / sqrt(norm) else 0.0
+            for (k in feats[idx].indices) feats[idx][k] *= inv
+        }
+
+        val half = 2 // 2-bar vs 2-bar checkerboard kernel (4-bar phrase sensitivity)
+        val nov = DoubleArray(bars.size)
+        for (c in half until bars.size - half) {
+            var crossSim = 0.0
+            var selfSim = 0.0
+            for (i in c - half until c) {
+                for (j in c until c + half) {
+                    var dot = 0.0
+                    for (k in feats[i].indices) dot += feats[i][k] * feats[j][k]
+                    crossSim += dot
+                }
+            }
+            for (i in c - half until c) {
+                for (j in i + 1 until c) {
+                    var dot = 0.0
+                    for (k in feats[i].indices) dot += feats[i][k] * feats[j][k]
+                    selfSim += dot
+                }
+            }
+            for (i in c until c + half) {
+                for (j in i + 1 until c + half) {
+                    var dot = 0.0
+                    for (k in feats[i].indices) dot += feats[i][k] * feats[j][k]
+                    selfSim += dot
+                }
+            }
+            val loudJump = kotlin.math.abs(bars[c].loud - bars[c - 1].loud).toDouble() * 0.45
+            nov[c] = max(0.0, (selfSim / max(1, half * (half - 1)) - crossSim / (half * half)) + loudJump)
+        }
+        val mean = nov.average()
+        val maxNov = nov.maxOrNull() ?: 0.0
+        val thresh = max(mean * 1.35, maxNov * 0.35)
+        val out = ArrayList<Long>()
+        var lastBar = -4
+        for (c in half until bars.size - half) {
+            if (nov[c] >= thresh && nov[c] >= nov[c - 1] && nov[c] >= nov[c + 1] && c - lastBar >= 2) {
+                out += bars[c].at.toLong()
+                lastBar = c
+            }
+        }
+        return out.toLongArray()
+    }
+
+    /** Approximate perceptual RMS loudness in dB for DJ sequencer level matching. */
+    fun lufsDb(mono: FloatArray): Double {
+        if (mono.isEmpty()) return -60.0
+        var sum = 0.0
+        for (x in mono) sum += x.toDouble() * x
+        val rms = sqrt(sum / mono.size).coerceAtLeast(1e-6)
+        return (20.0 * kotlin.math.log10(rms)).coerceIn(-60.0, 0.0)
+    }
+
     private fun at(x: FloatArray, t: Double): Double {
         val i = floor(t).toInt()
         if (i < 0 || i + 1 >= x.size) return 0.0

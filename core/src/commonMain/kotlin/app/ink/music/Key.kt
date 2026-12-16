@@ -78,20 +78,24 @@ object Key {
     fun clash(a: Found?, b: Found?) = a != null && b != null && a.sure >= SURE && b.sure >= SURE && distance(a, b) >= 2
 
     /**
-     * When [a] and [b] clash harmonically (`distance >= 2`), returns `-1` or `+1` if shifting the incoming track
-     * [b] by that single semitone brings it into a Camelot harmonic match (`distance <= 1`, preferring `0`).
+     * When [a] and [b] clash harmonically (`distance >= 2`), returns `-2..+2` (preferring `±1` over `±2`) if
+     * shifting the incoming track [b] by that many semitones brings it into a Camelot harmonic match (`distance <= 1`).
      */
     fun semitoneShift(a: Found?, b: Found?): Int {
         if (a == null || b == null || a.sure < SURE || b.sure < SURE) return 0
         if (distance(a, b) <= 1) return 0
         var bestShift = 0
         var bestDist = Int.MAX_VALUE
-        for (shift in intArrayOf(-1, 1)) {
+        for (shift in intArrayOf(-1, 1, -2, 2)) {
             val shiftedPc = floorMod(b.pc + shift, 12)
             val d = distance(a.pc, a.minor, shiftedPc, b.minor)
-            if (d <= 1 && d < bestDist) {
-                bestDist = d
-                bestShift = shift
+            if (d <= 1) {
+                if (kotlin.math.abs(shift) < kotlin.math.abs(bestShift.takeIf { it != 0 } ?: 9) ||
+                    (kotlin.math.abs(shift) == kotlin.math.abs(bestShift) && d < bestDist)
+                ) {
+                    bestDist = d
+                    bestShift = shift
+                }
             }
         }
         return bestShift

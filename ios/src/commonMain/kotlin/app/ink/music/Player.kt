@@ -1126,6 +1126,7 @@ private fun Scrubber(
     }
     val point by Automix.point.collectAsState()
     val mixMode by Automix.mode.collectAsState()
+    val mixStage by Automix.stage.collectAsState()
     val showBeatMonitor by Automix.beatMonitor.collectAsState()
     val activeMix = mixing?.takeIf { it.intoId == n.song.id }
     val activeThrough = if (activeMix != null) mixThrough else null
@@ -1174,9 +1175,14 @@ private fun Scrubber(
             } else {
                 BasicText(clock(shown), style = pixel(SMALL, times), modifier = Modifier.align(Alignment.CenterStart))
                 if (showMiddle) {
-                    val middle = if (activePoint != null && activePoint.cutMs - shown in 0L..30_000L) {
+                    val middle = if (activePoint != null && activePoint.cutMs - shown in 0L..35_000L) {
+                        val secs = ((activePoint.cutMs - shown).coerceAtLeast(0L) / 1000L + 1L)
                         val tag = if (mixMode == Automix.AUTOMIX) activePoint.style else mixMode
-                        "$tag in ${((activePoint.cutMs - shown) / 1000L + 1L)}s"
+                        when (mixStage) {
+                            Automix.Stage.ANALYZING -> "analyzing · $tag"
+                            Automix.Stage.ARMED -> "$tag · armed ${secs}s"
+                            else -> "$tag in ${secs}s"
+                        }
                     } else quality(n.song)
                     BasicText(middle, style = pixel(SMALL, SAID), modifier = Modifier.align(Alignment.Center))
                 }
@@ -1185,9 +1191,10 @@ private fun Scrubber(
         }
         val held = scrub.at != null
         val thick by animateDpAsState(if (held) maxOf(line, 3.dp) else line, tween(if (held) Motion.ENTER else Motion.EXIT, easing = Motion.expo), label = "line")
-        val targetCutFrac = activePoint?.let { (it.cutMs.toFloat() / n.duration).coerceIn(0.02f, 0.99f) } ?: 0.98f
+        val targetCutFrac = activePoint?.let { (it.cutMs.toFloat() / n.duration).coerceIn(0.02f, 0.99f) } ?: 0.5f
         val animatedCutFrac by animateFloatAsState(targetCutFrac, tween(280, easing = Motion.expo), label = "cutFrac")
         val targetFadeEndFrac = activePoint?.let { ((it.cutMs + it.fadeMs).toFloat() / n.duration).coerceIn(targetCutFrac, 1f) } ?: 1f
+        val animatedFadeEndFrac by animateFloatAsState(targetFadeEndFrac, tween(280, easing = Motion.expo), label = "fadeEndFrac")
         Canvas(Modifier.fillMaxWidth().height(thick + 8.dp)) {
             val linePx = thick.toPx()
             val y = size.height - linePx
@@ -1206,6 +1213,10 @@ private fun Scrubber(
                         drawRect(Ink.ink.copy(alpha = lit), Offset(tx - 1.dp.toPx() / 2, y - 4.dp.toPx()), Size(1.dp.toPx(), 4.dp.toPx() + linePx))
                         t += activeMix.beatPeriod
                     }
+                } else {
+                    // Handover midpoint stage tick for un-beatmatched transitions (reverb wash / echo / crossfade)
+                    val midX = w * 0.5f
+                    drawRect(Ink.ink.copy(alpha = 0.45f), Offset(midX - 0.75.dp.toPx(), y - 4.dp.toPx()), Size(1.5.dp.toPx(), 4.dp.toPx() + linePx))
                 }
                 val kw = 6.dp.toPx()
                 val kh = 6.dp.toPx() + linePx
@@ -1213,23 +1224,41 @@ private fun Scrubber(
             } else if (activePoint != null) {
                 val cutFrac = animatedCutFrac.coerceIn(0.02f, 0.99f)
                 val cut = w * cutFrac
-                val fadeEnd = w * targetFadeEndFrac.coerceIn(cutFrac, 1f)
+                val fadeEnd = w * animatedFadeEndFrac.coerceIn(cutFrac, 1f)
                 drawRect(Ink.line, Offset(0f, y), Size(cut, linePx))
                 drawRect(accent, Offset(0f, y), Size(w * frac.coerceAtMost(cutFrac), linePx))
                 // active AutoMix overlap window: dotted fade tail from cut -> cut + fadeMs
                 val dot = 2.dp.toPx()
                 var dx = cut + dot * 2
                 while (dx < fadeEnd) {
-                    drawRect(Ink.dim, Offset(dx, y), Size(dot, linePx))
+                    drawRect(
+                        if (mixStage == Automix.Stage.ARMED) lerp(Ink.dim, accent, 0.45f) else Ink.dim,
+                        Offset(dx, y),
+                        Size(dot, linePx),
+                    )
                     dx += dot * 3
                 }
                 if (fadeEnd < w) {
                     drawRect(Ink.line.copy(alpha = 0.35f), Offset(fadeEnd, y), Size(w - fadeEnd, linePx))
                 }
-                // dynamic vertical cut tick at the actual AutoMix cut position
-                val tickW = 1.5.dp.toPx()
-                val tickH = 5.dp.toPx() + linePx
-                drawRect(lerp(Ink.mid, accent, 0.35f), Offset(cut - tickW / 2, y - 5.dp.toPx()), Size(tickW, tickH))
+                // Stage-aware vertical ticks: cut-in marker at phrase boundary + fade-out end marker
+                val tickW = if (mixStage == Automix.Stage.ARMED) 2.dp.toPx() else 1.5.dp.toPx()
+                val tickDrop = when (mixStage) {
+                    Automix.Stage.ANALYZING -> 3.5.dp.toPx()
+                    Automix.Stage.ARMED -> 6.dp.toPx()
+                    else -> 5.dp.toPx()
+                }
+                val tickColor = when (mixStage) {
+                    Automix.Stage.ANALYZING -> Ink.mid.copy(alpha = 0.5f)
+                    Automix.Stage.ARMED -> accent
+                    else -> lerp(Ink.mid, accent, 0.45f)
+                }
+                drawRect(tickColor, Offset(cut - tickW / 2, y - tickDrop), Size(tickW, tickDrop + linePx))
+                if (fadeEnd - cut > 6.dp.toPx()) {
+                    val endTickDrop = 3.dp.toPx()
+                    val endColor = if (mixStage == Automix.Stage.ARMED) lerp(Ink.dim, accent, 0.35f) else Ink.dim
+                    drawRect(endColor, Offset(fadeEnd - 0.5.dp.toPx(), y - endTickDrop), Size(1.dp.toPx(), endTickDrop + linePx))
+                }
                 // square playhead knob
                 val ks = (if (held) 8.dp else 6.dp).toPx()
                 drawRect(accent, Offset((w * frac - ks / 2).coerceIn(0f, (w - ks).coerceAtLeast(0f)), y + linePx / 2 - ks / 2), Size(ks, ks))
@@ -1467,12 +1496,13 @@ private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing?
     val style = activeMix?.style ?: Automix.STYLE_BLEND
     val inAlpha = when {
         smooth == null -> 1f
-        style == Automix.STYLE_ECHO -> (smooth * 1.15f).coerceIn(0f, 1f)
+        style == Automix.STYLE_ECHO || style == Automix.STYLE_REVERB -> (smooth * 1.15f).coerceIn(0f, 1f)
         else -> smooth
     }
     val inScale = when {
         smooth == null -> 1f
         style == Automix.STYLE_SWEEP -> 0.96f + 0.04f * smooth
+        style == Automix.STYLE_REPEATER -> 0.92f + 0.08f * smooth
         else -> 0.94f + 0.06f * smooth
     }
     val inShiftX = when {
@@ -1484,11 +1514,13 @@ private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing?
     Box(modifier.size(side)) {
         if (smooth != null && activeMix != null) {
             val outAlpha = when (style) {
-                Automix.STYLE_ECHO -> (1f - smooth * 0.88f).coerceIn(0f, 1f)
+                Automix.STYLE_ECHO, Automix.STYLE_REVERB -> (1f - smooth * 0.86f).coerceIn(0f, 1f)
+                Automix.STYLE_REPEATER -> if (smooth < 0.45f) 1f else (1f - (smooth - 0.45f) / 0.55f).coerceIn(0f, 1f)
                 else -> (1f - smooth * smooth).coerceIn(0f, 1f)
             }
             val outScale = when (style) {
-                Automix.STYLE_ECHO -> 1f - 0.07f * smooth
+                Automix.STYLE_ECHO, Automix.STYLE_REVERB -> 1f - 0.08f * smooth
+                Automix.STYLE_REPEATER -> 1f + 0.03f * kotlin.math.sin(smooth * kotlin.math.PI.toFloat() * 4f)
                 else -> 1f - 0.05f * smooth
             }
             val outShiftX = when (style) {

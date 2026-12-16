@@ -241,6 +241,178 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         }
     }
 
+    /// Zero-allocation Schroeder-Moorer stereo reverb (4 damped combs + 2 allpass diffusers per channel).
+    private final class StereoReverbState {
+        private static let combBase = [1116, 1188, 1277, 1356]
+        private static let apBase = [225, 556]
+        private static let stereoSpread = 23
+        private static let maxCombCap = 4096
+        private static let maxApCap = 2048
+
+        private var combBuf = (0..<2).map { _ in (0..<4).map { _ in [Float](repeating: 0, count: maxCombCap) } }
+        private var combIdx = (0..<2).map { _ in [Int](repeating: 0, count: 4) }
+        private var combLen = (0..<2).map { _ in [Int](repeating: 1200, count: 4) }
+        private var combFilter = (0..<2).map { _ in [Float](repeating: 0, count: 4) }
+
+        private var apBuf = (0..<2).map { _ in (0..<2).map { _ in [Float](repeating: 0, count: maxApCap) } }
+        private var apIdx = (0..<2).map { _ in [Int](repeating: 0, count: 2) }
+        private var apLen = (0..<2).map { _ in [Int](repeating: 300, count: 2) }
+
+        private var configuredSr: Double = 0
+        var active = false
+
+        func reset() {
+            for c in 0..<2 {
+                for k in 0..<4 {
+                    for i in 0..<Self.maxCombCap { combBuf[c][k][i] = 0 }
+                    combIdx[c][k] = 0
+                    combFilter[c][k] = 0
+                }
+                for k in 0..<2 {
+                    for i in 0..<Self.maxApCap { apBuf[c][k][i] = 0 }
+                    apIdx[c][k] = 0
+                }
+            }
+            active = false
+        }
+
+        func configure(sampleRate: Double) {
+            guard sampleRate > 0 && abs(sampleRate - configuredSr) > 1.0 else { return }
+            configuredSr = sampleRate
+            let ratio = sampleRate / 44100.0
+            for c in 0..<2 {
+                let spread = c == 1 ? Self.stereoSpread : 0
+                for k in 0..<4 {
+                    combLen[c][k] = max(64, min(Self.maxCombCap - 1, Int((Double(Self.combBase[k] + spread) * ratio).rounded())))
+                    combIdx[c][k] = 0
+                }
+                for k in 0..<2 {
+                    apLen[c][k] = max(32, min(Self.maxApCap - 1, Int((Double(Self.apBase[k] + spread) * ratio).rounded())))
+                    apIdx[c][k] = 0
+                }
+            }
+        }
+
+        @inline(__always)
+        func processSample(_ dry: Float, ch: Int, wet: Float, decay: Float) -> Float {
+            guard ch >= 0 && ch < 2 else { return dry.isFinite ? dry : 0 }
+            let safeDry = dry.isFinite ? dry : 0
+            let input = safeDry * 0.18
+            let fb = max(0.25, min(0.92, decay))
+            let damp: Float = 0.28
+            let dampInv: Float = 1.0 - damp
+            var sum: Float = 0
+
+            for k in 0..<4 {
+                let len = combLen[ch][k]
+                let idx = combIdx[ch][k]
+                let bufOut = combBuf[ch][k][idx]
+                let lp = bufOut * dampInv + combFilter[ch][k] * damp
+                combFilter[ch][k] = abs(lp) < 1e-18 ? 0 : lp
+                let nextVal = input + combFilter[ch][k] * fb
+                combBuf[ch][k][idx] = nextVal.isFinite ? max(-2.0, min(2.0, nextVal)) : 0
+                combIdx[ch][k] = (idx + 1) >= len ? 0 : idx + 1
+                sum += bufOut
+            }
+
+            var out = sum
+            for k in 0..<2 {
+                let len = apLen[ch][k]
+                let idx = apIdx[ch][k]
+                let bufOut = apBuf[ch][k][idx]
+                let y = -out + bufOut
+                let nextVal = out + bufOut * 0.5
+                apBuf[ch][k][idx] = nextVal.isFinite ? max(-2.0, min(2.0, nextVal)) : 0
+                apIdx[ch][k] = (idx + 1) >= len ? 0 : idx + 1
+                out = y
+            }
+
+            let w = wet.clamped01
+            let mixed = safeDry + out * w * 0.65
+            return mixed.isFinite ? mixed : safeDry
+        }
+    }
+
+    /// Zero-allocation beat-synced stutter repeater (captures one clean live slice on engagement & loops click-free).
+    private final class BeatRepeaterState {
+        static let maxCap = 65536
+        private var ring = (0..<2).map { _ in [Float](repeating: 0, count: maxCap) }
+        private var loopLen: Int = 11025
+        private var capturePos: Int = 0
+        private var captured: Bool = false
+        private var loopPos: Int = 0
+        private var engaged: Bool = false
+
+        func reset() {
+            loopLen = 11025
+            capturePos = 0
+            captured = false
+            loopPos = 0
+            engaged = false
+        }
+
+        @inline(__always)
+        func processSample(_ dry: Float, ch: Int, mix: Float, sliceSamples: Int) -> Float {
+            guard ch >= 0 && ch < 2 else { return dry.isFinite ? dry : 0 }
+            let safeDry = dry.isFinite ? dry : 0
+            let clampedSlice = max(256, min(Self.maxCap - 128, sliceSamples))
+            if mix <= 0.002 {
+                if ch == 0 {
+                    engaged = false
+                    captured = false
+                    capturePos = 0
+                    loopPos = 0
+                }
+                return safeDry
+            }
+            if ch == 0 && !engaged {
+                engaged = true
+                captured = false
+                capturePos = 0
+                loopPos = 0
+                loopLen = clampedSlice
+            }
+            if !captured {
+                let idx = min(Self.maxCap - 1, capturePos)
+                ring[ch][idx] = safeDry
+                return safeDry
+            }
+            if ch == 0 && clampedSlice < loopLen && loopPos >= clampedSlice {
+                loopLen = clampedSlice
+                loopPos = loopPos % loopLen
+            } else if ch == 0 && clampedSlice != loopLen && loopPos == 0 {
+                loopLen = clampedSlice
+            }
+
+            let idx = min(Self.maxCap - 1, loopPos)
+            var looped = ring[ch][idx]
+            // 64-sample linear seam crossfade at loop wraparound for click-free repeats
+            if loopPos < 64 && loopLen > 64 {
+                let tailIdx = loopLen - 64 + loopPos
+                let a = Float(loopPos) / 64.0
+                looped = ring[ch][tailIdx] * (1.0 - a) + looped * a
+            }
+            let m = mix.clamped01
+            let out = safeDry * (1.0 - m) + looped * m
+            return out.isFinite ? out : safeDry
+        }
+
+        @inline(__always)
+        func advanceSample(engagedNow: Bool) {
+            guard engagedNow && engaged else { return }
+            if !captured {
+                capturePos += 1
+                if capturePos >= loopLen {
+                    captured = true
+                    loopPos = 0
+                }
+            } else {
+                loopPos += 1
+                if loopPos >= loopLen { loopPos = 0 }
+            }
+        }
+    }
+
     /// Immortal per-deck parameter target holder (2 instances, slots 0 and 1).
     private final class SlotControls {
         var lock = os_unfair_lock()
@@ -252,6 +424,10 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var targetEchoWet: Float = 0
         var targetEchoDelayMs: Float = 375
         var targetEchoFeedback: Float = 0
+        var targetReverbWet: Float = 0
+        var targetReverbDecay: Float = 0.72
+        var targetRepeaterMix: Float = 0
+        var targetRepeaterSliceMs: Float = 375
         var targetPitchSemitones: Float = 0
         var targetPitchEngaged: Bool = false
         var measuredSampleRate: Double = 44100
@@ -277,6 +453,10 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var lastEchoWet: Float = 0
         var lastEchoDelayMs: Float = 375
         var lastEchoFeedback: Float = 0
+        var lastReverbWet: Float = 0
+        var lastReverbDecay: Float = 0.72
+        var lastRepeaterMix: Float = 0
+        var lastRepeaterSliceMs: Float = 375
         var lastPitchSemitones: Float = 0
         var lastPitchEngaged: Bool = false
         var wasPitchEngaged: Bool = false
@@ -292,6 +472,8 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         let lp = TptFilter4State()
         let vocalBell = PeakingBiquadState()
         let echo = StereoEchoState()
+        let reverb = StereoReverbState()
+        let repeater = BeatRepeaterState()
 
         init(controls: SlotControls, generation: UInt64) {
             self.controls = controls
@@ -355,6 +537,23 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         }
     }
 
+    func setRemixFx(
+        slot: Int32,
+        reverbWet: Float,
+        reverbDecay: Float,
+        repeaterMix: Float,
+        repeaterSliceMs: Float
+    ) {
+        let idx = slot == 0 ? 0 : 1
+        let c = slots[idx]
+        os_unfair_lock_lock(&c.lock)
+        c.targetReverbWet = reverbWet
+        c.targetReverbDecay = reverbDecay
+        c.targetRepeaterMix = repeaterMix
+        c.targetRepeaterSliceMs = repeaterSliceMs
+        os_unfair_lock_unlock(&c.lock)
+    }
+
     func pitchLatencyMs(slot: Int32) -> Double {
         let idx = slot == 0 ? 0 : 1
         let c = slots[idx]
@@ -384,6 +583,10 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         controls.targetEchoWet = 0
         controls.targetEchoDelayMs = 375
         controls.targetEchoFeedback = 0
+        controls.targetReverbWet = 0
+        controls.targetReverbDecay = 0.72
+        controls.targetRepeaterMix = 0
+        controls.targetRepeaterSliceMs = 375
         controls.targetPitchSemitones = 0
         controls.targetPitchEngaged = false
         os_unfair_lock_unlock(&controls.lock)
@@ -473,12 +676,19 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         proc.vocalBell.reset()
         proc.echo.reset()
         proc.echo.configure(sampleRate: sr)
+        proc.reverb.reset()
+        proc.reverb.configure(sampleRate: sr)
+        proc.repeater.reset()
         proc.appliedHpHz = -1
         proc.appliedLpHz = -1
         proc.appliedVocalCutDb = -999
         proc.lastHpHz = 10
         proc.lastLpHz = 20000
         proc.lastVocalCutDb = 0
+        proc.lastReverbWet = 0
+        proc.lastReverbDecay = 0.72
+        proc.lastRepeaterMix = 0
+        proc.lastRepeaterSliceMs = 375
         proc.wasPitchEngaged = false
         var wantPitch = false
         var existingNode: SignalsmithPitchNode?
@@ -519,6 +729,8 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         proc.lp.reset()
         proc.vocalBell.reset()
         proc.echo.reset()
+        proc.reverb.reset()
+        proc.repeater.reset()
         proc.pitchNode?.reset()
         proc.wasPitchEngaged = false
     }
@@ -552,6 +764,10 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                 proc.lastEchoWet = proc.controls.targetEchoWet
                 proc.lastEchoDelayMs = proc.controls.targetEchoDelayMs
                 proc.lastEchoFeedback = proc.controls.targetEchoFeedback
+                proc.lastReverbWet = proc.controls.targetReverbWet
+                proc.lastReverbDecay = proc.controls.targetReverbDecay
+                proc.lastRepeaterMix = proc.controls.targetRepeaterMix
+                proc.lastRepeaterSliceMs = proc.controls.targetRepeaterSliceMs
                 proc.lastPitchSemitones = proc.controls.targetPitchSemitones
                 proc.lastPitchEngaged = proc.controls.targetPitchEngaged
                 if proc.lastPitchEngaged && proc.pitchNode == nil &&
@@ -572,6 +788,10 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         let echoWet = proc.lastEchoWet
         let echoDelayMs = proc.lastEchoDelayMs
         let echoFeedback = proc.lastEchoFeedback
+        let reverbWet = proc.lastReverbWet
+        let reverbDecay = proc.lastReverbDecay
+        let repeaterMix = proc.lastRepeaterMix
+        let repeaterSliceMs = proc.lastRepeaterSliceMs
         let pitchSemitones = proc.lastPitchSemitones
         let pitchEngaged = proc.lastPitchEngaged
 
@@ -645,16 +865,22 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         let doLp = proc.lp.active
         let doVocal = proc.vocalBell.active
         let doEcho = echoWet > 0.002 || dryGain < 0.998 || proc.echo.active
+        let doReverb = reverbWet > 0.002
+        let doRepeater = repeaterMix > 0.002
         if !doEcho && proc.echo.active { proc.echo.reset() }
-        guard doHp || doLp || doVocal || doEcho else { return }
+        if !doReverb && proc.reverb.active { proc.reverb.reset() }
+        if !doRepeater { proc.repeater.reset() }
+        if doReverb && !proc.reverb.active { proc.reverb.active = true }
+        guard doHp || doLp || doVocal || doEcho || doReverb || doRepeater else { return }
 
+        let sliceSamples = max(256, min(BeatRepeaterState.maxCap - 128, Int(Double(repeaterSliceMs) * proc.sampleRate / 1000.0)))
         if doEcho && !proc.echo.active { proc.echo.active = true }
         let delaySamples = max(64, min(StereoEchoState.maxDelay - 2, Int(Double(echoDelayMs) * proc.sampleRate / 1000.0)))
         let fbClamped = max(0, min(0.72, echoFeedback))
 
         if proc.isNonInterleaved {
             let count = min(buffers.count, 8)
-            if doEcho {
+            if doEcho || doReverb || doRepeater {
                 var n = frames
                 for ch in 0..<count {
                     if buffers[ch].mData != nil {
@@ -666,18 +892,26 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                         guard let raw = buffers[ch].mData else { continue }
                         let ptr = raw.assumingMemoryBound(to: Float.self)
                         var s = ptr[i]
+                        s = proc.repeater.processSample(s, ch: ch, mix: repeaterMix, sliceSamples: sliceSamples)
                         if doHp { s = proc.hp.processSample(s, ch: ch) }
                         if doLp { s = proc.lp.processSample(s, ch: ch) }
                         if doVocal { s = proc.vocalBell.processSample(s, ch: ch) }
-                        s = proc.echo.processSample(s, ch: ch, dryGain: dryGain, wet: echoWet, delaySamples: delaySamples, feedback: fbClamped)
+                        if doEcho {
+                            s = proc.echo.processSample(s, ch: ch, dryGain: dryGain, wet: echoWet, delaySamples: delaySamples, feedback: fbClamped)
+                        }
+                        if doReverb {
+                            s = proc.reverb.processSample(s, ch: ch, wet: reverbWet, decay: reverbDecay)
+                        }
                         ptr[i] = s.isFinite ? s : 0
                     }
-                    proc.echo.advanceSample()
+                    proc.repeater.advanceSample(engagedNow: doRepeater)
+                    if doEcho { proc.echo.advanceSample() }
                 }
             } else {
+                var n = frames
                 for ch in 0..<count {
                     guard let raw = buffers[ch].mData else { continue }
-                    let n = min(frames, Int(buffers[ch].mDataByteSize) / MemoryLayout<Float>.size)
+                    n = min(n, Int(buffers[ch].mDataByteSize) / MemoryLayout<Float>.size)
                     let ptr = raw.assumingMemoryBound(to: Float.self)
                     for i in 0..<n {
                         var s = ptr[i]
@@ -697,14 +931,19 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                 let base = i * chCount
                 for ch in 0..<chCount {
                     var s = ptr[base + ch]
+                    s = proc.repeater.processSample(s, ch: ch, mix: repeaterMix, sliceSamples: sliceSamples)
                     if doHp { s = proc.hp.processSample(s, ch: ch) }
                     if doLp { s = proc.lp.processSample(s, ch: ch) }
                     if doVocal { s = proc.vocalBell.processSample(s, ch: ch) }
                     if doEcho {
                         s = proc.echo.processSample(s, ch: ch, dryGain: dryGain, wet: echoWet, delaySamples: delaySamples, feedback: fbClamped)
                     }
+                    if doReverb {
+                        s = proc.reverb.processSample(s, ch: ch, wet: reverbWet, decay: reverbDecay)
+                    }
                     ptr[base + ch] = s.isFinite ? s : 0
                 }
+                proc.repeater.advanceSample(engagedNow: doRepeater)
                 if doEcho { proc.echo.advanceSample() }
             }
         }

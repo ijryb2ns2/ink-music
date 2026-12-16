@@ -91,6 +91,7 @@ actual object Sound {
     actual val moodStatus: StateFlow<MoodStatus?> = _moodStatus
     private var moodStatusSeq = 0L
     private var queueEpoch = 0L
+    private var lastSequencedKey: String? = null
     private var moodJob: Job? = null
     private var aheadJob: Job? = null
     private var loadJob: Job? = null
@@ -457,6 +458,7 @@ actual object Sound {
         player.replaceCurrentItemWithPlayerItem(null)
         queue = emptyList(); index = 0; ordered = null
         invalidatePlan()
+        Automix.setStage(Automix.Stage.OFF)
         _now.value = null
         animToken = null
         animSongKey = null
@@ -652,6 +654,8 @@ actual object Sound {
         AudioFilterBridge.driver?.setCutoffs(1, 10f, 20000f)
         AudioFilterBridge.driver?.setMixEffects(0, 0f, 1f, 0f, 375f, 0f, 0f, false)
         AudioFilterBridge.driver?.setMixEffects(1, 0f, 1f, 0f, 375f, 0f, 0f, false)
+        AudioFilterBridge.driver?.setRemixFx(0, 0f, 0.72f, 0f, 375f)
+        AudioFilterBridge.driver?.setRemixFx(1, 0f, 0.72f, 0f, 375f)
         Automix.clearFade()
     }
 
@@ -920,6 +924,7 @@ actual object Sound {
         }
         AudioFilterBridge.driver?.setCutoffs(active, 10f, 20000f)
         AudioFilterBridge.driver?.setMixEffects(active, 0f, 1f, 0f, 375f, 0f, 0f, false)
+        AudioFilterBridge.driver?.setRemixFx(active, 0f, 0.72f, 0f, 375f)
         attachEndObserver(active, item, s, url)
         player.volume = if (muted) 0f else 1f
         player.replaceCurrentItemWithPlayerItem(item)
@@ -952,8 +957,17 @@ actual object Sound {
                     if (queue.getOrNull(index)?.id != s.id) return@launch
                     Here.work.launch {
                         if (queue.getOrNull(index)?.id != s.id) return@launch
+                        val ep = queueEpoch
                         AudioAnalysis.prepare(s, streamStr, needBeats) {
-                            scope.launch { invalidatePlan() }
+                            scope.launch {
+                                invalidatePlan()
+                                checkMix()
+                                if (Automix.mode.value == Automix.AUTOMIX && queueEpoch == ep &&
+                                    queue.getOrNull(index)?.id == s.id && lastSequencedKey != "${s.id}|$ep"
+                                ) {
+                                    Here.work.launch { maybeSequenceUpcoming(s, ep) }
+                                }
+                            }
                         }
                     }
                 }
@@ -1092,15 +1106,30 @@ actual object Sound {
                 vn = nextSong?.let { cachedVocals[it.id] },
             )
         }
-        val plan = currentPlan ?: return
+        val plan = currentPlan
+        if (plan == null) {
+            if (fadeJob == null) Automix.setStage(Automix.Stage.OFF)
+            return
+        }
         if (fadeJob != null || player.rate <= 0f || nextIdx < 0 || nextSong == null) return
         if (preloadedId != null && preloadedId != nextSong.id) {
             clearPreloaded()
         }
         if (pos > plan.cutMs + 1_500L) {
             Automix.setPoint(null)
+            Automix.setStage(Automix.Stage.OFF)
             return
         }
+        if (Automix.point.value != plan) {
+            Automix.setPoint(plan)
+        }
+        Automix.setStage(
+            when {
+                preloadedId == nextSong.id -> Automix.Stage.ARMED
+                plan.note.startsWith("pending-pcm") && mode == Automix.AUTOMIX -> Automix.Stage.ANALYZING
+                else -> Automix.Stage.PLANNED
+            },
+        )
         // Early-warm next YouTube stream + AudioAnalysis 35 s ahead so intro/beat/key analysis finishes before cutMs
         if (pos >= (plan.cutMs - 35_000L).coerceAtLeast(0L) && nextSong.kind == "youtube" &&
             Offline.filePath(nextSong) == null && Tube.cachedStream(nextSong.id) == null &&
@@ -1206,6 +1235,8 @@ actual object Sound {
         when (plan.style) {
             Automix.STYLE_BLEND -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 220f, if (plan.matched) 14000f else 20000f)
             Automix.STYLE_SWEEP -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 160f, 20000f)
+            Automix.STYLE_REVERB -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 180f, 1200f)
+            Automix.STYLE_REPEATER -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 180f, 16000f)
             else -> AudioFilterBridge.driver?.setCutoffs(nextSlot, 10f, 20000f)
         }
         AudioFilterBridge.driver?.setMixEffects(
@@ -1218,6 +1249,7 @@ actual object Sound {
             plan.pitchShift.toFloat(),
             plan.pitchShift != 0,
         )
+        AudioFilterBridge.driver?.setRemixFx(nextSlot, 0f, 0.72f, 0f, 375f)
     }
 
     private fun preloadOnSpare(nextSong: Song, plan: Automix.MixPoint, nextUrl: NSURL) {
@@ -1444,17 +1476,59 @@ actual object Sound {
                     val vCut = if (plan.matched || plan.filter) (-5.5 * ((k - 0.16) / 0.55).coerceIn(0.0, 1.0)).toFloat() else 0f
                     when (plan.style) {
                         Automix.STYLE_SWEEP -> {
-                            // Lily-ios SweepHigh: outgoing 4th-order TPT-SVF sweeps 10 -> 3600 Hz cleanly
+                            // Apple Music High-to-Low filter sweep + subtle wash
                             val sweepT = ((k - 0.08) / 0.87).coerceIn(0.0, 1.0)
                             val outHp = (10.0 * (360.0).pow(sweepT)).toFloat()
                             val outLp = (20_000.0 * (5_500.0 / 20_000.0).pow(sweepT)).toFloat()
                             val inHp = (160.0 * (10.0 / 160.0).pow((k / 0.45).coerceIn(0.0, 1.0))).toFloat()
+                            val wash = (0.20 * kotlin.math.sin(kotlin.math.PI * k)).toFloat()
                             AudioFilterBridge.driver?.setCutoffs(outSlot, outHp, outLp)
                             AudioFilterBridge.driver?.setCutoffs(nextSlot, inHp, 20_000f)
                             AudioFilterBridge.driver?.setMixEffects(outSlot, vCut, 1f, 0f, plan.echoPeriodMs.toFloat(), 0f, 0f, false)
+                            AudioFilterBridge.driver?.setRemixFx(outSlot, wash, 0.78f, 0f, 375f)
+                            AudioFilterBridge.driver?.setRemixFx(nextSlot, 0f, 0.72f, 0f, 375f)
+                        }
+                        Automix.STYLE_REVERB -> {
+                            // Apple Music Filter + Reverb Wash (long atmospheric tail + gentle incoming LP/HP open)
+                            val sweepT = ((k - 0.06) / 0.88).coerceIn(0.0, 1.0)
+                            val outHp = (10.0 * (140.0).pow(sweepT)).toFloat()
+                            val outLp = (20_000.0 * (1_800.0 / 20_000.0).pow(sweepT)).toFloat()
+                            val openT = (k / 0.55).coerceIn(0.0, 1.0)
+                            val inHp = (180.0 * (10.0 / 180.0).pow(openT)).toFloat()
+                            val inLp = (1_200.0 * (20_000.0 / 1_200.0).pow(openT)).toFloat()
+                            val dryOut = (1.0 - (k / 0.78).coerceIn(0.0, 1.0) * 0.45).toFloat()
+                            val revWet = (0.72 * kotlin.math.sin(kotlin.math.PI * (k * 0.85 + 0.08))).toFloat()
+                            val inAir = (0.16 * (1.0 - openT)).toFloat()
+                            AudioFilterBridge.driver?.setCutoffs(outSlot, outHp, outLp)
+                            AudioFilterBridge.driver?.setCutoffs(nextSlot, inHp, inLp)
+                            AudioFilterBridge.driver?.setMixEffects(outSlot, vCut, dryOut, 0f, plan.echoPeriodMs.toFloat(), 0f, 0f, false)
+                            AudioFilterBridge.driver?.setRemixFx(outSlot, revWet, 0.86f, 0f, 375f)
+                            AudioFilterBridge.driver?.setRemixFx(nextSlot, inAir, 0.68f, 0f, 375f)
+                        }
+                        Automix.STYLE_REPEATER -> {
+                            // Apple Music Dance Repeater: beat-synced 1x -> 2x -> 4x stutter + resonant HPF + tail reverb
+                            val beatMs = plan.beatPeriod.takeIf { it in 250.0..1200.0 } ?: (plan.echoPeriodMs * 2.0).coerceIn(280.0, 900.0)
+                            val repEngaged = k >= 0.36
+                            val repMix = if (repEngaged) ((k - 0.36) / 0.14).coerceIn(0.0, 1.0).toFloat() else 0f
+                            val sliceMs = when {
+                                k >= 0.82 -> (beatMs * 0.25).toFloat()
+                                k >= 0.64 -> (beatMs * 0.50).toFloat()
+                                else -> beatMs.toFloat()
+                            }
+                            val hpT = ((k - 0.24) / 0.72).coerceIn(0.0, 1.0)
+                            val outHp = (10.0 * (260.0).pow(hpT)).toFloat()
+                            val inT = ((k - 0.42) / 0.48).coerceIn(0.0, 1.0)
+                            val inHp = (180.0 * (10.0 / 180.0).pow(inT)).toFloat()
+                            val inLp = (16_000.0 * (20_000.0 / 16_000.0).pow(inT)).toFloat()
+                            val revWet = if (k >= 0.45) (0.44 * ((k - 0.45) / 0.55).coerceIn(0.0, 1.0)).toFloat() else 0f
+                            AudioFilterBridge.driver?.setCutoffs(outSlot, outHp, 20_000f)
+                            AudioFilterBridge.driver?.setCutoffs(nextSlot, inHp, inLp)
+                            AudioFilterBridge.driver?.setMixEffects(outSlot, vCut, 1f, 0f, plan.echoPeriodMs.toFloat(), 0f, 0f, false)
+                            AudioFilterBridge.driver?.setRemixFx(outSlot, revWet, 0.78f, repMix, sliceMs)
+                            AudioFilterBridge.driver?.setRemixFx(nextSlot, 0f, 0.72f, 0f, 375f)
                         }
                         Automix.STYLE_ECHO -> {
-                            // Lily-ios damped stereo ping-pong echo-out (4 kHz LP / 150 Hz HP feedback damping)
+                            // Damped stereo ping-pong echo-out (4 kHz LP / 150 Hz HP feedback damping)
                             val dry = (1.0 - (k / 0.52).coerceIn(0.0, 1.0)).toFloat()
                             val wet = (0.56 * kotlin.math.sin(kotlin.math.PI * k)).toFloat()
                             val fb = (0.48 + 0.14 * (1.0 - k)).toFloat()
@@ -1463,9 +1537,11 @@ actual object Sound {
                             AudioFilterBridge.driver?.setCutoffs(outSlot, outHp, 20_000f)
                             AudioFilterBridge.driver?.setCutoffs(nextSlot, 10f, 20_000f)
                             AudioFilterBridge.driver?.setMixEffects(outSlot, echoVcut, dry, wet, plan.echoPeriodMs.toFloat(), fb, 0f, false)
+                            AudioFilterBridge.driver?.setRemixFx(outSlot, 0f, 0.72f, 0f, 375f)
+                            AudioFilterBridge.driver?.setRemixFx(nextSlot, 0f, 0.72f, 0f, 375f)
                         }
                         else -> {
-                            // Lily-ios Bass-Swap Blend: 4th-order TPT-SVF crossover trades bass cleanly across k=0.28..0.64
+                            // Filter Expansion + Bass-Swap Blend: 4th-order TPT-SVF crossover trades bass cleanly across k=0.28..0.64
                             val swap = ((k - 0.28) / 0.36).coerceIn(0.0, 1.0)
                             val outHp = (10.0 * (24.0).pow(swap)).toFloat()
                             val inHp = (220.0 * (10.0 / 220.0).pow(swap)).toFloat()
@@ -1476,9 +1552,12 @@ actual object Sound {
                                 val hi = ((k - 0.48) / 0.52).coerceIn(0.0, 1.0)
                                 (20_000.0 * (1_800.0 / 20_000.0).pow(hi)).toFloat()
                             } else 20_000f
+                            val air = (0.12 * kotlin.math.sin(kotlin.math.PI * k)).toFloat()
                             AudioFilterBridge.driver?.setCutoffs(outSlot, outHp, outLp)
                             AudioFilterBridge.driver?.setCutoffs(nextSlot, inHp, inLp)
                             AudioFilterBridge.driver?.setMixEffects(outSlot, vCut, 1f, 0f, plan.echoPeriodMs.toFloat(), 0f, 0f, false)
+                            AudioFilterBridge.driver?.setRemixFx(outSlot, air, 0.65f, 0f, 375f)
+                            AudioFilterBridge.driver?.setRemixFx(nextSlot, 0f, 0.72f, 0f, 375f)
                         }
                     }
                 }
@@ -1491,6 +1570,8 @@ actual object Sound {
             AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
             AudioFilterBridge.driver?.setCutoffs(nextSlot, 10f, 20000f)
             AudioFilterBridge.driver?.setMixEffects(outSlot, 0f, 1f, 0f, 375f, 0f, 0f, false)
+            AudioFilterBridge.driver?.setRemixFx(outSlot, 0f, 0.72f, 0f, 375f)
+            AudioFilterBridge.driver?.setRemixFx(nextSlot, 0f, 0.72f, 0f, 375f)
             Automix.clearFade()
             fadeJob = null
             if ((rideDb < -0.5 && !muted) || usePitch) {
@@ -1529,11 +1610,11 @@ actual object Sound {
     }
 
     /**
-     * Prioritized look-ahead:
-     * 1) Resolve + download + analyze the immediate next track FIRST (so AutoMix never competes with later queue items or MP4s),
-     * 2) Prepare +2 track,
-     * 3) Warm +3/+4 stream links and motion art last.
-     * Cancels any stale look-ahead jobs when the mood/queue changes.
+     * Prioritized concurrent look-ahead & James-H42 DJ auto-sequencer:
+     * 1) Resolve + download + analyze the immediate next track FIRST (never competing with active playback),
+     * 2) Concurrently warm +2/+3 stream links so skipping & DJ look-ahead are fast,
+     * 3) Run `maybeSequenceUpcoming` across up to 4 contiguous auto-queued tracks (never touching user picks
+     *    and never reordering once inside the 22s preload window).
      */
     private fun ahead(immediate: Boolean = false) {
         aheadJob?.cancel()
@@ -1542,24 +1623,44 @@ actual object Sound {
             aheadJob = null
             return
         }
-        val secondIdx = when {
-            nextIdx + 1 < queue.size -> nextIdx + 1
-            repeating == Now.REPEAT_ALL && queue.size > 1 -> 0
-            else -> -1
-        }
-        val activeId = queue.getOrNull(index)?.id
+        val activeSong = queue.getOrNull(index) ?: return
+        val activeId = activeSong.id
+        val epoch = queueEpoch
         aheadJob = Here.work.launch {
-            // Let the active song resolve/start before spending network & CPU on upcoming tracks
-            if (!immediate) delay(500)
-            if (queue.getOrNull(index)?.id != activeId) return@launch
+            if (!immediate) delay(350)
+            if (queueEpoch != epoch || queue.getOrNull(index)?.id != activeId) return@launch
             val nextSong = prepareAheadTrack(nextIdx)
-            if (secondIdx >= 0 && secondIdx != index && secondIdx != nextIdx && Tube.backoffRemainingMs() == 0L) {
-                val secondSong = queue.getOrNull(secondIdx)
-                if (secondSong != null && secondSong.kind == "youtube" && Offline.filePath(secondSong) == null) {
-                    val base2 = Tube.cachedAlbum(secondSong, allowLiveToStudio = isAutoQueued(secondSong.id))
-                    runCatching { Tube.stream(base2.id) }
+
+            // Concurrently warm +2 and +3 stream links (fast skipping & sequencer pool)
+            val warmIndices = (1..3).mapNotNull { offset ->
+                val i = nextIdx + offset
+                i.takeIf { it in queue.indices && it != index }
+            }
+            if (warmIndices.isNotEmpty() && Tube.backoffRemainingMs() == 0L) {
+                coroutineScope {
+                    warmIndices.map { wi ->
+                        async {
+                            if (queueEpoch != epoch) return@async
+                            val ws = queue.getOrNull(wi) ?: return@async
+                            if (ws.kind == "youtube" && Offline.filePath(ws) == null) {
+                                val baseW = Tube.cachedAlbum(ws, allowLiveToStudio = isAutoQueued(ws.id))
+                                val link = runCatching { Tube.stream(baseW.id) }.getOrNull()
+                                if (link != null && Automix.mode.value == Automix.AUTOMIX && isAutoQueued(ws.id) &&
+                                    AudioAnalysis.needsPrepare(baseW.id, needBeats = true)
+                                ) {
+                                    AudioAnalysis.prepare(baseW, link, needBeats = true) {}
+                                }
+                            }
+                        }
+                    }.forEach { it.await() }
                 }
             }
+
+            // DJ auto-sequencer: promote best BPM/Camelot/loudness match among contiguous auto-queued tracks
+            if (Automix.mode.value == Automix.AUTOMIX && queueEpoch == epoch) {
+                maybeSequenceUpcoming(activeSong, epoch)
+            }
+
             if (nextSong != null && Moving.on.value &&
                 (Moving.canvasOn.value || (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true))
             ) {
@@ -1569,6 +1670,80 @@ actual object Sound {
                 pack?.tallUrl?.let { MotionFileCache.prefetch(it) }
                 pack?.squareUrl?.let { MotionFileCache.prefetch(it) }
             }
+        }
+    }
+
+    /**
+     * Evaluates up to 4 contiguous `isAutoQueued` tracks starting at `index + 1` using `Automix.sequenceScore`,
+     * promoting a clearly better DJ match to `index + 1` without touching manual user picks or active preloads.
+     */
+    private fun maybeSequenceUpcoming(cur: Song, epoch: Long) {
+        val key = "${cur.id}|$epoch"
+        if (lastSequencedKey == key) return
+        val curEnds = AudioAnalysis.endsOf(cur.id) ?: return
+        val snapshot = queue
+        val curIdx = index
+        if (curIdx !in snapshot.indices || snapshot[curIdx].id != cur.id) return
+        if (shuffled || repeating == Now.REPEAT_ONE) return
+
+        // Gather contiguous auto-queued candidates starting immediately after `curIdx`
+        val window = ArrayList<Pair<Int, Song>>(4)
+        var ptr = curIdx + 1
+        while (ptr < snapshot.size && window.size < 4) {
+            val cand = snapshot[ptr]
+            if (!isAutoQueued(cand.id)) break
+            window += ptr to cand
+            ptr++
+        }
+        if (window.size < 2) return
+
+        val currentNext = window.first().second
+        val currentNextEnds = AudioAnalysis.endsOf(currentNext.id)
+            ?: AudioAnalysis.endsOf(Tube.cachedAlbum(currentNext, allowLiveToStudio = true).id)
+            ?: return
+        val currentScore = Automix.sequenceScore(cur, curEnds, currentNext, currentNextEnds)
+
+        var bestOffset = 0
+        var bestScore = currentScore
+        for (k in 1 until window.size) {
+            val cand = window[k].second
+            val candEnds = AudioAnalysis.endsOf(cand.id)
+                ?: AudioAnalysis.endsOf(Tube.cachedAlbum(cand, allowLiveToStudio = true).id)
+                ?: continue
+            val sc = Automix.sequenceScore(cur, curEnds, cand, candEnds)
+            if (sc > bestScore) {
+                bestScore = sc
+                bestOffset = k
+            }
+        }
+        if (bestOffset == 0 || bestScore <= currentScore + 0.18) {
+            lastSequencedKey = key
+            return
+        }
+        val promoteId = window[bestOffset].second.id
+
+        scope.launch {
+            if (queueEpoch != epoch || fadeJob != null || preloadedId != null) return@launch
+            val live = queue.toMutableList()
+            if (index !in live.indices || live[index].id != cur.id) return@launch
+            val cutAt = currentPlan?.cutMs ?: Long.MAX_VALUE
+            if (position() >= cutAt - 22_000L) return@launch
+
+            val insertAt = index + 1
+            val foundIdx = (insertAt until minOf(live.size, insertAt + 5)).firstOrNull { live[it].id == promoteId } ?: return@launch
+            if (foundIdx == insertAt) return@launch
+            // Verify contiguous block is still auto-queued
+            if (!(insertAt..foundIdx).all { isAutoQueued(live[it].id) }) return@launch
+
+            val chosen = live.removeAt(foundIdx)
+            live.add(insertAt, chosen)
+            lastSequencedKey = key
+            queue = live
+            ordered = null
+            invalidatePlan()
+            checkMix()
+            tell()
+            Automix.record("dj sequencer: queued ${chosen.title.lowercase()} next")
         }
     }
 

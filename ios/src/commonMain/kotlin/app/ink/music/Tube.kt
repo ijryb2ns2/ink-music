@@ -1452,7 +1452,7 @@ object Tube {
         val baseTracks = base.tracks
         val baseIds = baseTracks.mapTo(HashSet()) { it.videoId }
         val baseOrder = HashMap<String, Int>(baseTracks.size)
-        baseTracks.forEachIndexed { idx, t -> baseOrder.putIfAbsent(t.videoId, idx) }
+        baseTracks.forEachIndexed { idx, t -> if (t.videoId !in baseOrder) baseOrder[t.videoId] = idx }
         val relatedArtists = buildSet {
             addAll(artistTokens(seed.artist))
             baseTracks.forEach { t -> addAll(t.artists.flatMap(::artistTokens)) }

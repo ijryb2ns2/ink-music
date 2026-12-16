@@ -331,6 +331,25 @@ object Tube {
         return isVideoThumbUrl(s.cover) || hasVideoMarkers(s.title) || isCleanTitle(s.title) || s.albumId.isBlank() || guard.run { s.id in videoThumbIds }
     }
 
+    /**
+     * True only when the track's actual audio likely differs from the official studio version (MV / clean / live),
+     * so we avoid blocking playback startup on InnerTube search just because metadata lacks `albumId` or square art.
+     */
+    fun needsFastAudioSwap(s: Song, allowLiveToStudio: Boolean = false): Boolean {
+        if (s.kind != "youtube") return false
+        if (isLiveVersion(s)) {
+            return allowLiveToStudio && guard.run {
+                loadAlbumMapLocked()
+                s.id !in liveToStudioMap && s.id !in liveToStudioTried
+            }
+        }
+        if (!SoundPrefs.preferAlbumVersion.value) return false
+        if (guard.run { s.id in albumTried }) return false
+        val cached = guard.run { loadAlbumMapLocked(); albumMap[s.id]?.takeIf { isCompatibleUpgrade(s, it) } }
+        if (cached != null && isOfficialSquare(cached)) return false
+        return hasVideoMarkers(s.title) || isCleanTitle(s.title)
+    }
+
     private fun resolveStudioFromLive(s: Song): Song {
         val cached = guard.run {
             loadAlbumMapLocked()
@@ -426,7 +445,7 @@ object Tube {
             candidate = albumTracks.firstOrNull { sameTrack(it) && sameDuration(it) && !it.isVideo && !isVideoThumbUrl(it.art) && !isCleanTitle(it.title) }
                 ?: albumTracks.firstOrNull { sameTrack(it) && sameDuration(it) && !it.isVideo && !isCleanTitle(it.title) }
         }
-        if (candidate == null || !candidate.isExplicit) {
+        if (candidate == null) {
             val q = if (primaryArtist.isNotEmpty()) "$primaryArtist $rawCleanTitle".trim() else rawCleanTitle
             if (q.length >= 3) {
                 val hits = runCatching { api.searchSongs(q, 8) }.getOrDefault(emptyList())
@@ -434,13 +453,13 @@ object Tube {
                 val explicitHit = hits.firstOrNull { t -> t.isExplicit && !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) }
                 if (explicitHit != null) {
                     candidate = explicitHit
-                } else if (!alreadyOfficialSquare && candidate == null) {
+                } else if (!alreadyOfficialSquare) {
                     candidate = hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) && t.albumId != null }
                         ?: hits.firstOrNull { t -> !t.isVideo && !isCleanTitle(t.title) && sameTrack(t) && sameArtist(t) && sameDuration(t) && !isVideoThumbUrl(t.art) }
                 }
             }
         }
-        guard.run { explicitChecked += s.id }
+        guard.run { explicitChecked += s.id; albumTried += s.id }
         val resolved = candidate?.let { song(it, s.album.ifBlank { null }, s.cover) }
             ?.takeIf { !it.cover.isNullOrBlank() && isCompatibleUpgrade(s, it) }
             ?: return s
@@ -571,18 +590,29 @@ object Tube {
         return resolved.copy(track = s.track, disc = s.disc)
     }
 
-    /** Upgrade a list of YouTube songs in the background (capped and gently paced so it never floods InnerTube). */
+    private var upgrading = false
+
+    /** Upgrade a list of YouTube songs in the background (single-runner, capped and gently paced so it never floods InnerTube). */
     fun upgradeSongs(songs: List<Song>) {
         if (!SoundPrefs.preferAlbumVersion.value) return
-        val todo = songs.filter { it.kind == "youtube" && !isLiveVersion(it) && !isOfficialSquare(it) && cachedAlbum(it) == it }
-            .distinctBy { it.id }
-            .take(8)
-        if (todo.isEmpty()) return
+        val todo = guard.run {
+            if (upgrading) return
+            val picked = songs.filter { it.kind == "youtube" && !isLiveVersion(it) && !isOfficialSquare(it) && it.id !in albumTried && cachedAlbum(it) == it }
+                .distinctBy { it.id }
+                .take(6)
+            if (picked.isEmpty()) return
+            upgrading = true
+            picked
+        }
         Here.work.launch {
-            for ((idx, s) in todo.withIndex()) {
-                if (backoffRemainingMs() > 0L) break
-                if (idx > 0) kotlinx.coroutines.delay(250L)
-                preferAlbum(s)
+            try {
+                for ((idx, s) in todo.withIndex()) {
+                    if (backoffRemainingMs() > 0L) break
+                    if (idx > 0) kotlinx.coroutines.delay(350L)
+                    preferAlbum(s)
+                }
+            } finally {
+                guard.run { upgrading = false }
             }
         }
     }
@@ -1645,8 +1675,9 @@ object Tube {
         guard.run { found[id]?.takeIf { nowMs() - it.second < 4 * 3_600_000L }?.first }
 
     /** Forget a cached stream link (e.g. when AVPlayer fails on an expired/broken URL). */
-    fun invalidateStream(id: String) {
+    fun invalidateStream(id: String, rejected: Boolean = false) {
         guard.run { found.remove(id) }
+        if (rejected) streams.markStreamRejected(id)
     }
 
     /** Remaining rate-limit / bot-check cooldown in ms (0 when healthy). */

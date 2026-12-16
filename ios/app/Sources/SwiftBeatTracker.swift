@@ -386,27 +386,42 @@ final class SwiftBeatTracker: NSObject, AudioBeatDriver {
             }
         }
 
-        var C = 32
+        let C_init = 32
+        var C = C_init
         var F = Self.mels / 4
-        var x = [Float](repeating: 0, count: F * T * C) // [f][t][c]
+        let stemKey = "frontend.stem.conv2d.wp"
+        let stemWp: [Float]
+        if let hit = transposedCache[stemKey] {
+            stemWp = hit
+        } else {
+            var built = [Float](repeating: 0, count: 12 * C_init)
+            for c in 0..<C_init {
+                for kf in 0..<4 {
+                    for kt in 0..<3 {
+                        built[(kf * 3 + kt) * C_init + c] = stemCw[(c * 4 + kf) * 3 + kt]
+                    }
+                }
+            }
+            transposedCache[stemKey] = built
+            stemWp = built
+        }
+        var stemCol = [Float](repeating: 0, count: F * T * 12)
         for f in 0..<F {
             for t in 0..<T {
-                let outOff = (f * T + t) * C
-                for c in 0..<C {
-                    var acc: Float = 0
-                    for kf in 0..<4 {
-                        let rOff = (f * 4 + kf) * T
-                        for kt in 0..<3 {
-                            let tt = t + kt - 1
-                            if tt >= 0 && tt < T {
-                                acc += stemCw[(c * 4 + kf) * 3 + kt] * x0[rOff + tt]
-                            }
+                let dstBase = (f * T + t) * 12
+                for kf in 0..<4 {
+                    let rOff = (f * 4 + kf) * T
+                    for kt in 0..<3 {
+                        let tt = t + kt - 1
+                        if tt >= 0 && tt < T {
+                            stemCol[dstBase + kf * 3 + kt] = x0[rOff + tt]
                         }
                     }
-                    x[outOff + c] = acc
                 }
             }
         }
+        var x = [Float](repeating: 0, count: F * T * C) // [f][t][c]
+        gemm(M: F * T, N: C, K: 12, A: stemCol, aOff: 0, B: stemWp, C: &x, cOff: 0)
         guard bnGelu(&x, C: C, prefix: "frontend.stem.bn2d") else { return nil }
 
         for blk in 0..<3 {
@@ -609,9 +624,10 @@ final class SwiftBeatTracker: NSObject, AudioBeatDriver {
         for i in 0..<n {
             let o = i * C
             for c in 0..<C {
-                x[o + c] = gelu((x[o + c] - m[c]) * k[c] + b[c])
+                x[o + c] = (x[o + c] - m[c]) * k[c] + b[c]
             }
         }
+        geluInPlace(&x)
         return true
     }
 
@@ -683,6 +699,9 @@ final class SwiftBeatTracker: NSObject, AudioBeatDriver {
 
         let scale = 1.0 / sqrt(Float(D))
         var scores = [Float](repeating: 0, count: L * L)
+        var rowShift = [Float](repeating: 0, count: L)
+        var rowExp = [Float](repeating: 0, count: L)
+        var rowN = Int32(L)
         var headOut = [Float](repeating: 0, count: L * D)
         var att = [Float](repeating: 0, count: L * C)
 
@@ -702,18 +721,26 @@ final class SwiftBeatTracker: NSObject, AudioBeatDriver {
                                 sPtr.baseAddress!, Int32(L)
                             )
                         }
-                        for r in 0..<L {
-                            let ro = r * L
-                            var mx = -Float.greatestFiniteMagnitude
-                            for c in 0..<L where scores[ro + c] > mx { mx = scores[ro + c] }
-                            var sum: Float = 0
-                            for c in 0..<L {
-                                let e = exp(scores[ro + c] - mx)
-                                scores[ro + c] = e
-                                sum += e
+                        scores.withUnsafeMutableBufferPointer { sPtr in
+                            rowShift.withUnsafeMutableBufferPointer { shPtr in
+                                rowExp.withUnsafeMutableBufferPointer { exPtr in
+                                    let sBase = sPtr.baseAddress!
+                                    let shBase = shPtr.baseAddress!
+                                    let exBase = exPtr.baseAddress!
+                                    for r in 0..<L {
+                                        let rowPtr = sBase + r * L
+                                        var mx: Float = 0
+                                        vDSP_maxv(rowPtr, 1, &mx, vDSP_Length(L))
+                                        var negMx = -mx
+                                        vDSP_vsadd(rowPtr, 1, &negMx, shBase, 1, vDSP_Length(L))
+                                        vvexpf(exBase, shBase, &rowN)
+                                        var sum: Float = 0
+                                        vDSP_sve(exBase, 1, &sum, vDSP_Length(L))
+                                        var g = gates[r * H + hh] / max(sum, 1e-12)
+                                        vDSP_vsmul(exBase, 1, &g, rowPtr, 1, vDSP_Length(L))
+                                    }
+                                }
                             }
-                            let g = gates[r * H + hh] / max(sum, 1e-12)
-                            for c in 0..<L { scores[ro + c] *= g }
                         }
                         scores.withUnsafeBufferPointer { sPtr in
                             headOut.withUnsafeMutableBufferPointer { oPtr in
@@ -759,12 +786,38 @@ final class SwiftBeatTracker: NSObject, AudioBeatDriver {
 
         var hid = [Float](repeating: 0, count: L * 4 * C)
         gemm(M: L, N: 4 * C, K: C, A: xn, aOff: 0, B: f.w1, C: &hid, cOff: 0, bias: f.b1)
-        for i in 0..<hid.count { hid[i] = gelu(hid[i]) }
+        geluInPlace(&hid)
         gemm(M: L, N: C, K: 4 * C, A: hid, aOff: 0, B: f.w2, C: &outProj, cOff: 0, bias: f.b2)
         for n in 0..<L {
             let xo = offset + n * C
             let yo = n * C
             for c in 0..<C { x[xo + c] += outProj[yo + c] }
+        }
+    }
+
+    private func geluInPlace(_ arr: inout [Float]) {
+        let count = arr.count
+        guard count > 0 else { return }
+        var negZ2 = [Float](repeating: 0, count: count)
+        var expZ2 = [Float](repeating: 0, count: count)
+        let invSqrt2: Float = 1.0 / 1.4142135
+        arr.withUnsafeBufferPointer { src in
+            negZ2.withUnsafeMutableBufferPointer { dst in
+                for i in 0..<count {
+                    let z = abs(src[i]) * invSqrt2
+                    dst[i] = -(z * z)
+                }
+            }
+        }
+        var n = Int32(count)
+        vvexpf(&expZ2, negZ2, &n)
+        for i in 0..<count {
+            let x = arr[i]
+            let z = abs(x) * invSqrt2
+            let t = 1.0 / (1.0 + 0.3275911 * z)
+            let e = 1.0 - (((((1.0614054 * t - 1.4531521) * t) + 1.4214138) * t - 0.28449672) * t + 0.2548296) * t * expZ2[i]
+            let erf = x < 0 ? -e : e
+            arr[i] = 0.5 * x * (1.0 + erf)
         }
     }
 

@@ -108,23 +108,50 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
         runCatching { js.solve(got.playerUrl ?: return, guard.run { code } ?: return, null, "warm") }
     }
 
-    // the web player's turned away twice running: the plain way first, till it gives a song again
+    // the web player's turned away or stalled: the fast visionOS path first until healthy again
     private var webMisses = 0
+    private var webCooldownUntilMs = 0L
+    private val preferVisionIds = HashSet<String>()
 
-    // signed in, the web player's first unless preferAnonymous is set (e.g. bulk downloads / stealth mode)
+    /** Marks a stream returned for [videoId] as rejected by the player so retries prefer another client. */
+    fun markStreamRejected(videoId: String) = guard.run {
+        preferVisionIds += videoId
+        if (preferVisionIds.size > 128) preferVisionIds.clear()
+        webMisses += 1
+        webCooldownUntilMs = maxOf(webCooldownUntilMs, nowMs() + 300_000L)
+    }
+
+    // signed in, use the web player first only when already warmed & healthy; otherwise fast visionOS first
     fun stream(videoId: String, preferAnonymous: Boolean = false): Stream? {
         val t0 = nowMs()
-        val webFirst = signed != null && !preferAnonymous && guard.run { webMisses } < 2
-        val s = if (webFirst) web(videoId) ?: vision(videoId) ?: ios(videoId) else vision(videoId) ?: web(videoId) ?: ios(videoId)
+        val (webFirst, allowWeb) = guard.run {
+            val now = nowMs()
+            val blocked = videoId in preferVisionIds
+            val warmed = t != null && session != null && code != null
+            val ready = signed != null && !preferAnonymous && warmed && webMisses == 0 && now >= webCooldownUntilMs && !blocked
+            val canTryWeb = signed != null && !preferAnonymous && !blocked && now >= webCooldownUntilMs
+            ready to canTryWeb
+        }
+        val s = if (webFirst) {
+            web(videoId) ?: vision(videoId) ?: ios(videoId)
+        } else {
+            vision(videoId) ?: (if (allowWeb) web(videoId) else null) ?: ios(videoId)
+        }
         log("$videoId: ${s?.how ?: "none"} in ${nowMs() - t0} ms")
         return s
     }
 
     private var visitor: String? = null
     private var visitorAtMs = 0L
+    private val visitorLock = Guard()
     private val visitorFile get() = File(dir, "vision-visitor.json")
 
-    private fun ensureVisitor(): String? {
+    private fun dropVisitor() {
+        guard.run { visitor = null; visitorAtMs = 0L }
+        runCatching { visitorFile.delete() }
+    }
+
+    private fun ensureVisitor(): String? = visitorLock.run {
         guard.run {
             if (visitor != null && nowMs() - visitorAtMs < 6 * 3_600_000L) return@run visitor
             runCatching { JSONObject(visitorFile.readText()) }.getOrNull()?.let { o ->
@@ -137,19 +164,20 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
                 }
             }
             null
-        }?.let { return it }
+        }?.let { return@run it }
         val client = JSONObject().put("clientName", "VISIONOS").put("clientVersion", VISION_VERSION).put("clientScreen", "WATCH").put("platform", "MOBILE")
             .put("deviceMake", "Apple").put("deviceModel", "RealityDevice14,1").put("osName", "visionOS").put("osVersion", "25.6.0.23O471").put("hl", "en").put("gl", "US")
         val r = runCatching {
             http("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", "POST",
                 mapOf("Content-Type" to "application/json", "User-Agent" to VISION_UA),
-                JSONObject().put("context", JSONObject().put("client", client)).toString().encodeToByteArray())
-        }.getOrNull() ?: return null
+                JSONObject().put("context", JSONObject().put("client", client)).toString().encodeToByteArray(),
+                connectMs = 4_000, readMs = 4_000)
+        }.getOrNull() ?: return@run null
         if (r.code == 429) {
             recordRateLimit(severe = true, "visitor_id 429")
-            return null
+            return@run null
         }
-        return JSONObject(r.text).optJSONObject("responseContext")?.optString("visitorData")
+        JSONObject(r.text).optJSONObject("responseContext")?.optString("visitorData")
             ?.takeIf { it.isNotEmpty() }?.also { v ->
                 val now = nowMs()
                 guard.run { visitor = v; visitorAtMs = now }
@@ -168,7 +196,8 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
             val headers = mapOf("Content-Type" to "application/json", "User-Agent" to VISION_UA) + (v?.let { mapOf("X-Goog-Visitor-Id" to it) } ?: emptyMap())
             v?.let { client.put("visitorData", it) }
             val reply = http("https://www.youtube.com/youtubei/v1/$endpoint?prettyPrint=false", "POST", headers,
-                body.put("context", JSONObject().put("client", client)).toString().encodeToByteArray())
+                body.put("context", JSONObject().put("client", client)).toString().encodeToByteArray(),
+                connectMs = 5_000, readMs = 6_000)
             return reply.code to JSONObject(reply.text)
         }
         val v = ensureVisitor() ?: return null.also { log("$videoId: no visitor") }
@@ -180,7 +209,7 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
         }
         if (httpCode == 403) {
             recordRateLimit(severe = false, "vision player 403")
-            guard.run { visitor = null }
+            dropVisitor()
             return null
         }
         val status = answer.optJSONObject("playabilityStatus")
@@ -190,17 +219,27 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
             log("$videoId visionos: $st $reason")
             if (isBotOrLimitReason(reason)) {
                 recordRateLimit(severe = true, "vision $st")
-                guard.run { visitor = null }
+                dropVisitor()
             }
             return null
         }
         val pick = aac(answer) ?: return null
         val link = pick.optString("url").ifEmpty { return null }
-        if (!opens(link, pick.optString("contentLength").toLongOrNull())) return null.also { log("$videoId: visionos turned away"); guard.run { visitor = null } }
+        if (!opens(link, pick.optString("contentLength").toLongOrNull())) return null.also { log("$videoId: visionos turned away"); dropVisitor() }
         Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, "visionos", durationMs(answer, pick)).also { log("$videoId: visionos, itag ${pick.optInt("itag")} ${it.kbps} kbps") }
     }.onFailure { log("$videoId visionos: $it") }.getOrNull()
 
-    private fun web(videoId: String): Stream? = webTried(videoId).also { s -> guard.run { webMisses = if (s != null) 0 else webMisses + 1 } }
+    private fun web(videoId: String): Stream? = webTried(videoId).also { s ->
+        guard.run {
+            if (s != null) {
+                webMisses = 0
+                webCooldownUntilMs = 0L
+            } else {
+                webMisses += 1
+                webCooldownUntilMs = maxOf(webCooldownUntilMs, nowMs() + 300_000L)
+            }
+        }
+    }
 
     private fun webTried(videoId: String): Stream? = runCatching {
         val (tube, s) = ready() ?: return null.also { log("$videoId: no session") }

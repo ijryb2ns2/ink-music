@@ -96,6 +96,14 @@ object AudioAnalysis {
 
     fun endsOf(songId: String): Automix.Ends? = guard.run { endsMap[songId] }
 
+    fun needsPrepare(songId: String, needBeats: Boolean): Boolean = guard.run {
+        val existing = endsMap[songId]
+        if (existing != null && (!needBeats || (existing.tail != null && existing.head != null))) return@run false
+        if (songId in inFlight) return@run false
+        if ((attempts[songId] ?: 0) >= 3) return@run false
+        true
+    }
+
     private fun keyFor(songId: String): String = sha1(songId.encodeToByteArray()).hex().take(24)
 
     fun cachedPath(songId: String): String? {

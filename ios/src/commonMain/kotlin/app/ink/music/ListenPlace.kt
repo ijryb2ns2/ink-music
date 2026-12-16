@@ -78,17 +78,19 @@ object Listening {
         val liked = Tube.library.value?.liked.orEmpty().associateBy { it.id }
         val now = nowMs()
         val day = 86_400_000L
-        val localRecent = all.asReversed().distinctBy { it.optString("id") }.mapNotNull { song(it, liked) }
+        val localRecent = all.asReversed().distinctBy { it.optString("id") }.mapNotNull { song(it, liked) }.distinctBy { it.id }
         val seenIds = localRecent.mapTo(HashSet()) { it.id }
-        val recent = (localRecent + tubeHistory.filter { it.id !in seenIds }).map { Tube.cachedAlbum(it) }.take(20)
+        val recent = (localRecent + tubeHistory.map { Tube.cachedAlbum(it) }.filter { it.id !in seenIds }).distinctBy { it.id }.take(20)
         fun counted(lines: List<JSONObject>) = lines.groupBy { it.optString("id") }.mapValues { it.value.size }
         val monthLines = all.filter { now - it.optLong("at") < 30 * day }
         val month = counted(monthLines)
         val repeat = month.filterValues { it >= 3 }.entries.sortedByDescending { it.value }
-            .mapNotNull { (id, _) -> all.lastOrNull { it.optString("id") == id }?.let { song(it, liked) } }.take(20)
+            .mapNotNull { (id, _) -> all.lastOrNull { it.optString("id") == id }?.let { song(it, liked) } }
+            .distinctBy { it.id }.take(20)
         val lately = (all.filter { now - it.optLong("at") < 60 * day }.map { it.optString("id") } + tubeHistory.map { "y" + it.id }).toHashSet()
         val forgotten = counted(all).filter { (id, n) -> n >= 4 && id !in lately }.entries.sortedByDescending { it.value }
-            .mapNotNull { (id, _) -> all.lastOrNull { it.optString("id") == id }?.let { song(it, liked) } }.take(20)
+            .mapNotNull { (id, _) -> all.lastOrNull { it.optString("id") == id }?.let { song(it, liked) } }
+            .distinctBy { it.id }.take(20)
         val topArtist = monthLines
             .mapNotNull { it.optString("artist").substringBefore(",").trim().takeIf(String::isNotEmpty) }
             .groupingBy { it }
@@ -324,7 +326,10 @@ fun ListenPlace(top: Dp, foot: Dp) {
                     Word("history", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Pages.open(Page.Year("history")) }
                 }
                 ShelfIndexed(r, key = { _, s -> s.id }) { i, s ->
-                    Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id) { Sound.play(r, i) }
+                    Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id) {
+                        val pos = r.indexOfFirst { it.id == s.id }.takeIf { it >= 0 } ?: i
+                        Sound.play(r, pos)
+                    }
                 }
             }
         }

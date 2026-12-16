@@ -107,17 +107,23 @@ object BotGuard {
     private val one = Guard()
     private var web: WKWebView? = null
     private var expires = 0L
+    private var cooldownUntil = 0L
     private var broken = false
     private var starting: Wait? = null
     private val pending = HashMap<String, Wait>()
 
     fun token(id: String): String? = one.run {
-        if (broken) return@run null
+        if (broken || nowMs() < cooldownUntil) return@run null
         if (web == null || nowMs() > expires) {
             val w = Wait()
             starting = w
             main { start() }
-            if (w.await(30_000) != "ready") { println("ink-potoken: botguard didn't start (${w.value})"); main { close() }; return@run null }
+            if (w.await(8_000) != "ready") {
+                println("ink-potoken: botguard didn't start (${w.value})")
+                cooldownUntil = nowMs() + 180_000L
+                main { close() }
+                return@run null
+            }
         }
         val w = Wait()
         main {
@@ -127,7 +133,13 @@ object BotGuard {
                     PoTokenWebView.onObtainPoTokenResult(${quote(id)}, Array.prototype.join.call(poTokenU8, ","));
                 } catch (error) { PoTokenWebView.onObtainPoTokenError(${quote(id)}, error + "\n" + error.stack); }""", null)
         }
-        w.await(15_000).also { if (it == null) println("ink-potoken: none for $id") }
+        w.await(5_000).also {
+            if (it == null) {
+                println("ink-potoken: none for $id")
+                pending.remove(id)
+                cooldownUntil = nowMs() + 120_000L
+            }
+        }
     }
 
     private fun main(f: () -> Unit) = dispatch_async(dispatch_get_main_queue()) { f() }
@@ -200,7 +212,7 @@ object BotGuard {
         Here.work.launch {
             val r = runCatching {
                 http(url, "POST", mapOf("User-Agent" to ua, "Accept" to "application/json", "Content-Type" to "application/json+protobuf",
-                    "x-goog-api-key" to API_KEY, "x-user-agent" to "grpc-web-javascript/0.1"), data.encodeToByteArray(), 15_000, 20_000)
+                    "x-goog-api-key" to API_KEY, "x-user-agent" to "grpc-web-javascript/0.1"), data.encodeToByteArray(), 5_000, 6_000)
             }.getOrNull()
             main {
                 if (r == null || r.code != 200) { println("ink-potoken: $url ${r?.code}"); starting?.done("refused") }

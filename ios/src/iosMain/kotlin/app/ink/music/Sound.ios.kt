@@ -92,6 +92,8 @@ actual object Sound {
     private var moodStatusSeq = 0L
     private var moodJob: Job? = null
     private var aheadJob: Job? = null
+    private var loadJob: Job? = null
+    private var analysisJob: Job? = null
     private var queue: List<Song>
         get() = _songs.value
         set(v) { _songs.value = v }
@@ -103,6 +105,7 @@ actual object Sound {
     private val failObservers = arrayOfNulls<Any>(2)
     private val stallObservers = arrayOfNulls<Any>(2)
     private var userPaused = false
+    private var userSelectedTrack = false
     private val retriedSongs = HashSet<String>()
     private var watchJob: Job? = null
     private var fadeJob: Job? = null
@@ -427,15 +430,18 @@ actual object Sound {
         }
     }
 
-    actual fun jump(i: Int) { if (i in queue.indices && i != index) { index = i; load() } }
+    actual fun jump(i: Int) { if (i in queue.indices && i != index) { userSelectedTrack = true; index = i; load() } }
 
     actual fun repeat() { repeating = (repeating + 1) % 3; invalidatePlan(); tell() }
 
     actual fun stop() {
         watchJob?.cancel(); watchJob = null
+        loadJob?.cancel(); loadJob = null
+        analysisJob?.cancel(); analysisJob = null
         softJob?.cancel(); softJob = null
         moodJob?.cancel(); moodJob = null
         aheadJob?.cancel(); aheadJob = null
+        userSelectedTrack = false
         clearAutoQueued()
         _queueMood.value = null
         _moodLoading.value = false
@@ -611,6 +617,7 @@ actual object Sound {
         _moodStatus.value = null
         retriedSongs.clear()
         cancelFade()
+        userSelectedTrack = true
         queue = songs; this.index = index.coerceIn(0, songs.size - 1)
         shuffled = false; ordered = null
         load()
@@ -657,6 +664,8 @@ actual object Sound {
 
     private fun load() {
         watchJob?.cancel(); watchJob = null
+        loadJob?.cancel(); loadJob = null
+        analysisJob?.cancel(); analysisJob = null
         cancelFade()
         invalidatePlan()
         val s = queue.getOrNull(index) ?: return
@@ -689,7 +698,7 @@ actual object Sound {
                 start(ready, NSURL.fileURLWithPath(offlinePath))
                 return
             }
-            // Stream immediately (only running fast YT audio-swap if MV markers are present), then polish cover/album in background
+            // Stream immediately (only running fast YT audio-swap if MV/clean/live markers are present), then polish cover/album in background
             val at = index
             val base = cachedBase
             if (base != s) {
@@ -700,8 +709,8 @@ actual object Sound {
                 heardOf = base
             }
             _now.value = Now(base, false, 0, base.duration, index, queue.size, shuffled, repeating, moving = false)
-            val needsUpgrade = Tube.needsAudioUpgrade(base, allowLiveToStudio = allowLive)
-            val cachedUrl = if (!needsUpgrade) Tube.cachedStream(base.id) else null
+            val needsSwap = Tube.needsFastAudioSwap(base, allowLiveToStudio = allowLive)
+            val cachedUrl = if (!needsSwap) Tube.cachedStream(base.id) else null
             if (cachedUrl != null) {
                 val readySong = if (base.duration <= 0L) {
                     Tube.streamDuration(base.id)?.takeIf { it > 0L }?.let { d ->
@@ -718,8 +727,8 @@ actual object Sound {
                     return
                 }
             }
-            scope.launch {
-                val resolved = if (needsUpgrade) {
+            loadJob = scope.launch {
+                var resolved = if (needsSwap) {
                     Here.off { Tube.preferAlbumAudio(base, allowLiveToStudio = allowLive) }
                 } else base
                 if (index != at || queue.getOrNull(index)?.id != base.id) return@launch
@@ -735,9 +744,31 @@ actual object Sound {
                     start(resolved, NSURL.fileURLWithPath(resolvedOffline))
                     return@launch
                 }
-                val link = Here.off { Tube.stream(resolved.id) }
+                var link = Here.off { Tube.stream(resolved.id) }
                 if (index != at || queue.getOrNull(index)?.id != resolved.id) return@launch
-                if (link == null) { println("ink-youtube ${resolved.id}: no stream, on to the next"); if (index + 1 < queue.size) { index++; load() }; return@launch }
+                if (link == null && resolved.id != base.id) {
+                    val fallbackLink = Here.off { Tube.stream(base.id) }
+                    if (index != at || queue.getOrNull(index)?.id != resolved.id) return@launch
+                    if (fallbackLink != null) {
+                        resolved = base
+                        link = fallbackLink
+                        val q = queue.toMutableList()
+                        if (at in q.indices) q[at] = base
+                        queue = q
+                        heardOf = base
+                    }
+                }
+                if (link == null) {
+                    println("ink-youtube ${resolved.id}: no stream (userSelected=$userSelectedTrack)")
+                    if (userSelectedTrack) {
+                        Automix.record("unavailable ${resolved.title.lowercase()}")
+                        tell()
+                    } else if (index + 1 < queue.size) {
+                        index++
+                        load()
+                    }
+                    return@launch
+                }
                 val readySong = if (resolved.duration <= 0L) {
                     Tube.streamDuration(resolved.id)?.takeIf { it > 0L }?.let { d ->
                         val withDur = resolved.copy(duration = d)
@@ -784,9 +815,16 @@ actual object Sound {
         if (fadeJob != null) cancelFade()
         AudioAnalysis.dropCached(s.id)
         if (s.kind == "youtube" && Offline.filePath(s) == null && retriedSongs.add(s.id)) {
-            Tube.invalidateStream(s.id)
+            Tube.invalidateStream(s.id, rejected = true)
             Automix.record("retrying ${s.title.lowercase()}")
             load()
+            return
+        }
+        if (userSelectedTrack) {
+            Automix.record("couldn't play ${s.title.lowercase()}")
+            player.pause()
+            player.volume = if (muted) 0f else 1f
+            tell()
             return
         }
         val nextIdx = nextIndex()
@@ -812,6 +850,7 @@ actual object Sound {
                 return@addObserverForName
             }
             if (s.kind == "episode") Podcasts.setPlace(s.id, -1)
+            userSelectedTrack = false
             when {
                 repeating == Now.REPEAT_ONE -> { done(); heardOf = s; heardAt = nowMs(); heardMs = 0; seek(0); playAtSpeed(player) }
                 index + 1 < queue.size -> { index++; load() }
@@ -833,7 +872,7 @@ actual object Sound {
                     preloadedStartMs = 0L
                 }
                 AudioAnalysis.dropCached(s.id)
-                if (s.kind == "youtube") Tube.invalidateStream(s.id)
+                if (s.kind == "youtube") Tube.invalidateStream(s.id, rejected = true)
                 return@addObserverForName
             }
             if (s.kind == "station") {
@@ -888,13 +927,29 @@ actual object Sound {
         }
         val streamStr = playUrl.absoluteString
         if (Automix.mode.value != Automix.OFF && s.kind != "station" && s.kind != "episode" && streamStr != null) {
-            val alreadyCached = playUrl.scheme == "file" || AudioAnalysis.cachedPath(s.id) != null
-            Here.work.launch {
-                // Let AVPlayer claim full initial bandwidth before downloading the full file for AudioAnalysis
-                if (!alreadyCached) delay(1_200)
-                if (queue.getOrNull(index)?.id != s.id) return@launch
-                AudioAnalysis.prepare(s, streamStr, Automix.mode.value == Automix.AUTOMIX) {
-                    scope.launch { invalidatePlan() }
+            val needBeats = Automix.mode.value == Automix.AUTOMIX
+            if (AudioAnalysis.needsPrepare(s.id, needBeats)) {
+                val alreadyCached = playUrl.scheme == "file" || AudioAnalysis.cachedPath(s.id) != null
+                analysisJob = scope.launch {
+                    // Let AVPlayer claim full initial bandwidth & start playing before downloading/analyzing the full file
+                    if (!alreadyCached) {
+                        var waited = 0
+                        while (waited < 8_000 && queue.getOrNull(index)?.id == s.id &&
+                            player.timeControlStatus != AVPlayerTimeControlStatusPlaying
+                        ) {
+                            delay(200)
+                            waited += 200
+                        }
+                        if (queue.getOrNull(index)?.id != s.id) return@launch
+                        delay(400)
+                    }
+                    if (queue.getOrNull(index)?.id != s.id) return@launch
+                    Here.work.launch {
+                        if (queue.getOrNull(index)?.id != s.id) return@launch
+                        AudioAnalysis.prepare(s, streamStr, needBeats) {
+                            scope.launch { invalidatePlan() }
+                        }
+                    }
                 }
             }
         }
@@ -909,7 +964,7 @@ actual object Sound {
         watchJob?.cancel()
         if (item == null) { watchJob = null; return }
         watchJob = scope.launch {
-            repeat(100) {
+            repeat(160) {
                 delay(150)
                 if (queue.getOrNull(index)?.id != s.id || player.currentItem !== item) return@launch
                 if (item.status == AVPlayerItemStatusFailed) {
@@ -928,7 +983,7 @@ actual object Sound {
                 player.rate > 0f && player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate &&
                 position() <= 500L && fadeJob == null
             ) {
-                println("ink-sound ${s.id}: buffered >15s without playback, recovering")
+                println("ink-sound ${s.id}: buffered >24s without playback, recovering")
                 recoverFailedItem(s, item)
             }
         }
@@ -982,8 +1037,9 @@ actual object Sound {
         }
         if (mode != Automix.OFF && s.kind != "station" && s.kind != "episode") {
             val needBeats = mode == Automix.AUTOMIX
-            val curEnds = AudioAnalysis.endsOf(s.id)
-            if (curEnds == null || (needBeats && (curEnds.tail == null || curEnds.head == null))) {
+            if ((player.timeControlStatus == AVPlayerTimeControlStatusPlaying || AudioAnalysis.cachedPath(s.id) != null || Offline.filePath(s) != null) &&
+                AudioAnalysis.needsPrepare(s.id, needBeats)
+            ) {
                 val curLink = Offline.filePath(s)?.let { "file://$it" }
                     ?: AudioAnalysis.cachedPath(s.id)?.let { "file://$it" }
                     ?: if (s.kind == "youtube") Tube.cachedStream(s.id) else Server.stream(s)
@@ -993,16 +1049,16 @@ actual object Sound {
                     }
                 }
             }
-            if (nextSong != null && nextSong.kind != "station" && nextSong.kind != "episode") {
-                val nextEnds = AudioAnalysis.endsOf(nextSong.id)
-                if (nextEnds == null || (needBeats && (nextEnds.tail == null || nextEnds.head == null))) {
-                    val nextLink = Offline.filePath(nextSong)?.let { "file://$it" }
-                        ?: AudioAnalysis.cachedPath(nextSong.id)?.let { "file://$it" }
-                        ?: if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
-                    if (nextLink != null) {
-                        Here.work.launch {
-                            AudioAnalysis.prepare(nextSong, nextLink, needBeats) { scope.launch { invalidatePlan(); checkMix() } }
-                        }
+            if (nextSong != null && nextSong.kind != "station" && nextSong.kind != "episode" &&
+                AudioAnalysis.needsPrepare(nextSong.id, needBeats) &&
+                (player.timeControlStatus == AVPlayerTimeControlStatusPlaying || AudioAnalysis.cachedPath(nextSong.id) != null || Offline.filePath(nextSong) != null)
+            ) {
+                val nextLink = Offline.filePath(nextSong)?.let { "file://$it" }
+                    ?: AudioAnalysis.cachedPath(nextSong.id)?.let { "file://$it" }
+                    ?: if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
+                if (nextLink != null) {
+                    Here.work.launch {
+                        AudioAnalysis.prepare(nextSong, nextLink, needBeats) { scope.launch { invalidatePlan(); checkMix() } }
                     }
                 }
             }
@@ -1267,6 +1323,7 @@ actual object Sound {
 
         active = nextSlot
         index = nextIdx
+        userSelectedTrack = false
         invalidatePlan()
         done()
         heardOf = nextSong; heardAt = nowMs(); heardMs = 0; tickAt = 0
@@ -1484,10 +1541,18 @@ actual object Sound {
             repeating == Now.REPEAT_ALL && queue.size > 1 -> 0
             else -> -1
         }
+        val activeId = queue.getOrNull(index)?.id
         aheadJob = Here.work.launch {
+            // Let the active song resolve/start before spending network & CPU on upcoming tracks
+            delay(500)
+            if (queue.getOrNull(index)?.id != activeId) return@launch
             val nextSong = prepareAheadTrack(nextIdx)
             if (secondIdx >= 0 && secondIdx != index && secondIdx != nextIdx && Tube.backoffRemainingMs() == 0L) {
-                prepareAheadTrack(secondIdx)
+                val secondSong = queue.getOrNull(secondIdx)
+                if (secondSong != null && secondSong.kind == "youtube" && Offline.filePath(secondSong) == null) {
+                    val base2 = Tube.cachedAlbum(secondSong, allowLiveToStudio = isAutoQueued(secondSong.id))
+                    runCatching { Tube.stream(base2.id) }
+                }
             }
             if (nextSong != null && Moving.on.value &&
                 (Moving.canvasOn.value || (Moving.lockScreen.value && LockArtworkBridge.driver?.isSupported() == true))
@@ -1536,7 +1601,7 @@ actual object Sound {
                 }
                 return base
             }
-            val resolved = if (Tube.needsAudioUpgrade(base, allowLiveToStudio = allowLive)) Tube.preferAlbumAudio(base, allowLiveToStudio = allowLive) else base
+            val resolved = if (Tube.needsFastAudioSwap(base, allowLiveToStudio = allowLive)) Tube.preferAlbumAudio(base, allowLiveToStudio = allowLive) else base
             if (resolved != n) {
                 if (allowLive) markAutoQueued(resolved.id)
                 scope.launch {
@@ -1578,9 +1643,9 @@ actual object Sound {
     actual fun toggle() {
         if (player.rate > 0f) softPause() else softPlay()
     }
-    actual fun next() { if (index + 1 < queue.size) { index++; load() } else if (repeating == Now.REPEAT_ALL && queue.isNotEmpty()) { index = 0; load() } }
+    actual fun next() { if (index + 1 < queue.size) { userSelectedTrack = true; index++; load() } else if (repeating == Now.REPEAT_ALL && queue.isNotEmpty()) { userSelectedTrack = true; index = 0; load() } }
     actual fun previous() {
-        if (position() > 3_000 || index == 0) seek(0) else { index--; load() }
+        if (position() > 3_000 || index == 0) seek(0) else { userSelectedTrack = true; index--; load() }
     }
     actual fun seek(ms: Long) {
         if (fadeJob != null || rideJob != null) cancelFade()
@@ -1616,6 +1681,7 @@ actual object Sound {
         if (player.timeControlStatus == AVPlayerTimeControlStatusPlaying && tickAt > 0) heardMs += (t - tickAt).coerceIn(0, 2_000)
         tickAt = t
         val s = heardOf ?: return
+        if (heardMs >= 2_000L) userSelectedTrack = false
         if (heardMs >= 5_000L) retriedSongs.remove(s.id)
         if (s.kind == "episode" && player.timeControlStatus == AVPlayerTimeControlStatusPlaying && t - placeAt > 10_000) { placeAt = t; val p = position(); Here.work.launch { Podcasts.setPlace(s.id, p) } }
     }

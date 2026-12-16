@@ -118,12 +118,14 @@ object BotGuard {
             val w = Wait()
             starting = w
             main { start() }
-            if (w.await(8_000) != "ready") {
+            if (w.await(10_000) != "ready") {
                 println("ink-potoken: botguard didn't start (${w.value})")
-                cooldownUntil = nowMs() + 180_000L
+                starting = null
+                cooldownUntil = nowMs() + 30_000L
                 main { close() }
                 return@run null
             }
+            starting = null
         }
         val w = Wait()
         main {
@@ -133,11 +135,11 @@ object BotGuard {
                     PoTokenWebView.onObtainPoTokenResult(${quote(id)}, Array.prototype.join.call(poTokenU8, ","));
                 } catch (error) { PoTokenWebView.onObtainPoTokenError(${quote(id)}, error + "\n" + error.stack); }""", null)
         }
-        w.await(5_000).also {
+        w.await(6_000).also {
             if (it == null) {
                 println("ink-potoken: none for $id")
                 pending.remove(id)
-                cooldownUntil = nowMs() + 120_000L
+                cooldownUntil = nowMs() + 30_000L
             }
         }
     }

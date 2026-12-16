@@ -190,8 +190,16 @@ object AudioAnalysis {
         }
     }
 
+    private val clenRe = Regex("""[?&]clen=(\d+)""")
+
+    private fun fullStreamUrl(url: String): String {
+        if ("googlevideo.com" !in url || "range=" in url) return url
+        val len = clenRe.find(url)?.groupValues?.get(1)?.toLongOrNull() ?: return url
+        return if (len > 0L) "$url&range=0-${len - 1}" else url
+    }
+
     private suspend fun download(songId: String, url: String): String? {
-        val u = NSURL.URLWithString(url) ?: return null
+        val u = NSURL.URLWithString(fullStreamUrl(url)) ?: return null
         cacheDir.mkdirs()
         pruneCache()
         val key = keyFor(songId)
@@ -204,7 +212,13 @@ object AudioAnalysis {
                 val http = response as? NSHTTPURLResponse
                 val code = http?.statusCode?.toInt() ?: 200
                 if (code == 429) {
+                    Tube.invalidateStream(songId)
                     guard.run { attempts[songId] = 3 }
+                    cont.resume(null)
+                    return@downloadTaskWithURL
+                }
+                if (code == 403 || code == 410) {
+                    Tube.invalidateStream(songId)
                     cont.resume(null)
                     return@downloadTaskWithURL
                 }

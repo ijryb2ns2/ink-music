@@ -108,34 +108,70 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
         runCatching { js.solve(got.playerUrl ?: return, guard.run { code } ?: return, null, "warm") }
     }
 
-    // the web player's turned away or stalled: the fast visionOS path first until healthy again
+    // track per-video failed clients so retrying a failed visionos/ios stream tries web instead of locking web out
     private var webMisses = 0
     private var webCooldownUntilMs = 0L
     private val preferVisionIds = HashSet<String>()
+    private val lastClientByVideo = HashMap<String, String>()
+    private val rejectedClients = HashMap<String, MutableSet<String>>()
 
     /** Marks a stream returned for [videoId] as rejected by the player so retries prefer another client. */
     fun markStreamRejected(videoId: String) = guard.run {
-        preferVisionIds += videoId
-        if (preferVisionIds.size > 128) preferVisionIds.clear()
-        webMisses += 1
-        webCooldownUntilMs = maxOf(webCooldownUntilMs, nowMs() + 300_000L)
+        val failedClient = lastClientByVideo[videoId]
+        if (failedClient != null) {
+            if (rejectedClients.size > 128) rejectedClients.clear()
+            rejectedClients.getOrPut(videoId) { HashSet() } += failedClient
+        }
+        if (failedClient == "web") {
+            preferVisionIds += videoId
+            if (preferVisionIds.size > 128) preferVisionIds.clear()
+            webMisses += 1
+            if (webMisses >= 2) {
+                webCooldownUntilMs = maxOf(webCooldownUntilMs, nowMs() + 60_000L)
+            }
+        }
     }
 
     // signed in, use the web player first only when already warmed & healthy; otherwise fast visionOS first
     fun stream(videoId: String, preferAnonymous: Boolean = false): Stream? {
         val t0 = nowMs()
-        val (webFirst, allowWeb) = guard.run {
+        val (webFirst, allowWeb, skip) = guard.run {
             val now = nowMs()
             val blocked = videoId in preferVisionIds
             val warmed = t != null && session != null && code != null
             val ready = signed != null && !preferAnonymous && warmed && webMisses == 0 && now >= webCooldownUntilMs && !blocked
             val canTryWeb = signed != null && !preferAnonymous && !blocked && now >= webCooldownUntilMs
-            ready to canTryWeb
+            val s = rejectedClients[videoId]?.toSet().orEmpty()
+            Triple(ready, canTryWeb, s)
         }
-        val s = if (webFirst) {
-            web(videoId) ?: vision(videoId) ?: ios(videoId)
-        } else {
-            vision(videoId) ?: (if (allowWeb) web(videoId) else null) ?: ios(videoId)
+        fun tryOrder(skipSet: Set<String>): Pair<Stream, String>? {
+            if (webFirst && "web" !in skipSet) {
+                web(videoId)?.let { return it to "web" }
+            }
+            if ("vision" !in skipSet) {
+                vision(videoId)?.let { return it to "vision" }
+            }
+            if (allowWeb && !webFirst && "web" !in skipSet) {
+                web(videoId)?.let { return it to "web" }
+            }
+            if ("ios" !in skipSet) {
+                ios(videoId)?.let { return it to "ios" }
+            }
+            return null
+        }
+        val picked = tryOrder(skip) ?: if (skip.isNotEmpty()) {
+            guard.run {
+                rejectedClients.remove(videoId)
+                preferVisionIds.remove(videoId)
+            }
+            tryOrder(emptySet())
+        } else null
+        val s = picked?.first
+        if (picked != null) {
+            guard.run {
+                if (lastClientByVideo.size > 256) lastClientByVideo.clear()
+                lastClientByVideo[videoId] = picked.second
+            }
         }
         log("$videoId: ${s?.how ?: "none"} in ${nowMs() - t0} ms")
         return s
@@ -225,51 +261,67 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
         }
         val pick = aac(answer) ?: return null
         val link = pick.optString("url").ifEmpty { return null }
-        if (!opens(link, pick.optString("contentLength").toLongOrNull())) return null.also { log("$videoId: visionos turned away"); dropVisitor() }
+        val probeCode = probe(link, pick.optString("contentLength").toLongOrNull())
+        if (probeCode !in 200..206) {
+            log("$videoId: visionos turned away ($probeCode)")
+            if (probeCode == 403 || probeCode == 410) dropVisitor()
+            return null
+        }
         Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, "visionos", durationMs(answer, pick)).also { log("$videoId: visionos, itag ${pick.optInt("itag")} ${it.kbps} kbps") }
     }.onFailure { log("$videoId visionos: $it") }.getOrNull()
 
-    private fun web(videoId: String): Stream? = webTried(videoId).also { s ->
+    private data class WebAttempt(val stream: Stream? = null, val clientIssue: Boolean = false)
+
+    private fun web(videoId: String): Stream? = webTried(videoId).also { res ->
         guard.run {
-            if (s != null) {
+            if (res.stream != null) {
                 webMisses = 0
                 webCooldownUntilMs = 0L
-            } else {
+            } else if (res.clientIssue) {
                 webMisses += 1
-                webCooldownUntilMs = maxOf(webCooldownUntilMs, nowMs() + 300_000L)
+                if (webMisses >= 2) {
+                    val waitMs = if (webMisses >= 4) 180_000L else 60_000L
+                    webCooldownUntilMs = maxOf(webCooldownUntilMs, nowMs() + waitMs)
+                }
             }
         }
-    }
+    }.stream
 
-    private fun webTried(videoId: String): Stream? = runCatching {
-        val (tube, s) = ready() ?: return null.also { log("$videoId: no session") }
-        val url = s.playerUrl ?: return null
+    private fun webTried(videoId: String): WebAttempt = runCatching {
+        val (tube, s) = ready() ?: return WebAttempt(clientIssue = true).also { log("$videoId: no session") }
+        val url = s.playerUrl ?: return WebAttempt(clientIssue = true)
         val pot = js.poToken(videoId)
         val answer = tube.player(videoId, sts, pot)
         val status = answer.optJSONObject("playabilityStatus")
         if (status?.optString("status") != "OK") {
             val st = status?.optString("status")
             val reason = status?.optString("reason")
-            if (isBotOrLimitReason(reason)) recordRateLimit(severe = true, "web $st")
-            return null.also { log("$videoId: $st $reason") }
+            val bot = isBotOrLimitReason(reason)
+            if (bot) recordRateLimit(severe = true, "web $st")
+            return WebAttempt(clientIssue = bot).also { log("$videoId: $st $reason") }
         }
-        val pick = aac(answer) ?: return null.also { log("$videoId: no aac") }
+        val pick = aac(answer) ?: return WebAttempt(clientIssue = false).also { log("$videoId: no aac") }
         val cipher = pick.optString("signatureCipher").takeIf { it.isNotEmpty() }?.split('&')?.associate { kv ->
             kv.substringBefore('=') to urlDecode(kv.substringAfter('='))
         }
-        var link = cipher?.get("url") ?: pick.optString("url").ifEmpty { return null }
+        var link = cipher?.get("url") ?: pick.optString("url").ifEmpty { return WebAttempt(clientIssue = false) }
         val n = Regex("[?&]n=([^&]+)").find(link)?.groupValues?.get(1)?.let(::urlDecode)
-        val (sig, nAnswer) = js.solve(url, code ?: return null, cipher?.get("s"), n) ?: return null.also { log("$videoId: the solver couldn't") }
-        if (cipher != null) link += "&" + (cipher["sp"] ?: "signature") + "=" + urlEncode(sig ?: return null)
+        val (sig, nAnswer) = js.solve(url, code ?: return WebAttempt(clientIssue = true), cipher?.get("s"), n)
+            ?: return WebAttempt(clientIssue = true).also { log("$videoId: the solver couldn't") }
+        if (cipher != null) link += "&" + (cipher["sp"] ?: "signature") + "=" + urlEncode(sig ?: return WebAttempt(clientIssue = true))
         if (n != null && nAnswer != null) link = link.replace("n=" + urlEncode(n), "n=" + urlEncode(nAnswer)).let { if (it == link) link.replace("n=$n", "n=$nAnswer") else it }
         streaming?.let { link += "&pot=" + urlEncode(it) }
         val how = "web, ${if (pot != null) "with" else "no"} poToken, ${if (cipher != null) "cipher" else "plain"}, n ${if (nAnswer != null) "solved" else "none"}"
-        if (!opens(link, pick.optString("contentLength").toLongOrNull())) return null.also {
-            log("$videoId: turned away ($how)")
-            if (pot != null && guard.run { webMisses } >= 1) reset()
+        val probeCode = probe(link, pick.optString("contentLength").toLongOrNull())
+        if (probeCode !in 200..206) {
+            log("$videoId: turned away ($how, code=$probeCode)")
+            if (pot != null && (probeCode == 403 || probeCode == 410)) reset()
+            return WebAttempt(clientIssue = probeCode == 403 || probeCode == 429)
         }
-        Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, how, durationMs(answer, pick)).also { log("$videoId: itag ${pick.optInt("itag")} ${it.kbps} kbps ($how)") }
-    }.onFailure { log("$videoId: $it") }.getOrNull()
+        val stream = Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, how, durationMs(answer, pick))
+            .also { log("$videoId: itag ${pick.optInt("itag")} ${it.kbps} kbps ($how)") }
+        WebAttempt(stream = stream)
+    }.onFailure { log("$videoId: $it") }.getOrElse { WebAttempt(clientIssue = false) }
 
     /** The iOS client's link, plain (no challenges): a music video's plays through with no token. */
     private fun ios(videoId: String): Stream? = runCatching {
@@ -281,7 +333,8 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
         val answer = JSONObject(r.text)
         val pick = aac(answer) ?: return null
         val link = pick.optString("url").ifEmpty { return null }
-        if (!opens(link, pick.optString("contentLength").toLongOrNull())) return null.also { log("$videoId: the ios client's turned away") }
+        val probeCode = probe(link, pick.optString("contentLength").toLongOrNull())
+        if (probeCode !in 200..206) return null.also { log("$videoId: the ios client's turned away ($probeCode)") }
         Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, "ios client", durationMs(answer, pick)).also { log("$videoId: ios client, ${it.kbps} kbps") }
     }.onFailure { log("$videoId ios: $it") }.getOrNull()
 
@@ -292,31 +345,39 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
 
     private fun rate(f: JSONObject) = f.optInt("averageBitrate").takeIf { it > 0 } ?: f.optInt("bitrate")
 
-    /** The best AAC audio a player answer offers. */
+    /** The best standard AAC audio a player answer offers (preferring default audio track & mp4a.40.2 over EC-3). */
     private fun aac(answer: JSONObject): JSONObject? {
         val formats = answer.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return null
-        return (0 until formats.length()).map { formats.getJSONObject(it) }.filter { it.optString("mimeType").startsWith("audio/mp4") }.maxByOrNull(::rate)
+        val mp4 = (0 until formats.length())
+            .map { formats.getJSONObject(it) }
+            .filter { it.optString("mimeType").startsWith("audio/mp4") }
+        if (mp4.isEmpty()) return null
+        val defaultTrack = mp4.filter {
+            val at = it.optJSONObject("audioTrack")
+            at == null || at.optBoolean("audioIsDefault", true)
+        }.ifEmpty { mp4 }
+        val nonDrc = defaultTrack.filter { !it.optBoolean("isDrc", false) }.ifEmpty { defaultTrack }
+        val aacLc = nonDrc.filter { "mp4a.40.2" in it.optString("mimeType") }
+        if (aacLc.isNotEmpty()) return aacLc.maxByOrNull(::rate)
+        val anyMp4a = nonDrc.filter { "mp4a" in it.optString("mimeType") }
+        if (anyMp4a.isNotEmpty()) return anyMp4a.maxByOrNull(::rate)
+        return nonDrc.maxByOrNull(::rate)
     }
 
     /**
-     * Whether a link gives its bytes: probe the middle when content length is known (a token-less song gives its
-     * first bytes then rejects the middle), avoiding a second round-trip when the middle already succeeds.
+     * Probes whether a link gives its bytes: checks the middle when content length is known (a token-less song gives its
+     * first bytes then rejects the middle), returning the HTTP status code or -1 on network error/timeout.
      */
-    private fun opens(url: String, length: Long?): Boolean = runCatching {
-        fun at(from: Long): Boolean {
-            val r = http(url, headers = mapOf("Range" to "bytes=$from-${from + 1}"), connectMs = 1_500, readMs = 1_500, follow = 3)
-            when (r.code) {
-                in 200..206 -> {
-                    recordHealthy()
-                    return true
-                }
-                429 -> recordRateLimit(severe = true, "stream 429")
-                403 -> recordRateLimit(severe = false, "stream 403")
-            }
-            return false
+    private fun probe(url: String, length: Long?): Int = runCatching {
+        val from = if (length != null && length >= 400_000) length / 2 else 0L
+        val r = http(url, headers = mapOf("Range" to "bytes=$from-${from + 1}"), connectMs = 3_500, readMs = 3_500, follow = 3)
+        when (r.code) {
+            in 200..206 -> recordHealthy()
+            429 -> recordRateLimit(severe = true, "stream 429")
+            403 -> recordRateLimit(severe = false, "stream 403")
         }
-        if (length != null && length >= 400_000) at(length / 2) else at(0)
-    }.getOrDefault(false)
+        r.code
+    }.getOrDefault(-1)
 
     companion object {
         private const val CPN = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"

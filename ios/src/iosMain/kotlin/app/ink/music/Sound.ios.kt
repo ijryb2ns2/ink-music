@@ -108,7 +108,9 @@ actual object Sound {
     private val stallObservers = arrayOfNulls<Any>(2)
     private var userPaused = false
     private var userSelectedTrack = false
-    private val retriedSongs = HashSet<String>()
+    private val retryCounts = HashMap<String, Int>()
+    private val fallbackOrigin = HashMap<String, Song>()
+    private var pendingResumeMs: Long = 0L
     private var watchJob: Job? = null
     private var fadeJob: Job? = null
     private var rideJob: Job? = null
@@ -435,7 +437,7 @@ actual object Sound {
         }
     }
 
-    actual fun jump(i: Int) { if (i in queue.indices && i != index) { userSelectedTrack = true; index = i; load() } }
+    actual fun jump(i: Int) { if (i in queue.indices && i != index) { userSelectedTrack = true; pendingResumeMs = 0L; index = i; load() } }
 
     actual fun repeat() { repeating = (repeating + 1) % 3; invalidatePlan(); tell() }
 
@@ -448,6 +450,9 @@ actual object Sound {
         moodJob?.cancel(); moodJob = null
         aheadJob?.cancel(); aheadJob = null
         userSelectedTrack = false
+        pendingResumeMs = 0L
+        retryCounts.clear()
+        fallbackOrigin.clear()
         clearAutoQueued()
         _queueMood.value = null
         _moodLoading.value = false
@@ -623,7 +628,9 @@ actual object Sound {
         _queueMood.value = null
         _moodLoading.value = false
         _moodStatus.value = null
-        retriedSongs.clear()
+        retryCounts.clear()
+        fallbackOrigin.clear()
+        pendingResumeMs = 0L
         cancelFade()
         userSelectedTrack = true
         queue = songs; this.index = index.coerceIn(0, songs.size - 1)
@@ -744,6 +751,7 @@ actual object Sound {
                 if (index != at || queue.getOrNull(index)?.id != base.id) return@launch
                 if (resolved != base) {
                     if (allowLive) markAutoQueued(resolved.id)
+                    fallbackOrigin[resolved.id] = base
                     val q = queue.toMutableList()
                     if (at in q.indices) q[at] = resolved
                     queue = q
@@ -773,9 +781,16 @@ actual object Sound {
                     if (userSelectedTrack) {
                         Automix.record("unavailable ${resolved.title.lowercase()}")
                         tell()
-                    } else if (index + 1 < queue.size) {
-                        index++
-                        load()
+                    } else {
+                        val nextIdx = nextIndex()
+                        if (nextIdx >= 0 && nextIdx != index) {
+                            Automix.record("skipped ${resolved.title.lowercase()}")
+                            index = nextIdx
+                            load()
+                        } else {
+                            Automix.record("unavailable ${resolved.title.lowercase()}")
+                            tell()
+                        }
                     }
                     return@launch
                 }
@@ -789,7 +804,12 @@ actual object Sound {
                         withDur
                     } ?: resolved
                 } else resolved
-                start(readySong, NSURL.URLWithString(link) ?: return@launch)
+                val nsUrl = NSURL.URLWithString(link)
+                if (nsUrl == null) {
+                    recoverFailedItem(readySong, null)
+                    return@launch
+                }
+                start(readySong, nsUrl)
                 if (SoundPrefs.preferAlbumVersion.value || allowLive) {
                     Here.work.launch {
                         val polished = Tube.preferAlbum(readySong, allowLiveToStudio = allowLive)
@@ -815,7 +835,20 @@ actual object Sound {
             return
         }
         val offlineUrl = Offline.filePath(s)?.let { NSURL.fileURLWithPath(it) }
-        val url = offlineUrl ?: Server.stream(s)?.let { NSURL.URLWithString(it) } ?: return
+        val url = offlineUrl ?: Server.stream(s)?.let { NSURL.URLWithString(it) }
+        if (url == null) {
+            println("ink-sound ${s.id}: no stream URL")
+            Automix.record("unavailable ${s.title.lowercase()}")
+            tell()
+            if (!userSelectedTrack) {
+                val nextIdx = nextIndex()
+                if (nextIdx >= 0 && nextIdx != index) {
+                    index = nextIdx
+                    load()
+                }
+            }
+            return
+        }
         start(s, url)
     }
 
@@ -824,12 +857,31 @@ actual object Sound {
         if (item != null && player.currentItem !== item) return
         if (fadeJob != null) cancelFade()
         AudioAnalysis.dropCached(s.id)
-        if (s.kind == "youtube" && Offline.filePath(s) == null && retriedSongs.add(s.id)) {
-            Tube.invalidateStream(s.id, rejected = true)
-            Automix.record("retrying ${s.title.lowercase()}")
-            load()
-            return
+        if (s.kind == "youtube" && Offline.filePath(s) == null) {
+            val attempts = retryCounts[s.id] ?: 0
+            if (attempts < 2) {
+                retryCounts[s.id] = attempts + 1
+                val curPos = position()
+                if (curPos > 2_000L) pendingResumeMs = curPos
+                Tube.invalidateStream(s.id, rejected = true)
+                Automix.record("retrying ${s.title.lowercase()}")
+                load()
+                return
+            }
+            val orig = fallbackOrigin.remove(s.id)
+            if (orig != null && orig.id != s.id) {
+                Tube.invalidateStream(s.id, rejected = true)
+                retryCounts.remove(orig.id)
+                pendingResumeMs = 0L
+                val q = queue.toMutableList()
+                if (index in q.indices) q[index] = orig
+                queue = q
+                Automix.record("trying original ${orig.title.lowercase()}")
+                load()
+                return
+            }
         }
+        pendingResumeMs = 0L
         if (userSelectedTrack) {
             Automix.record("couldn't play ${s.title.lowercase()}")
             player.pause()
@@ -899,6 +951,7 @@ actual object Sound {
         stallObservers[slot] = NSNotificationCenter.defaultCenter.addObserverForName(AVPlayerItemPlaybackStalledNotification, item, NSOperationQueue.mainQueue) { _ ->
             if (slot == active && !userPaused && player.currentItem === item && fadeJob == null) {
                 playAtSpeed(player)
+                watchBuffering(s, item)
             }
         }
     }
@@ -928,8 +981,15 @@ actual object Sound {
         attachEndObserver(active, item, s, url)
         player.volume = if (muted) 0f else 1f
         player.replaceCurrentItemWithPlayerItem(item)
-        // an episode carries on where it was left
-        if (s.kind == "episode") Podcasts.place(s.id).takeIf { it > 0 }?.let { player.seekToTime(CMTimeMakeWithSeconds(it / 1000.0, 600)) }
+        // an episode carries on where it was left; a stalled stream resumes where it dropped
+        if (s.kind == "episode") {
+            Podcasts.place(s.id).takeIf { it > 0 }?.let { player.seekToTime(CMTimeMakeWithSeconds(it / 1000.0, 600)) }
+        } else if (pendingResumeMs > 0L) {
+            val resumeAt = pendingResumeMs
+            pendingResumeMs = 0L
+            val tol = CMTimeMakeWithSeconds(0.25, 600)
+            player.seekToTime(CMTimeMakeWithSeconds(resumeAt / 1000.0, 600), toleranceBefore = tol, toleranceAfter = tol)
+        }
         playAtSpeed(player)
         tell()
         watchBuffering(s, item)
@@ -984,7 +1044,9 @@ actual object Sound {
         watchJob?.cancel()
         if (item == null) { watchJob = null; return }
         watchJob = scope.launch {
-            repeat(160) {
+            var anchorPos = position()
+            var stalledTicks = 0
+            repeat(240) {
                 delay(150)
                 if (queue.getOrNull(index)?.id != s.id || player.currentItem !== item) return@launch
                 if (item.status == AVPlayerItemStatusFailed) {
@@ -998,13 +1060,18 @@ actual object Sound {
                 }
                 tell()
                 if (player.timeControlStatus == AVPlayerTimeControlStatusPlaying || player.rate <= 0f) return@launch
-            }
-            if (s.kind != "station" && queue.getOrNull(index)?.id == s.id && player.currentItem === item &&
-                player.rate > 0f && player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate &&
-                position() <= 500L && fadeJob == null
-            ) {
-                println("ink-sound ${s.id}: buffered >24s without playback, recovering")
-                recoverFailedItem(s, item)
+                val curPos = position()
+                if (kotlin.math.abs(curPos - anchorPos) > 600L) {
+                    anchorPos = curPos
+                    stalledTicks = 0
+                } else if (player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) {
+                    stalledTicks += 1
+                    if (s.kind != "station" && fadeJob == null && stalledTicks >= 67) {
+                        println("ink-sound ${s.id}: buffered >10s at ${curPos}ms without progress, recovering")
+                        recoverFailedItem(s, item)
+                        return@launch
+                    }
+                }
             }
         }
     }
@@ -1629,30 +1696,47 @@ actual object Sound {
         aheadJob = Here.work.launch {
             if (!immediate) delay(350)
             if (queueEpoch != epoch || queue.getOrNull(index)?.id != activeId) return@launch
+            // Let a remote active track start playing before spending bandwidth/connections on look-ahead downloads
+            if (activeSong.kind == "youtube" && Offline.filePath(activeSong) == null && AudioAnalysis.cachedPath(activeSong.id) == null) {
+                var waited = 0
+                while (waited < 5_000 && queueEpoch == epoch && queue.getOrNull(index)?.id == activeId) {
+                    val curNow = _now.value
+                    if (curNow != null && curNow.song.id == activeId && curNow.moving) break
+                    delay(200)
+                    waited += 200
+                }
+                if (queueEpoch != epoch || queue.getOrNull(index)?.id != activeId) return@launch
+            }
             val nextSong = prepareAheadTrack(nextIdx)
 
-            // Concurrently warm +2 and +3 stream links (fast skipping & sequencer pool)
-            val warmIndices = (1..3).mapNotNull { offset ->
+            // Warm +2 and +3 stream links concurrently (lightweight lookup), then analyze +2 sequentially if AutoMix is on
+            val warmIndices = (1..2).mapNotNull { offset ->
                 val i = nextIdx + offset
                 i.takeIf { it in queue.indices && it != index }
             }
             if (warmIndices.isNotEmpty() && Tube.backoffRemainingMs() == 0L) {
-                coroutineScope {
+                val warmed = coroutineScope {
                     warmIndices.map { wi ->
                         async {
-                            if (queueEpoch != epoch) return@async
-                            val ws = queue.getOrNull(wi) ?: return@async
+                            if (queueEpoch != epoch) return@async null
+                            val ws = queue.getOrNull(wi) ?: return@async null
                             if (ws.kind == "youtube" && Offline.filePath(ws) == null) {
                                 val baseW = Tube.cachedAlbum(ws, allowLiveToStudio = isAutoQueued(ws.id))
                                 val link = runCatching { Tube.stream(baseW.id) }.getOrNull()
                                 if (link != null && Automix.mode.value == Automix.AUTOMIX && isAutoQueued(ws.id) &&
                                     AudioAnalysis.needsPrepare(baseW.id, needBeats = true)
                                 ) {
-                                    AudioAnalysis.prepare(baseW, link, needBeats = true) {}
+                                    return@async baseW to link
                                 }
                             }
+                            null
                         }
-                    }.forEach { it.await() }
+                    }.mapNotNull { it.await() }
+                }
+                if (queueEpoch == epoch && Automix.mode.value == Automix.AUTOMIX) {
+                    warmed.firstOrNull()?.let { (baseW, link) ->
+                        AudioAnalysis.prepare(baseW, link, needBeats = true) {}
+                    }
                 }
             }
 
@@ -1824,9 +1908,9 @@ actual object Sound {
     actual fun toggle() {
         if (player.rate > 0f) softPause() else softPlay()
     }
-    actual fun next() { if (index + 1 < queue.size) { userSelectedTrack = true; index++; load() } else if (repeating == Now.REPEAT_ALL && queue.isNotEmpty()) { userSelectedTrack = true; index = 0; load() } }
+    actual fun next() { if (index + 1 < queue.size) { userSelectedTrack = true; pendingResumeMs = 0L; index++; load() } else if (repeating == Now.REPEAT_ALL && queue.isNotEmpty()) { userSelectedTrack = true; pendingResumeMs = 0L; index = 0; load() } }
     actual fun previous() {
-        if (position() > 3_000 || index == 0) seek(0) else { userSelectedTrack = true; index--; load() }
+        if (position() > 3_000 || index == 0) seek(0) else { userSelectedTrack = true; pendingResumeMs = 0L; index--; load() }
     }
     actual fun seek(ms: Long) {
         if (fadeJob != null || rideJob != null) cancelFade()
@@ -1863,7 +1947,10 @@ actual object Sound {
         tickAt = t
         val s = heardOf ?: return
         if (heardMs >= 2_000L) userSelectedTrack = false
-        if (heardMs >= 5_000L) retriedSongs.remove(s.id)
+        if (heardMs >= 5_000L) {
+            retryCounts.remove(s.id)
+            fallbackOrigin.remove(s.id)
+        }
         if (s.kind == "episode" && player.timeControlStatus == AVPlayerTimeControlStatusPlaying && t - placeAt > 10_000) { placeAt = t; val p = position(); Here.work.launch { Podcasts.setPlace(s.id, p) } }
     }
 

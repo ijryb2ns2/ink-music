@@ -737,7 +737,7 @@ object Automix {
         val lyricClash = if (!vo.isNullOrEmpty() && !vn.isNullOrEmpty()) {
             Vocals.check(vo, out, speed, vn, entryBar, fade) { k ->
                 gains(k, holdPrelim, matched = true, cold = false, style = provisionalStyle)
-            }.clash
+            }.clash.toDouble()
         } else 0.0
         val vocalRisk = specClash > 0.22 || lyricClash > Vocals.MOST * 0.65
         val activeStyle = resolveStyle(

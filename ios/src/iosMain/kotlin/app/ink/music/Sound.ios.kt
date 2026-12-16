@@ -90,6 +90,7 @@ actual object Sound {
     private val _moodStatus = MutableStateFlow<MoodStatus?>(null)
     actual val moodStatus: StateFlow<MoodStatus?> = _moodStatus
     private var moodStatusSeq = 0L
+    private var queueEpoch = 0L
     private var moodJob: Job? = null
     private var aheadJob: Job? = null
     private var loadJob: Job? = null
@@ -326,15 +327,16 @@ actual object Sound {
     actual fun setQueueMood(mood: Tube.UpMood) {
         val seed = queue.getOrNull(index) ?: return
         if (seed.kind == "station" || seed.kind == "episode") return
+        val epoch = ++queueEpoch
         moodJob?.cancel()
         aheadJob?.cancel(); aheadJob = null
         _queueMood.value = mood
         _moodLoading.value = true
         _moodStatus.value = MoodStatus(mood, MoodStatus.State.LOADING, 0, ++moodStatusSeq)
         moodJob = scope.launch {
-            delay(320)
+            delay(200)
             val fresh = Here.off { runCatching { Tube.moodQueue(seed, mood, max = 35) }.getOrDefault(emptyList()) }
-            if (_queueMood.value != mood || queue.getOrNull(index)?.id != seed.id) {
+            if (queueEpoch != epoch || _queueMood.value != mood || queue.getOrNull(index)?.id != seed.id) {
                 _moodLoading.value = false
                 return@launch
             }
@@ -353,7 +355,7 @@ actual object Sound {
                     clearPreloaded()
                 }
                 invalidatePlan()
-                ahead()
+                ahead(immediate = true)
                 checkMix()
                 tell()
                 _moodStatus.value = MoodStatus(mood, MoodStatus.State.READY, upcoming.size, ++moodStatusSeq)
@@ -367,6 +369,7 @@ actual object Sound {
         if (SoundPrefs.avoidCoversAndAi.value == on) return
         SoundPrefs.setAvoidCoversAndAi(on)
         if (!on || queue.isEmpty()) return
+        queueEpoch++
         val kept = queue.take(index + 1)
         val upcoming = queue.drop(index + 1)
         val filtered = upcoming.filter { !Tube.isCoverOrAiSong(it) }
@@ -382,7 +385,7 @@ actual object Sound {
                 clearPreloaded()
             }
             invalidatePlan()
-            ahead()
+            ahead(immediate = true)
             checkMix()
             tell()
         }
@@ -402,6 +405,7 @@ actual object Sound {
         if (!_radio.value || toppingUp || queue.isEmpty() || queue.size - index > 5 || PlaceFilter.justYours.value) return
         val seed = queue.last().takeIf { it.kind != "station" && it.kind != "episode" } ?: return
         val activeMood = _queueMood.value
+        val epoch = queueEpoch
         toppingUp = true
         scope.launch {
             val more = Here.off {
@@ -410,7 +414,7 @@ actual object Sound {
                 }.getOrDefault(emptyList())
             }
             toppingUp = false
-            if (!_radio.value || queue.isEmpty()) return@launch
+            if (!_radio.value || queue.isEmpty() || queueEpoch != epoch) return@launch
             val avoidCoverAi = SoundPrefs.avoidCoversAndAi.value
             val have = queue.mapTo(HashSet()) { it.id }
             val haveKeys = queue.mapTo(HashSet()) {
@@ -435,6 +439,7 @@ actual object Sound {
     actual fun repeat() { repeating = (repeating + 1) % 3; invalidatePlan(); tell() }
 
     actual fun stop() {
+        queueEpoch++
         watchJob?.cancel(); watchJob = null
         loadJob?.cancel(); loadJob = null
         analysisJob?.cancel(); analysisJob = null
@@ -609,6 +614,7 @@ actual object Sound {
     actual fun play(songs: List<Song>, index: Int) {
         if (songs.isEmpty()) return
         start()
+        queueEpoch++
         moodJob?.cancel(); moodJob = null
         aheadJob?.cancel(); aheadJob = null
         clearAutoQueued()
@@ -1529,7 +1535,7 @@ actual object Sound {
      * 3) Warm +3/+4 stream links and motion art last.
      * Cancels any stale look-ahead jobs when the mood/queue changes.
      */
-    private fun ahead() {
+    private fun ahead(immediate: Boolean = false) {
         aheadJob?.cancel()
         val nextIdx = nextIndex()
         if (nextIdx < 0) {
@@ -1544,7 +1550,7 @@ actual object Sound {
         val activeId = queue.getOrNull(index)?.id
         aheadJob = Here.work.launch {
             // Let the active song resolve/start before spending network & CPU on upcoming tracks
-            delay(500)
+            if (!immediate) delay(500)
             if (queue.getOrNull(index)?.id != activeId) return@launch
             val nextSong = prepareAheadTrack(nextIdx)
             if (secondIdx >= 0 && secondIdx != index && secondIdx != nextIdx && Tube.backoffRemainingMs() == 0L) {

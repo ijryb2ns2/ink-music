@@ -77,9 +77,6 @@ fun App() {
             Offline.start()
             KeepLoved.start()
             Automix.loadSignatures()
-            TonePrefs.registerApplier { bass, mid, treble, space ->
-                AudioFilterBridge.driver?.setToneEq(bass, mid, treble, space)
-            }
             ListenBrainz.start(Here.dir)
             Tube.start()
             SpotifyHanded.start()

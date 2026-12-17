@@ -128,7 +128,7 @@ fun PageOver(
             Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(Ink.black.copy(alpha = 0.88f)))
             Row(Modifier.fillMaxWidth().height(CLOSE_ROW).background(Ink.black.copy(alpha = 0.88f)).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) {
-                    AnimatedVisibility(
+                    androidx.compose.animation.AnimatedVisibility(
                         visible = !stickyTitle.isNullOrBlank() && scrollFraction > 0.72f,
                         enter = fadeIn(tween(Motion.FADE)),
                         exit = fadeOut(tween(Motion.FADE)),

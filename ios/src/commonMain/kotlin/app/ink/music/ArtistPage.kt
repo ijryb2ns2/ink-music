@@ -254,7 +254,7 @@ fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
             }
             if (waiting) {
                 item(key = "artist-skeleton") {
-                    Box(Modifier.widthIn(max = 900.dp).fillMaxWidth().padding(horizontal = 20.dp, top = 8.dp)) {
+                    Box(Modifier.widthIn(max = 900.dp).fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 8.dp)) {
                         TracklistSkeleton(rows = 5, withLeadingNumber = true)
                     }
                 }

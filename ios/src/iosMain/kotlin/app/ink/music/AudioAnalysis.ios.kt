@@ -72,6 +72,14 @@ interface AudioCrossoverDriver {
 
 object AudioFilterBridge {
     var driver: AudioCrossoverDriver? = null
+        set(value) {
+            field = value
+            if (value != null) {
+                TonePrefs.registerApplier { bass, mid, treble, space ->
+                    value.setToneEq(bass, mid, treble, space)
+                }
+            }
+        }
 }
 
 /** Swift-backed neural Beat This! + vDSP onset phase-locked beat & downbeat detector. */

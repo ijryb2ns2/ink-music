@@ -486,6 +486,8 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
     private final class SlotControls {
         var lock = os_unfair_lock()
         var generation: UInt64 = 0
+        var tapResolvedGen: UInt64 = 0
+        var spareReadyGen: UInt64 = 0
         var targetHpHz: Float = 10
         var targetLpHz: Float = 20000
         var targetVocalCutDb: Float = 0
@@ -665,8 +667,108 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
 
     func isItemReady(item: AVPlayerItem, requireBuffered: Bool) -> Bool {
         guard item.status == .readyToPlay else { return false }
-        if requireBuffered && !item.isPlaybackLikelyToKeepUp { return false }
-        return true
+        if !requireBuffered || item.isPlaybackLikelyToKeepUp { return true }
+        // Even if isPlaybackLikelyToKeepUp momentarily flickers false, consider ready if >= 4s is buffered ahead
+        let curSec = CMTimeGetSeconds(item.currentTime())
+        guard curSec.isFinite else { return false }
+        for v in item.loadedTimeRanges {
+            let r = v.timeRangeValue
+            let start = CMTimeGetSeconds(r.start)
+            let end = start + CMTimeGetSeconds(r.duration)
+            if start.isFinite && end.isFinite && curSec >= start - 0.5 && (end - curSec) >= 4.0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    func isTapReady(slot: Int32) -> Bool {
+        let idx = slot == 0 ? 0 : 1
+        let c = slots[idx]
+        os_unfair_lock_lock(&c.lock)
+        let ready = c.generation == 0 || c.tapResolvedGen == c.generation
+        os_unfair_lock_unlock(&c.lock)
+        return ready
+    }
+
+    func isSpareReady(slot: Int32) -> Bool {
+        let idx = slot == 0 ? 0 : 1
+        let c = slots[idx]
+        os_unfair_lock_lock(&c.lock)
+        let ready = c.generation > 0 && c.spareReadyGen == c.generation
+        os_unfair_lock_unlock(&c.lock)
+        return ready
+    }
+
+    private func readSlotGen(_ c: SlotControls) -> (gen: UInt64, tapGen: UInt64) {
+        os_unfair_lock_lock(&c.lock)
+        let res = (c.generation, c.tapResolvedGen)
+        os_unfair_lock_unlock(&c.lock)
+        return res
+    }
+
+    private func markTapResolved(_ c: SlotControls, gen: UInt64) {
+        os_unfair_lock_lock(&c.lock)
+        if c.generation == gen { c.tapResolvedGen = gen }
+        os_unfair_lock_unlock(&c.lock)
+    }
+
+    private func markSpareReady(_ c: SlotControls, gen: UInt64) {
+        os_unfair_lock_lock(&c.lock)
+        if c.generation == gen { c.spareReadyGen = gen }
+        os_unfair_lock_unlock(&c.lock)
+    }
+
+    func prepareSpare(player: AVPlayer, item: AVPlayerItem, slot: Int32, seekSeconds: Double, rate: Float) {
+        let idx = slot == 0 ? 0 : 1
+        let controls = slots[idx]
+        os_unfair_lock_lock(&controls.lock)
+        let gen = controls.generation
+        controls.spareReadyGen = 0
+        os_unfair_lock_unlock(&controls.lock)
+
+        let clampedRate = max(0.5, min(2.0, rate))
+        Task { @MainActor in
+            // 1. Wait up to 3s for MTAudioProcessingTap attach so audioMix is set BEFORE seek & preroll
+            for _ in 0..<120 {
+                let st = readSlotGen(controls)
+                if st.gen != gen || player.currentItem !== item || item.status == .failed { return }
+                if st.tapGen == gen { break }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+            // 2. Wait up to 6s for AVPlayer & AVPlayerItem readyToPlay
+            for _ in 0..<240 {
+                let st = readSlotGen(controls)
+                if st.gen != gen || player.currentItem !== item || item.status == .failed { return }
+                if player.status == .readyToPlay && item.status == .readyToPlay { break }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+            guard player.status == .readyToPlay, player.currentItem === item, item.status == .readyToPlay else { return }
+
+            // 3. Seek cleanly to target entry point if needed
+            if seekSeconds > 0.05 {
+                let target = CMTimeMakeWithSeconds(seekSeconds, preferredTimescale: 600)
+                let tol = CMTimeMakeWithSeconds(0.05, preferredTimescale: 600)
+                _ = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                    player.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { finished in
+                        cont.resume(returning: finished)
+                    }
+                }
+            }
+            guard readSlotGen(controls).gen == gen, player.status == .readyToPlay, player.currentItem === item, item.status == .readyToPlay else { return }
+
+            // 4. Preroll CoreAudio decoder & tap buffers while paused so play() starts on frame 0 with zero stutter
+            if player.rate == 0 {
+                _ = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                    player.preroll(atRate: clampedRate) { ok in
+                        cont.resume(returning: ok)
+                    }
+                }
+            }
+            if readSlotGen(controls).gen == gen && player.currentItem === item && item.status == .readyToPlay {
+                markSpareReady(controls, gen: gen)
+            }
+        }
     }
 
     func attach(item: AVPlayerItem, slot: Int32) {
@@ -675,6 +777,8 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         os_unfair_lock_lock(&controls.lock)
         controls.generation &+= 1
         let gen = controls.generation
+        controls.tapResolvedGen = 0
+        controls.spareReadyGen = 0
         controls.targetHpHz = 10
         controls.targetLpHz = 20000
         controls.targetVocalCutDb = 0
@@ -692,12 +796,12 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
 
         Task {
             guard let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
-                  let track = tracks.first else { return }
+                  let track = tracks.first else {
+                markTapResolved(controls, gen: gen)
+                return
+            }
 
-            os_unfair_lock_lock(&controls.lock)
-            let stillCurrent = controls.generation == gen
-            os_unfair_lock_unlock(&controls.lock)
-            guard stillCurrent else { return }
+            guard readSlotGen(controls).gen == gen else { return }
 
             let processor = TapProcessor(controls: controls, tone: toneControls, generation: gen)
             let unmanaged = Unmanaged.passRetained(processor)
@@ -720,6 +824,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             )
             guard status == noErr, let tap = tapOpt else {
                 unmanaged.release()
+                markTapResolved(controls, gen: gen)
                 return
             }
             #else
@@ -732,6 +837,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             )
             guard status == noErr, let tap = tapUnmanaged?.takeRetainedValue() else {
                 unmanaged.release()
+                markTapResolved(controls, gen: gen)
                 return
             }
             #endif
@@ -741,11 +847,12 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             let mix = AVMutableAudioMix()
             mix.inputParameters = [params]
             await MainActor.run {
-                os_unfair_lock_lock(&controls.lock)
-                let activeNow = controls.generation == gen
-                os_unfair_lock_unlock(&controls.lock)
+                let activeNow = readSlotGen(controls).gen == gen
                 if activeNow && item.status != .failed {
                     item.audioMix = mix
+                }
+                if activeNow {
+                    markTapResolved(controls, gen: gen)
                 }
             }
         }

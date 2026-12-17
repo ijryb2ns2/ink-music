@@ -20,6 +20,7 @@ import platform.AVFoundation.AVAssetReaderStatusReading
 import platform.AVFoundation.AVAssetReaderTrackOutput
 import platform.AVFoundation.AVAssetTrack
 import platform.AVFoundation.AVMediaTypeAudio
+import platform.AVFoundation.AVPlayer
 import platform.AVFoundation.AVPlayerItem
 import platform.AVFoundation.AVURLAsset
 import platform.AVFoundation.AVURLAssetPreferPreciseDurationAndTimingKey
@@ -68,6 +69,9 @@ interface AudioCrossoverDriver {
     fun setToneEq(bassDb: Float, midDb: Float, trebleDb: Float, spaceWet: Float)
     fun pitchLatencyMs(slot: Int): Double
     fun isItemReady(item: AVPlayerItem, requireBuffered: Boolean): Boolean
+    fun isTapReady(slot: Int): Boolean
+    fun isSpareReady(slot: Int): Boolean
+    fun prepareSpare(player: AVPlayer, item: AVPlayerItem, slot: Int, seekSeconds: Double, rate: Float)
 }
 
 object AudioFilterBridge {
@@ -106,8 +110,10 @@ object AudioAnalysis {
     private val downloadGate = Semaphore(2)
     private val analysisGate = Semaphore(1)
     private val endsMap = HashMap<String, Automix.Ends>()
+    private val pathCache = HashMap<String, String?>()
     private val inFlight = HashSet<String>()
     private val attempts = HashMap<String, Int>()
+    private var lastPruneAt = 0L
     private val cacheDir get() = File(Here.dir, "mix-cache")
 
     fun endsOf(songId: String): Automix.Ends? = guard.run { endsMap[songId] }
@@ -123,12 +129,27 @@ object AudioAnalysis {
     private fun keyFor(songId: String): String = sha1(songId.encodeToByteArray()).hex().take(24)
 
     fun cachedPath(songId: String): String? {
+        guard.run {
+            if (songId in pathCache) {
+                val hit = pathCache[songId]
+                if (hit != null) return hit
+                return null
+            }
+        }
         val key = keyFor(songId)
+        var found: String? = null
         for (ext in EXTS) {
             val f = File(cacheDir, "$key.$ext")
-            if (f.exists() && f.length() > 16_384L) return f.getPath()
+            if (f.exists() && f.length() > 16_384L) {
+                found = f.getPath()
+                break
+            }
         }
-        return null
+        guard.run {
+            if (pathCache.size > 200) pathCache.clear()
+            pathCache[songId] = found
+        }
+        return found
     }
 
     fun dropCached(songId: String) {
@@ -137,6 +158,7 @@ object AudioAnalysis {
             runCatching { File(cacheDir, "$key.$ext").delete() }
         }
         guard.run {
+            pathCache.remove(songId)
             endsMap.remove(songId)
             attempts.remove(songId)
         }
@@ -192,7 +214,10 @@ object AudioAnalysis {
                 onReady()
             } else {
                 // Remove unreadable/corrupt mix-cache file (never delete permanent Offline files)
-                if (localOnly == null) runCatching { File(path).delete() }
+                if (localOnly == null) {
+                    runCatching { File(path).delete() }
+                    guard.run { pathCache.remove(s.id) }
+                }
                 guard.run { attempts[s.id] = (attempts[s.id] ?: 0) + 1 }
             }
         } finally {
@@ -255,7 +280,9 @@ object AudioAnalysis {
                 runCatching { fm.removeItemAtURL(destUrl, null) }
                 val moved = fm.moveItemAtURL(tmpUrl, destUrl, null)
                 if (moved && destFile.exists() && destFile.length() in 16_384L..MAX_FILE_BYTES) {
-                    cont.resume(destFile.getPath())
+                    val p = destFile.getPath()
+                    guard.run { pathCache[songId] = p }
+                    cont.resume(p)
                 } else {
                     destFile.delete()
                     cont.resume(null)
@@ -267,14 +294,22 @@ object AudioAnalysis {
     }
 
     private fun pruneCache() {
+        val now = nowMs()
+        if (now - lastPruneAt < 60_000L) return
+        lastPruneAt = now
         val files = cacheDir.listFiles()?.toList().orEmpty()
         var total = files.sumOf { it.length() }
         if (total <= MAX_CACHE_BYTES) return
+        var pruned = false
         for (f in files.sortedBy { it.lastModified() }) {
             if (total <= MAX_CACHE_BYTES * 3 / 4) break
             val len = f.length()
-            if (f.delete()) total -= len
+            if (f.delete()) {
+                total -= len
+                pruned = true
+            }
         }
+        if (pruned) guard.run { pathCache.clear() }
     }
 
     private fun detectBeats(pcm: FloatArray, startMs: Long): Automix.Beats? {

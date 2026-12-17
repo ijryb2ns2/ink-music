@@ -129,13 +129,15 @@ object AudioAnalysis {
     private fun keyFor(songId: String): String = sha1(songId.encodeToByteArray()).hex().take(24)
 
     fun cachedPath(songId: String): String? {
+        var hit = false
+        var cached: String? = null
         guard.run {
             if (songId in pathCache) {
-                val hit = pathCache[songId]
-                if (hit != null) return hit
-                return null
+                hit = true
+                cached = pathCache[songId]
             }
         }
+        if (hit) return cached
         val key = keyFor(songId)
         var found: String? = null
         for (ext in EXTS) {

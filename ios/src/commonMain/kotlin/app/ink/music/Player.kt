@@ -91,6 +91,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -1388,8 +1389,9 @@ private fun Scrubber(
                     drawRect(accent, Offset((w * frac - ks / 2).coerceIn(0f, (w - ks).coerceAtLeast(0f)), y + linePx / 2 - ks / 2), Size(ks, ks))
                 }
             }
-            if (fxEnabled && n.duration > 0 && abStart != null && activeThrough == null) {
-                val ax = w * (abStart!!.toFloat() / n.duration).coerceIn(0f, 1f)
+            val abA = abStart
+            if (fxEnabled && n.duration > 0 && abA != null && activeThrough == null) {
+                val ax = w * (abA.toFloat() / n.duration).coerceIn(0f, 1f)
                 drawRect(Ink.ink, Offset(ax - 1.dp.toPx(), y - 5.dp.toPx()), Size(2.dp.toPx(), 10.dp.toPx()))
                 abEnd?.let { b ->
                     val bx = w * (b.toFloat() / n.duration).coerceIn(0f, 1f)
@@ -2640,7 +2642,7 @@ private fun StandByClockOverlay(
     val ends = remember(n.song.id, endsVer) { Automix.endsOf(n.song.id) }
     val bpm = ends?.tail?.takeIf { it.sure >= Beat.SURE }?.bpm ?: ends?.head?.takeIf { it.sure >= Beat.SURE }?.bpm
     val key = ends?.tailKey?.camelot ?: ends?.headKey?.camelot
-    val currentLine = lyric?.lines?.getOrNull(lyric.now)?.words?.takeIf { it.isNotBlank() }
+    val currentLine = lyric?.lines?.getOrNull(lyric.index)?.words?.takeIf { it.isNotBlank() }
 
     Box(
         Modifier.fillMaxSize()

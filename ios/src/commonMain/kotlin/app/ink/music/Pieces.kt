@@ -712,10 +712,12 @@ fun LiveFxConsole(
             Spacer(Modifier.width(4.dp))
             Word("+", pixel(14.sp, Ink.mid), touch = 6.dp) { LiveFx.setKeyShift((keyShift + 1f).roundToInt().toFloat()) }
             Spacer(Modifier.weight(1f))
+            val a = abStart
+            val b = abEnd
             val abLabel = when {
-                abStart == null -> "LOOP: SET A"
-                abEnd == null -> "A ${clock(abStart)} · SET B"
-                else -> "${clock(abStart)}-${clock(abEnd)} · CLR"
+                a == null -> "LOOP: SET A"
+                b == null -> "A ${clock(a)} · SET B"
+                else -> "${clock(a)}-${clock(b)} · CLR"
             }
             Word(
                 abLabel,

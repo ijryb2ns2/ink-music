@@ -638,6 +638,65 @@ actual object Sound {
         load()
     }
 
+    actual fun playMixRadio(seed: Song, pool: List<Song>) {
+        if (seed.kind == "station" || seed.kind == "episode") return
+        start()
+        if (Automix.mode.value == Automix.OFF) Automix.setMode(Automix.AUTOMIX)
+        val combined = (pool + Loved.all(Tube.library.value?.liked.orEmpty()) + Offline.songs.value)
+            .filter { it.kind != "station" && it.kind != "episode" && !Blocked.isBlocked(it) }
+            .distinctBy { it.id }
+        val built = Automix.buildMixRadioQueue(seed, combined, limit = 25)
+        val sig = Automix.signatureOf(seed.id)
+        val sigText = listOfNotNull(
+            sig?.bpm?.takeIf { it > 0 }?.let { "$it bpm" },
+            sig?.camelot?.lowercase(),
+        ).joinToString(" · ")
+        val cur = _now.value
+        if (cur != null && cur.song.id == seed.id && queue.isNotEmpty() && index in queue.indices) {
+            val head = queue.take((index + 1).coerceAtMost(queue.size))
+            val tail = built.drop(1).filter { t -> head.none { it.id == t.id } }
+            clearAutoQueued()
+            markAutoQueued(tail.map { it.id })
+            queueEpoch++
+            lastSequencedKey = null
+            queue = head + tail
+            shuffled = false; ordered = null
+            if (preloadedId != null) clearPreloaded()
+            invalidatePlan()
+            tell()
+            ahead(immediate = true)
+            checkMix()
+            Automix.record("mix radio (${tail.size} tracks)${if (sigText.isNotEmpty()) " · $sigText" else ""}")
+        } else {
+            play(built, 0)
+            markAutoQueued(built.drop(1).map { it.id })
+            Automix.record("mix radio: ${seed.title.lowercase()}${if (sigText.isNotEmpty()) " · $sigText" else ""}")
+        }
+        if (built.size < 8 && seed.kind == "youtube" && !PlaceFilter.justYours.value) {
+            radio(true)
+            val epoch = queueEpoch
+            Here.work.launch {
+                val avoidCoverAi = SoundPrefs.avoidCoversAndAi.value
+                val more = runCatching { Tube.moodQueue(seed, _queueMood.value ?: Tube.UpMood.ALL, max = 30) }.getOrDefault(emptyList())
+                    .filter { !Blocked.isBlocked(it) && (!avoidCoverAi || !Tube.isCoverOrAiSong(it)) }
+                if (more.isEmpty()) return@launch
+                scope.launch {
+                    if (queueEpoch != epoch) return@launch
+                    val curIds = queue.mapTo(HashSet()) { it.id }
+                    val add = more.filter { it.id !in curIds }
+                    if (add.isNotEmpty()) {
+                        markAutoQueued(add.map { it.id })
+                        queue = queue + add
+                        ordered = null
+                        invalidatePlan()
+                        tell()
+                        ahead(immediate = true)
+                    }
+                }
+            }
+        }
+    }
+
     private fun clearPreloaded() {
         outgoing.pause()
         outgoing.rate = 1f

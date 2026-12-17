@@ -179,6 +179,75 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         }
     }
 
+    /// Audio EQ Cookbook low-shelf / high-shelf biquad for live user tone shaping (zero allocations).
+    private final class ShelfBiquadState {
+        var b0: Float = 1
+        var b1: Float = 0
+        var b2: Float = 0
+        var a1: Float = 0
+        var a2: Float = 0
+        var z1 = [Float](repeating: 0, count: 8)
+        var z2 = [Float](repeating: 0, count: 8)
+        var active = false
+
+        func reset() {
+            for i in 0..<8 {
+                z1[i] = 0
+                z2[i] = 0
+            }
+        }
+
+        func configureShelf(highShelf: Bool, freq: Double, gainDb: Double, sampleRate: Double) {
+            if abs(gainDb) <= 0.1 || sampleRate <= 0 {
+                if active { reset() }
+                active = false
+                return
+            }
+            let fc = min(max(freq, 40.0), sampleRate * 0.45)
+            let clampedGain = min(max(gainDb, -9.0), 9.0)
+            let a = pow(10.0, clampedGain / 40.0)
+            let w0 = 2.0 * Double.pi * fc / sampleRate
+            let cosW0 = cos(w0)
+            let sinW0 = sin(w0)
+            let sqrtA2 = 2.0 * sqrt(a) * (sinW0 / 2.0 * 2.0.squareRoot())
+            let a0: Double
+            if highShelf {
+                a0 = (a + 1.0) - (a - 1.0) * cosW0 + sqrtA2
+                b0 = Float((a * ((a + 1.0) + (a - 1.0) * cosW0 + sqrtA2)) / a0)
+                b1 = Float((-2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0)) / a0)
+                b2 = Float((a * ((a + 1.0) + (a - 1.0) * cosW0 - sqrtA2)) / a0)
+                a1 = Float((2.0 * ((a - 1.0) - (a + 1.0) * cosW0)) / a0)
+                a2 = Float(((a + 1.0) - (a - 1.0) * cosW0 - sqrtA2) / a0)
+            } else {
+                a0 = (a + 1.0) + (a - 1.0) * cosW0 + sqrtA2
+                b0 = Float((a * ((a + 1.0) - (a - 1.0) * cosW0 + sqrtA2)) / a0)
+                b1 = Float((2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0)) / a0)
+                b2 = Float((a * ((a + 1.0) - (a - 1.0) * cosW0 - sqrtA2)) / a0)
+                a1 = Float((-2.0 * ((a - 1.0) + (a + 1.0) * cosW0)) / a0)
+                a2 = Float(((a + 1.0) + (a - 1.0) * cosW0 - sqrtA2) / a0)
+            }
+            if !active { reset() }
+            active = true
+        }
+
+        @inline(__always)
+        func processSample(_ x: Float, ch: Int) -> Float {
+            guard ch >= 0 && ch < 8 else { return x.isFinite ? x : 0 }
+            if !x.isFinite {
+                reset()
+                return 0
+            }
+            let y = b0 * x + z1[ch]
+            z1[ch] = b1 * x - a1 * y + z2[ch]
+            z2[ch] = b2 * x - a2 * y
+            if !y.isFinite || !z1[ch].isFinite || !z2[ch].isFinite {
+                reset()
+                return x
+            }
+            return y
+        }
+    }
+
     /// Lily-ios inspired damped stereo echo loop: cascaded 2-stage 4 kHz low-pass + 150 Hz high-pass damping per repeat.
     private final class StereoEchoState {
         static let maxDelay = 65536 // power of 2 (~1.36 s at 48 kHz)
@@ -438,14 +507,26 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var preparedPitchCh: Int = 0
     }
 
+    private final class ToneControls {
+        var lock = os_unfair_lock()
+        var bassDb: Float = 0
+        var midDb: Float = 0
+        var trebleDb: Float = 0
+        var spaceWet: Float = 0
+    }
+
     /// Isolated DSP processor owned 1:1 by a single MTAudioProcessingTap (created in attach, released in tapFinalize).
     private final class TapProcessor {
         unowned let controls: SlotControls
+        unowned let tone: ToneControls
         let generation: UInt64
 
         var appliedHpHz: Float = -1
         var appliedLpHz: Float = -1
         var appliedVocalCutDb: Float = -999
+        var appliedUserBassDb: Float = -999
+        var appliedUserMidDb: Float = -999
+        var appliedUserTrebleDb: Float = -999
         var lastHpHz: Float = 10
         var lastLpHz: Float = 20000
         var lastVocalCutDb: Float = 0
@@ -460,6 +541,10 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var lastPitchSemitones: Float = 0
         var lastPitchEngaged: Bool = false
         var wasPitchEngaged: Bool = false
+        var lastUserBassDb: Float = 0
+        var lastUserMidDb: Float = 0
+        var lastUserTrebleDb: Float = 0
+        var lastUserSpaceWet: Float = 0
 
         var sampleRate: Double = 44100
         var isFloat: Bool = true
@@ -471,17 +556,31 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         let hp = TptFilter4State()
         let lp = TptFilter4State()
         let vocalBell = PeakingBiquadState()
+        let userBass = ShelfBiquadState()
+        let userMid = PeakingBiquadState()
+        let userTreble = ShelfBiquadState()
         let echo = StereoEchoState()
         let reverb = StereoReverbState()
         let repeater = BeatRepeaterState()
 
-        init(controls: SlotControls, generation: UInt64) {
+        init(controls: SlotControls, tone: ToneControls, generation: UInt64) {
             self.controls = controls
+            self.tone = tone
             self.generation = generation
         }
     }
 
     private let slots = [SlotControls(), SlotControls()]
+    private let toneControls = ToneControls()
+
+    func setToneEq(bassDb: Float, midDb: Float, trebleDb: Float, spaceWet: Float) {
+        os_unfair_lock_lock(&toneControls.lock)
+        toneControls.bassDb = min(max(bassDb, -9), 9)
+        toneControls.midDb = min(max(midDb, -9), 9)
+        toneControls.trebleDb = min(max(trebleDb, -9), 9)
+        toneControls.spaceWet = min(max(spaceWet, 0), 0.40)
+        os_unfair_lock_unlock(&toneControls.lock)
+    }
 
     func setCutoffs(slot: Int32, highPassHz: Float, lowPassHz: Float) {
         let idx = slot == 0 ? 0 : 1
@@ -600,7 +699,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             os_unfair_lock_unlock(&controls.lock)
             guard stillCurrent else { return }
 
-            let processor = TapProcessor(controls: controls, generation: gen)
+            let processor = TapProcessor(controls: controls, tone: toneControls, generation: gen)
             let unmanaged = Unmanaged.passRetained(processor)
             var callbacks = MTAudioProcessingTapCallbacks(
                 version: kMTAudioProcessingTapCallbacksVersion_0,
@@ -674,6 +773,9 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         proc.hp.reset()
         proc.lp.reset()
         proc.vocalBell.reset()
+        proc.userBass.reset()
+        proc.userMid.reset()
+        proc.userTreble.reset()
         proc.echo.reset()
         proc.echo.configure(sampleRate: sr)
         proc.reverb.reset()
@@ -682,9 +784,16 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         proc.appliedHpHz = -1
         proc.appliedLpHz = -1
         proc.appliedVocalCutDb = -999
+        proc.appliedUserBassDb = -999
+        proc.appliedUserMidDb = -999
+        proc.appliedUserTrebleDb = -999
         proc.lastHpHz = 10
         proc.lastLpHz = 20000
         proc.lastVocalCutDb = 0
+        proc.lastUserBassDb = 0
+        proc.lastUserMidDb = 0
+        proc.lastUserTrebleDb = 0
+        proc.lastUserSpaceWet = 0
         proc.lastReverbWet = 0
         proc.lastReverbDecay = 0.72
         proc.lastRepeaterMix = 0
@@ -728,6 +837,9 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         proc.hp.reset()
         proc.lp.reset()
         proc.vocalBell.reset()
+        proc.userBass.reset()
+        proc.userMid.reset()
+        proc.userTreble.reset()
         proc.echo.reset()
         proc.reverb.reset()
         proc.repeater.reset()
@@ -781,6 +893,14 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         // If this tap belongs to an already-replaced item, pass source audio through unmodified
         if isStale { return }
 
+        if os_unfair_lock_trylock(&proc.tone.lock) {
+            proc.lastUserBassDb = proc.tone.bassDb
+            proc.lastUserMidDb = proc.tone.midDb
+            proc.lastUserTrebleDb = proc.tone.trebleDb
+            proc.lastUserSpaceWet = proc.tone.spaceWet
+            os_unfair_lock_unlock(&proc.tone.lock)
+        }
+
         let hpHz = proc.lastHpHz
         let lpHz = proc.lastLpHz
         let vocalCutDb = proc.lastVocalCutDb
@@ -788,12 +908,15 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         let echoWet = proc.lastEchoWet
         let echoDelayMs = proc.lastEchoDelayMs
         let echoFeedback = proc.lastEchoFeedback
-        let reverbWet = proc.lastReverbWet
-        let reverbDecay = proc.lastReverbDecay
+        let reverbWet = max(proc.lastReverbWet, proc.lastUserSpaceWet)
+        let reverbDecay = proc.lastReverbWet > 0.002 ? proc.lastReverbDecay : 0.62
         let repeaterMix = proc.lastRepeaterMix
         let repeaterSliceMs = proc.lastRepeaterSliceMs
         let pitchSemitones = proc.lastPitchSemitones
         let pitchEngaged = proc.lastPitchEngaged
+        let userBassDb = proc.lastUserBassDb
+        let userMidDb = proc.lastUserMidDb
+        let userTrebleDb = proc.lastUserTrebleDb
 
         if hpHz != proc.appliedHpHz {
             proc.hp.configureHighPass(freq: Double(hpHz), sampleRate: proc.sampleRate)
@@ -806,6 +929,18 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         if abs(vocalCutDb - proc.appliedVocalCutDb) > 0.05 {
             proc.vocalBell.configurePeaking(freq: 2200.0, q: 1.1, gainDb: Double(vocalCutDb), sampleRate: proc.sampleRate)
             proc.appliedVocalCutDb = vocalCutDb
+        }
+        if abs(userBassDb - proc.appliedUserBassDb) > 0.05 {
+            proc.userBass.configureShelf(highShelf: false, freq: 115.0, gainDb: Double(userBassDb), sampleRate: proc.sampleRate)
+            proc.appliedUserBassDb = userBassDb
+        }
+        if abs(userMidDb - proc.appliedUserMidDb) > 0.05 {
+            proc.userMid.configurePeaking(freq: 2000.0, q: 0.9, gainDb: Double(userMidDb), sampleRate: proc.sampleRate)
+            proc.appliedUserMidDb = userMidDb
+        }
+        if abs(userTrebleDb - proc.appliedUserTrebleDb) > 0.05 {
+            proc.userTreble.configureShelf(highShelf: true, freq: 8500.0, gainDb: Double(userTrebleDb), sampleRate: proc.sampleRate)
+            proc.appliedUserTrebleDb = userTrebleDb
         }
 
         let buffers = UnsafeMutableAudioBufferListPointer(bufferListInOut)
@@ -864,6 +999,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         let doHp = proc.hp.active
         let doLp = proc.lp.active
         let doVocal = proc.vocalBell.active
+        let doTone = proc.userBass.active || proc.userMid.active || proc.userTreble.active
         let doEcho = echoWet > 0.002 || dryGain < 0.998 || proc.echo.active
         let doReverb = reverbWet > 0.002
         let doRepeater = repeaterMix > 0.002
@@ -871,7 +1007,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         if !doReverb && proc.reverb.active { proc.reverb.reset() }
         if !doRepeater { proc.repeater.reset() }
         if doReverb && !proc.reverb.active { proc.reverb.active = true }
-        guard doHp || doLp || doVocal || doEcho || doReverb || doRepeater else { return }
+        guard doHp || doLp || doVocal || doTone || doEcho || doReverb || doRepeater else { return }
 
         let sliceSamples = max(256, min(BeatRepeaterState.maxCap - 128, Int(Double(repeaterSliceMs) * proc.sampleRate / 1000.0)))
         if doEcho && !proc.echo.active { proc.echo.active = true }
@@ -893,6 +1029,9 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                         let ptr = raw.assumingMemoryBound(to: Float.self)
                         var s = ptr[i]
                         s = proc.repeater.processSample(s, ch: ch, mix: repeaterMix, sliceSamples: sliceSamples)
+                        if proc.userBass.active { s = proc.userBass.processSample(s, ch: ch) }
+                        if proc.userMid.active { s = proc.userMid.processSample(s, ch: ch) }
+                        if proc.userTreble.active { s = proc.userTreble.processSample(s, ch: ch) }
                         if doHp { s = proc.hp.processSample(s, ch: ch) }
                         if doLp { s = proc.lp.processSample(s, ch: ch) }
                         if doVocal { s = proc.vocalBell.processSample(s, ch: ch) }
@@ -915,6 +1054,9 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                     let ptr = raw.assumingMemoryBound(to: Float.self)
                     for i in 0..<n {
                         var s = ptr[i]
+                        if proc.userBass.active { s = proc.userBass.processSample(s, ch: ch) }
+                        if proc.userMid.active { s = proc.userMid.processSample(s, ch: ch) }
+                        if proc.userTreble.active { s = proc.userTreble.processSample(s, ch: ch) }
                         if doHp { s = proc.hp.processSample(s, ch: ch) }
                         if doLp { s = proc.lp.processSample(s, ch: ch) }
                         if doVocal { s = proc.vocalBell.processSample(s, ch: ch) }
@@ -932,6 +1074,9 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                 for ch in 0..<chCount {
                     var s = ptr[base + ch]
                     s = proc.repeater.processSample(s, ch: ch, mix: repeaterMix, sliceSamples: sliceSamples)
+                    if proc.userBass.active { s = proc.userBass.processSample(s, ch: ch) }
+                    if proc.userMid.active { s = proc.userMid.processSample(s, ch: ch) }
+                    if proc.userTreble.active { s = proc.userTreble.processSample(s, ch: ch) }
                     if doHp { s = proc.hp.processSample(s, ch: ch) }
                     if doLp { s = proc.lp.processSample(s, ch: ch) }
                     if doVocal { s = proc.vocalBell.processSample(s, ch: ch) }

@@ -2,6 +2,7 @@ package app.ink.music
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -75,6 +76,10 @@ fun App() {
             HereLists.start()
             Offline.start()
             KeepLoved.start()
+            Automix.loadSignatures()
+            TonePrefs.registerApplier { bass, mid, treble, space ->
+                AudioFilterBridge.driver?.setToneEq(bass, mid, treble, space)
+            }
             ListenBrainz.start(Here.dir)
             Tube.start()
             SpotifyHanded.start()
@@ -205,23 +210,37 @@ fun RecordsPlace(top: androidx.compose.ui.unit.Dp, foot: androidx.compose.ui.uni
                 when {
                     account == null && (who == null || justYours) ->
                         BasicText("no server or youtube music signed in — add one in settings", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
-                    loading && combined.isEmpty() ->
-                        BasicText("reading your albums", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
-                    combined.isEmpty() ->
+                    combined.isEmpty() && !loading ->
                         BasicText("no saved albums yet — open any album and tap save to library", style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 10.dp))
                 }
             }
         }
-        items(combined, key = { it.id }) { a -> RecordTile(a, Modifier.fillMaxWidth()) }
+        if (loading && combined.isEmpty()) {
+            items(6) {
+                Column(Modifier.fillMaxWidth()) {
+                    SkeletonBlock(Modifier.fillMaxWidth().aspectRatio(1f))
+                    Spacer(Modifier.height(8.dp))
+                    SkeletonBlock(Modifier.fillMaxWidth(0.75f).height(14.dp))
+                    Spacer(Modifier.height(5.dp))
+                    SkeletonBlock(Modifier.fillMaxWidth(0.48f).height(10.dp))
+                }
+            }
+        } else {
+            items(combined, key = { it.id }) { a -> RecordTile(a, Modifier.fillMaxWidth()) }
+        }
     }
 }
 
 /** A record as a cover, its name, whose: opens it. */
 @Composable
-fun RecordTile(a: Album, modifier: Modifier) {
+fun RecordTile(a: Album, modifier: Modifier, showYear: Boolean = false) {
     Column(modifier.clickable(remember { MutableInteractionSource() }, indication = null) { Pages.open(Page.Record(a)) }) {
-        Cover(a.cover, 400, a.title, Modifier.fillMaxWidth().aspectRatio(1f))
+        Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+            Cover(a.cover, 400, a.title, Modifier.fillMaxSize())
+            Box(Modifier.fillMaxSize().border(1.dp, Ink.line))
+        }
         BasicText(a.title.uppercase(), style = headline(15.sp), maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
-        BasicText(a.artist.lowercase(), style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val sub = if (showYear && a.year > 0) "${a.year} · ${a.artist.lowercase()}".trimEnd(' ', '·') else a.artist.lowercase()
+        if (sub.isNotEmpty()) BasicText(sub, style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

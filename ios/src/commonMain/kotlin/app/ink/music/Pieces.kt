@@ -6,6 +6,11 @@ package app.ink.music
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -13,19 +18,28 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -40,14 +54,19 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -241,4 +260,217 @@ fun Modifier.feather(state: androidx.compose.foundation.gestures.ScrollableState
     val top by androidx.compose.animation.core.animateFloatAsState(if (state.canScrollBackward) 1f else 0f, tween(Motion.FADE), label = "top")
     val bottom by androidx.compose.animation.core.animateFloatAsState(if (state.canScrollForward) 1f else 0f, tween(Motion.FADE), label = "bottom")
     return feather({ top }, { bottom }, topSize, bottomSize)
+}
+
+/**
+ * Restrained top ambient cover glow matching ListenPlace / Places: fades smoothly with [scrollFraction]
+ * (0 = top, 1 = scrolled past hero) so editorial pages breathe without feeling busy.
+ */
+@Composable
+fun AmbientHeaderGlow(
+    accent: Color?,
+    scrollFraction: Float = 0f,
+    height: Dp = 320.dp,
+) {
+    val targetAlpha = if (accent == null) 0f else (0.16f * (1f - scrollFraction.coerceIn(0f, 1f)))
+    val shownColor by animateColorAsState(
+        (accent ?: Ink.ink).copy(alpha = targetAlpha),
+        tween(380),
+        label = "pageAmbientGlow",
+    )
+    if (shownColor.alpha > 0.004f) {
+        Box(
+            Modifier.fillMaxWidth().height(height).background(
+                Brush.verticalGradient(listOf(shownColor, Color.Transparent)),
+            ),
+        )
+    }
+}
+
+/**
+ * Low-contrast Ink.plate pulsing placeholder block (no harsh white shimmer, obeys Moves.less).
+ */
+@Composable
+fun SkeletonBlock(modifier: Modifier) {
+    val alpha = if (Moves.less.value) {
+        0.78f
+    } else {
+        val transition = rememberInfiniteTransition(label = "skeletonPulse")
+        val anim by transition.animateFloat(
+            initialValue = 0.50f,
+            targetValue = 0.96f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(950, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "skeletonAlpha",
+        )
+        anim
+    }
+    Box(modifier.graphicsLayer { this.alpha = alpha }.background(Ink.plate))
+}
+
+/** Clean editorial tracklist skeleton rows matching SongRow proportions. */
+@Composable
+fun TracklistSkeleton(rows: Int = 6, withLeadingNumber: Boolean = false) {
+    Column(Modifier.fillMaxWidth()) {
+        repeat(rows) { i ->
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (withLeadingNumber) {
+                    SkeletonBlock(Modifier.size(width = 18.dp, height = 12.dp))
+                    Spacer(Modifier.width(12.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    val titleFrac = when (i % 3) { 0 -> 0.72f; 1 -> 0.56f; else -> 0.64f }
+                    SkeletonBlock(Modifier.fillMaxWidth(titleFrac).height(16.dp))
+                    Spacer(Modifier.height(6.dp))
+                    SkeletonBlock(Modifier.fillMaxWidth(0.36f).height(10.dp))
+                }
+                Spacer(Modifier.width(14.dp))
+                SkeletonBlock(Modifier.size(width = 32.dp, height = 11.dp))
+            }
+        }
+    }
+}
+
+/**
+ * Live 3-band Tone / EQ & Space Reverb console wired straight to SwiftAudioCrossover's DSP tap.
+ * Supports one-tap presets (`FLAT`, `WARM`, `BASS`, `VOCAL`, `LATE NIGHT`) and continuous pixel sliders.
+ */
+@Composable
+fun ToneConsole(
+    accent: Color = Ink.ink,
+    compact: Boolean = false,
+) {
+    val preset by TonePrefs.preset.collectAsState()
+    val bass by TonePrefs.bassDb.collectAsState()
+    val mid by TonePrefs.midDb.collectAsState()
+    val treble by TonePrefs.trebleDb.collectAsState()
+    val space by TonePrefs.spaceWet.collectAsState()
+
+    Column(Modifier.fillMaxWidth()) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            TonePrefs.PRESETS.forEach { p ->
+                val active = preset == p.id
+                Word(
+                    p.label.uppercase(),
+                    pixel(12.sp, if (active) Ink.ink else Ink.dim),
+                    touch = 6.dp,
+                ) { TonePrefs.selectPreset(p.id) }
+            }
+            if (preset == "custom") {
+                BasicText("CUSTOM", style = pixel(12.sp, accent), modifier = Modifier.padding(vertical = 6.dp))
+            }
+        }
+        Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
+        ToneSliderRow(
+            label = "bass",
+            valueText = fmtDb(bass),
+            fraction = ((bass + 9f) / 18f).coerceIn(0f, 1f),
+            centerZero = true,
+            accent = accent,
+            onFraction = { f -> TonePrefs.setBands(bassDb = snapHalf((f * 18f) - 9f)) },
+        )
+        ToneSliderRow(
+            label = "vocal",
+            valueText = fmtDb(mid),
+            fraction = ((mid + 9f) / 18f).coerceIn(0f, 1f),
+            centerZero = true,
+            accent = accent,
+            onFraction = { f -> TonePrefs.setBands(midDb = snapHalf((f * 18f) - 9f)) },
+        )
+        ToneSliderRow(
+            label = "air",
+            valueText = fmtDb(treble),
+            fraction = ((treble + 9f) / 18f).coerceIn(0f, 1f),
+            centerZero = true,
+            accent = accent,
+            onFraction = { f -> TonePrefs.setBands(trebleDb = snapHalf((f * 18f) - 9f)) },
+        )
+        ToneSliderRow(
+            label = "space",
+            valueText = "${kotlin.math.round(space / 0.40f * 100f).toInt()}%",
+            fraction = (space / 0.40f).coerceIn(0f, 1f),
+            centerZero = false,
+            accent = accent,
+            onFraction = { f -> TonePrefs.setBands(spaceWet = (f * 0.40f).coerceIn(0f, 0.40f)) },
+        )
+    }
+}
+
+private fun snapHalf(v: Float): Float = (kotlin.math.round(v * 2f) / 2f).coerceIn(-9f, 9f)
+
+private fun fmtDb(v: Float): String {
+    val tenths = kotlin.math.round(v * 10f).toInt()
+    val sign = if (tenths > 0) "+" else if (tenths < 0) "-" else ""
+    val absT = kotlin.math.abs(tenths)
+    return "$sign${absT / 10}.${absT % 10} db"
+}
+
+@Composable
+private fun ToneSliderRow(
+    label: String,
+    valueText: String,
+    fraction: Float,
+    centerZero: Boolean,
+    accent: Color,
+    onFraction: (Float) -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    var trackWidth by remember { mutableFloatStateOf(1f) }
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BasicText(label, style = pixel(11.sp, Ink.mid), modifier = Modifier.width(52.dp))
+        Canvas(
+            Modifier.weight(1f).height(24.dp)
+                .onSizeChanged { trackWidth = it.width.toFloat().coerceAtLeast(1f) }
+                .pointerInput(centerZero) {
+                    detectTapGestures { pos ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onFraction((pos.x / trackWidth).coerceIn(0f, 1f))
+                    }
+                }
+                .pointerInput(centerZero) {
+                    detectHorizontalDragGestures { change, _ ->
+                        change.consume()
+                        onFraction((change.position.x / trackWidth).coerceIn(0f, 1f))
+                    }
+                },
+        ) {
+            val y = size.height / 2f
+            val lineH = 2.dp.toPx()
+            drawRect(Ink.line, Offset(0f, y - lineH / 2f), Size(size.width, lineH))
+            if (centerZero) {
+                val midX = size.width / 2f
+                val curX = size.width * fraction.coerceIn(0f, 1f)
+                drawRect(Ink.dim, Offset(midX - 0.75.dp.toPx(), y - 4.dp.toPx()), Size(1.5.dp.toPx(), 8.dp.toPx()))
+                val startX = minOf(midX, curX)
+                val spanW = kotlin.math.abs(curX - midX)
+                if (spanW > 1f) {
+                    drawRect(accent, Offset(startX, y - lineH / 2f), Size(spanW, lineH))
+                }
+                drawRect(Ink.ink, Offset(curX - 2.dp.toPx(), y - 5.dp.toPx()), Size(4.dp.toPx(), 10.dp.toPx()))
+            } else {
+                val curX = size.width * fraction.coerceIn(0f, 1f)
+                if (curX > 1f) {
+                    drawRect(accent, Offset(0f, y - lineH / 2f), Size(curX, lineH))
+                }
+                drawRect(Ink.ink, Offset(curX - 2.dp.toPx(), y - 5.dp.toPx()), Size(4.dp.toPx(), 10.dp.toPx()))
+            }
+        }
+        BasicText(
+            valueText,
+            style = pixel(11.sp, Ink.mid),
+            modifier = Modifier.padding(start = 10.dp).width(58.dp),
+            maxLines = 1,
+        )
+    }
 }

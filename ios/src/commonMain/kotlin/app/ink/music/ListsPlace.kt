@@ -7,6 +7,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,11 +28,13 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -361,14 +364,45 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
     }
     val shownName = mine?.name ?: title
     val now by Sound.now.collectAsState()
+    val sigs by Automix.signatures.collectAsState()
+    var filterOpen by remember { mutableStateOf(false) }
+    var filterText by remember { mutableStateOf("") }
+    var listSort by remember { mutableStateOf(0) } // 0=default, 1=title, 2=artist, 3=duration
+    val shownSongs = remember(songs, filterText, listSort, kind) {
+        val q = filterText.trim().lowercase()
+        val filtered = if (q.isEmpty()) songs else songs.filter {
+            q in it.title.lowercase() || q in it.artist.lowercase() || q in it.album.lowercase()
+        }
+        if (kind == "loved") filtered else when (listSort) {
+            1 -> filtered.sortedBy { it.title.lowercase() }
+            2 -> filtered.sortedBy { it.artist.lowercase() }
+            3 -> filtered.sortedByDescending { it.duration }
+            else -> filtered
+        }
+    }
+    val leadArt = rememberCover(songs.firstOrNull { !it.cover.isNullOrBlank() }?.cover, 300)
+    val listState = rememberLazyListState()
+    val scrollFraction by remember {
+        derivedStateOf {
+            if (listState.firstVisibleItemIndex > 0) 1f
+            else (listState.firstVisibleItemScrollOffset / 340f).coerceIn(0f, 1f)
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(Ink.black).clickable(remember { MutableInteractionSource() }, indication = null) {}) {
+        AmbientHeaderGlow(leadArt?.accent, scrollFraction, height = 280.dp)
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                BasicText(if (kind == "loved") "LOVED" else "LIST", style = pixel(12.sp, Ink.mid), modifier = Modifier.weight(1f))
+                BasicText(
+                    if (scrollFraction > 0.7f) shownName.uppercase() else if (kind == "loved") "LOVED" else "LIST",
+                    style = pixel(12.sp, if (scrollFraction > 0.7f) Ink.ink else Ink.mid),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
                 Pixel(CLOSE, "close", Ink.mid, onClick = onClose)
             }
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 120.dp)) {
+            LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 120.dp)) {
                 item(key = "head") {
                     Column(Modifier.padding(bottom = 16.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -379,20 +413,36 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
                             }
                         }
                         BasicText(
-                            "${songs.size} ${if (songs.size == 1) "song" else "songs"} · ${clock(songs.sumOf { it.duration })}",
+                            if (filterText.isNotBlank()) "${shownSongs.size} of ${songs.size} songs · ${clock(shownSongs.sumOf { it.duration })}"
+                            else "${songs.size} ${if (songs.size == 1) "song" else "songs"} · ${clock(songs.sumOf { it.duration })}",
                             style = pixel(12.sp, Ink.mid),
                             modifier = Modifier.padding(top = 6.dp),
                         )
                         Spacer(Modifier.height(14.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (songs.isNotEmpty()) {
-                                Word("PLAY", headline(20.sp), touch = 6.dp) { Sound.play(songs, 0) }
-                                Word("SHUFFLE", headline(20.sp, Ink.mid), touch = 6.dp) { Sound.play(songs.shuffled(), 0) }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (shownSongs.isNotEmpty()) {
+                                Box(
+                                    Modifier.background(Ink.ink)
+                                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(shownSongs, 0) })
+                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                ) {
+                                    BasicText("PLAY", style = pixel(12.sp, Ink.black))
+                                }
+                                Word("SHUFFLE", pixel(13.sp, Ink.mid), touch = 6.dp) { Sound.play(shownSongs.shuffled(), 0) }
+                                if (shownSongs.size > 1) {
+                                    Word("MIX RADIO", pixel(12.sp, Ink.mid), touch = 6.dp) {
+                                        Sound.playMixRadio(shownSongs.first(), shownSongs)
+                                    }
+                                }
                                 KeepOfflineWord(
-                                    songs,
+                                    shownSongs,
                                     size = 12.sp,
                                     upper = true,
-                                    onKeep = if (kind != "loved") ({ Offline.recordPlaylist(kind, id, shownName, songs) }) else null,
+                                    onKeep = if (kind != "loved") ({ Offline.recordPlaylist(kind, id, shownName, shownSongs) }) else null,
                                 )
                             }
                             if (kind == "loved") {
@@ -421,9 +471,23 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
                                 }
                             }
                         }
-                        if (kind == "loved") {
-                            Spacer(Modifier.height(10.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Spacer(Modifier.height(10.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (songs.isNotEmpty()) {
+                                Word(
+                                    if (filterOpen) "HIDE FIND" else "FIND",
+                                    pixel(12.sp, if (filterOpen || filterText.isNotEmpty()) Ink.ink else Ink.dim),
+                                    touch = 6.dp,
+                                ) {
+                                    filterOpen = !filterOpen
+                                    if (!filterOpen) filterText = ""
+                                }
+                            }
+                            if (kind == "loved") {
                                 Loved.Sort.entries.forEach { s ->
                                     Word(
                                         s.label,
@@ -431,37 +495,75 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
                                         touch = 6.dp,
                                     ) { Loved.setSort(s) }
                                 }
+                            } else if (songs.size > 1) {
+                                listOf("order" to 0, "title" to 1, "artist" to 2, "time" to 3).forEach { (label, m) ->
+                                    Word(
+                                        label.uppercase(),
+                                        pixel(12.sp, if (listSort == m) Ink.ink else Ink.dim),
+                                        touch = 6.dp,
+                                    ) { listSort = m }
+                                }
                             }
+                        }
+                        if (filterOpen) {
+                            Spacer(Modifier.height(8.dp))
+                            BasicTextField(
+                                filterText,
+                                { filterText = it },
+                                singleLine = true,
+                                textStyle = pixel(13.sp, Ink.ink),
+                                cursorBrush = SolidColor(Ink.ink),
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                decorationBox = { inner ->
+                                    Box {
+                                        if (filterText.isEmpty()) BasicText("filter by song, artist, or album", style = pixel(13.sp, Ink.dim))
+                                        inner()
+                                    }
+                                },
+                            )
+                            Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
                         }
                         status?.let { BasicText(it, style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(top = 8.dp)) }
                     }
                 }
                 if (kind == "server" && serverSongs == null) {
-                    item(key = "loading") { BasicText("reading playlist", style = pixel(12.sp, Ink.mid)) }
-                } else if (songs.isEmpty()) {
+                    item(key = "loading") { TracklistSkeleton(rows = 7, withLeadingNumber = true) }
+                } else if (shownSongs.isEmpty()) {
                     item(key = "empty") {
                         BasicText(
-                            if (kind == "loved") "tap the heart on any song, or like songs on youtube music" else "no songs here yet",
+                            when {
+                                filterText.isNotBlank() -> "no matching songs in this list"
+                                kind == "loved" -> "tap the heart on any song, or like songs on youtube music"
+                                else -> "no songs here yet"
+                            },
                             style = pixel(12.sp, Ink.mid),
                         )
                     }
                 } else {
-                    itemsIndexed(songs, key = { i, s -> s.id + ":" + i }) { i, s ->
+                    itemsIndexed(shownSongs, key = { i, s -> s.id + ":" + i }) { i, s ->
                         val playing = now?.song?.id == s.id
+                        val sig = sigs[s.id]
                         Row(
                             Modifier.fillMaxWidth()
-                                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(songs, i) })
+                                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(shownSongs, i) })
                                 .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             BasicText((i + 1).toString().padStart(2, '0'), style = pixel(12.sp, if (playing) Ink.ink else Ink.dim), modifier = Modifier.width(34.dp))
                             Column(Modifier.weight(1f)) {
                                 BasicText(s.title.uppercase(), style = headline(17.sp, if (playing) Ink.ink else Ink.ink.copy(alpha = .92f)), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                BasicText(s.artist.lowercase(), style = pixel(11.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val sub = buildString {
+                                    append(s.artist.lowercase())
+                                    if (sig != null && (sig.bpm > 0 || sig.camelot != null)) {
+                                        append("  ·  ")
+                                        append(listOfNotNull(sig.bpm.takeIf { it > 0 }?.toString(), sig.camelot).joinToString(" "))
+                                    }
+                                }
+                                BasicText(sub, style = pixel(11.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             KeepOfflineWord(listOf(s), size = 11.sp, compact = true, modifier = Modifier.padding(end = 6.dp))
                             Heart(s, 2.dp, alwaysRed = (kind == "loved"))
-                            if (kind == "local") {
+                            if (kind == "local" && filterText.isBlank() && listSort == 0) {
                                 Word("x", pixel(12.sp, Ink.dim), touch = 8.dp) { HereLists.remove(id, i) }
                             }
                         }

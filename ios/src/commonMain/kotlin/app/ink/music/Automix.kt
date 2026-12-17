@@ -158,6 +158,165 @@ object Automix {
     private val _point = MutableStateFlow<MixPoint?>(null)
     val point: StateFlow<MixPoint?> = _point
 
+    data class TrackSig(
+        val bpm: Int,
+        val camelot: String?,
+        val pc: Int = -1,
+        val minor: Boolean = false,
+        val db: Double = -18.0,
+    )
+
+    private val _signatures = MutableStateFlow<Map<String, TrackSig>>(emptyMap())
+    val signatures: StateFlow<Map<String, TrackSig>> = _signatures
+    private val sigFile get() = File(Here.dir, "mix-index.json")
+    private var sigsLoaded = false
+
+    fun loadSignatures() {
+        if (sigsLoaded) return
+        sigsLoaded = true
+        runCatching {
+            val raw = sigFile.readText()
+            if (raw.isBlank()) return@runCatching
+            val obj = JSONObject(raw)
+            val map = HashMap<String, TrackSig>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val id = keys.next()
+                val o = obj.optJSONObject(id) ?: continue
+                val bpm = o.optInt("bpm", 0)
+                val camelot = o.optString("cam").ifEmpty { null }
+                val pc = o.optInt("pc", -1)
+                val minor = o.optBoolean("min", false)
+                val db = o.optDouble("db", -18.0)
+                if (bpm > 0 || camelot != null) {
+                    map[id] = TrackSig(bpm, camelot, pc, minor, db)
+                }
+            }
+            if (map.isNotEmpty()) _signatures.value = map
+        }
+    }
+
+    fun signatureOf(songId: String): TrackSig? = _signatures.value[songId]
+
+    fun recordSignature(songId: String, ends: Ends) {
+        val bpmVal = (ends.tail ?: ends.head)?.takeIf { it.sure >= LOOSE }?.bpm?.roundToLong()?.toInt()?.coerceIn(45, 220) ?: 0
+        val keyFound = (ends.tailKey ?: ends.headKey)?.takeIf { it.sure >= Key.SURE }
+        val db = ends.tailDb
+        if (bpmVal <= 0 && keyFound == null) return
+        val sig = TrackSig(
+            bpm = bpmVal,
+            camelot = keyFound?.camelot,
+            pc = keyFound?.pc ?: -1,
+            minor = keyFound?.minor ?: false,
+            db = db,
+        )
+        val cur = _signatures.value
+        if (cur[songId] == sig) return
+        val next = LinkedHashMap<String, TrackSig>(cur.size + 1)
+        next.putAll(cur)
+        next[songId] = sig
+        if (next.size > 400) {
+            val drop = next.keys.take(next.size - 360)
+            drop.forEach { next.remove(it) }
+        }
+        _signatures.value = next
+        runCatching {
+            val obj = JSONObject()
+            for ((k, v) in next) {
+                val entry = JSONObject().put("bpm", v.bpm).put("db", v.db)
+                if (v.camelot != null) {
+                    entry.put("cam", v.camelot).put("pc", v.pc).put("min", v.minor)
+                }
+                obj.put(k, entry)
+            }
+            Keep.write(sigFile, obj.toString())
+        }
+    }
+
+    /**
+     * Builds a harmonically & rhythmically cohesive DJ queue starting from [seed] over [pool],
+     * chaining tracks greedily by BPM proximity (including half/double time), Camelot harmonic
+     * wheel distance, and loudness match using both live `Ends` and persisted `TrackSig` data.
+     */
+    fun buildMixRadioQueue(seed: Song, pool: List<Song>, limit: Int = 25): List<Song> {
+        val sigs = _signatures.value
+        val candidates = pool
+            .asSequence()
+            .filter { it.id != seed.id && it.kind != "station" && it.kind != "episode" && !Blocked.isBlocked(it) }
+            .distinctBy { it.id }
+            .toMutableList()
+        if (candidates.isEmpty()) return listOf(seed)
+
+        fun sigFor(s: Song): TrackSig? {
+            val e = endsOf(s.id)
+            if (e != null) {
+                val bpm = (e.tail ?: e.head)?.takeIf { it.sure >= LOOSE }?.bpm?.roundToLong()?.toInt() ?: 0
+                val kf = (e.tailKey ?: e.headKey)?.takeIf { it.sure >= Key.SURE }
+                if (bpm > 0 || kf != null) {
+                    return TrackSig(bpm, kf?.camelot, kf?.pc ?: -1, kf?.minor ?: false, e.tailDb)
+                }
+            }
+            return sigs[s.id]
+        }
+
+        fun pairScore(a: Song, sa: TrackSig?, b: Song, sb: TrackSig?): Double {
+            var sc = 0.0
+            if (sa != null && sb != null) {
+                if (sa.bpm > 0 && sb.bpm > 0) {
+                    val ratio = listOf(1.0, 2.0, 0.5).map { sa.bpm * it }.minByOrNull { abs(it / sb.bpm - 1.0) }!! / sb.bpm
+                    val gap = abs(ratio - 1.0)
+                    sc += when {
+                        gap <= 0.04 -> 2.2
+                        gap <= 0.08 -> 1.6
+                        gap <= 0.14 -> 0.8
+                        gap <= 0.20 -> 0.1
+                        else -> -1.4
+                    }
+                }
+                if (sa.pc >= 0 && sb.pc >= 0) {
+                    val ka = Key.Found(sa.pc, sa.minor, 1.0f)
+                    val kb = Key.Found(sb.pc, sb.minor, 1.0f)
+                    val dist = Key.distance(ka, kb)
+                    val shift = Key.semitoneShift(ka, kb)
+                    sc += when {
+                        dist == 0 -> 1.5
+                        dist == 1 -> 1.1
+                        shift != 0 -> 0.5
+                        else -> -0.8
+                    }
+                }
+                sc -= (abs(sa.db - sb.db) / 9.0).coerceIn(0.0, 0.6)
+            } else if (sb != null) {
+                sc += 0.35 // prefer already-analyzed tracks so DJ transitions arm immediately
+            }
+            // gentle artist variety penalty so we don't repeat the same artist back-to-back unless matching tightly
+            if (a.artist.isNotBlank() && a.artist.equals(b.artist, ignoreCase = true)) sc -= 0.25
+            return sc
+        }
+
+        val ordered = ArrayList<Song>(minOf(limit, candidates.size + 1))
+        ordered += seed
+        var cur = seed
+        var curSig = sigFor(seed)
+        while (candidates.isNotEmpty() && ordered.size < limit) {
+            var bestIdx = 0
+            var bestScore = Double.NEGATIVE_INFINITY
+            for (i in candidates.indices) {
+                val cand = candidates[i]
+                val sc = pairScore(cur, curSig, cand, sigFor(cand))
+                if (sc > bestScore) {
+                    bestScore = sc
+                    bestIdx = i
+                }
+            }
+            val next = candidates.removeAt(bestIdx)
+            ordered += next
+            cur = next
+            curSig = sigFor(next)
+        }
+        return ordered
+    }
+
     private val _stage = MutableStateFlow(Stage.OFF)
     val stage: StateFlow<Stage> = _stage
 

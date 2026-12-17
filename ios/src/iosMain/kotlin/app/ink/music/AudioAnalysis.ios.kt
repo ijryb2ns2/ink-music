@@ -65,6 +65,7 @@ interface AudioCrossoverDriver {
         repeaterMix: Float,
         repeaterSliceMs: Float,
     )
+    fun setToneEq(bassDb: Float, midDb: Float, trebleDb: Float, spaceWet: Float)
     fun pitchLatencyMs(slot: Int): Double
     fun isItemReady(item: AVPlayerItem, requireBuffered: Boolean): Boolean
 }
@@ -178,6 +179,7 @@ object AudioAnalysis {
                     endsMap[s.id] = parsed
                     attempts.remove(s.id)
                 }
+                Automix.recordSignature(s.id, parsed)
                 Automix.notifyEndsUpdated()
                 onReady()
             } else {

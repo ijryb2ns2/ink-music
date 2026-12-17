@@ -61,6 +61,7 @@ fun QueuePage(onClose: () -> Unit) {
     val now by Sound.now.collectAsState()
     val radio by Sound.radio.collectAsState()
     val avoidCoverAi by SoundPrefs.avoidCoversAndAi.collectAsState()
+    val sigs by Automix.signatures.collectAsState()
     val playing = now?.index ?: -1
     val haptic = LocalHapticFeedback.current
     val rowPx = with(LocalDensity.current) { ROW.toPx() }
@@ -125,6 +126,12 @@ fun QueuePage(onClose: () -> Unit) {
             ) {
                 Word("radio", pixel(13.sp, if (radio) Ink.ink else Ink.dim), touch = 8.dp) { Sound.radio(!radio) }
                 BasicText(if (radio) "  then more like these" else "  stops at the end", style = pixel(12.sp, Ink.mid), modifier = Modifier.weight(1f))
+                val cur = now?.song
+                if (cur != null && cur.kind != "station" && cur.kind != "episode") {
+                    Word("mix radio", pixel(12.sp, Ink.mid), Modifier.padding(end = 12.dp), touch = 8.dp) {
+                        Sound.playMixRadio(cur, queue)
+                    }
+                }
                 Word(
                     if (avoidCoverAi) "no covers/ai: on" else "no covers/ai: off",
                     pixel(12.sp, if (avoidCoverAi) Ink.ink else Ink.dim),
@@ -218,6 +225,15 @@ fun QueuePage(onClose: () -> Unit) {
                         Column(Modifier.weight(1f)) {
                             BasicText(q.title.uppercase(), style = headline(18.sp, tone), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             BasicText(q.artist.lowercase(), style = pixel(12.sp, if (tone == Ink.ink) Ink.mid else Ink.dim), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        val sig = sigs[q.id]
+                        if (sig != null && (sig.bpm > 0 || sig.camelot != null) && !(!selecting && options == i)) {
+                            val badge = listOfNotNull(sig.bpm.takeIf { it > 0 }?.toString(), sig.camelot).joinToString(" · ")
+                            BasicText(
+                                badge,
+                                style = pixel(11.sp, if (i == playing) Ink.ink else Ink.dim),
+                                modifier = Modifier.padding(start = 8.dp),
+                            )
                         }
                         if (!selecting && options == i) {
                             Spacer(Modifier.width(12.dp))

@@ -247,3 +247,100 @@ object PlaceFilter {
         }
     }
 }
+
+/**
+ * Live 3-band Tone / EQ & Space Reverb preferences, piped straight to Swift's zero-allocation
+ * MTAudioProcessingTap DSP (`AudioCrossover.swift`) so listeners can shape sound in real time.
+ */
+object TonePrefs {
+    data class Preset(
+        val id: String,
+        val label: String,
+        val bassDb: Float,
+        val midDb: Float,
+        val trebleDb: Float,
+        val spaceWet: Float,
+    )
+
+    val PRESETS = listOf(
+        Preset("flat", "flat", 0f, 0f, 0f, 0f),
+        Preset("warm", "warm", 3.5f, -1.0f, -2.0f, 0.04f),
+        Preset("bass", "bass", 6.0f, 0.0f, 1.0f, 0f),
+        Preset("vocal", "vocal", -1.5f, 4.5f, 1.5f, 0.02f),
+        Preset("night", "late night", 2.0f, 1.5f, -5.0f, 0f),
+    )
+
+    private val _preset = MutableStateFlow(Store.get("tone.preset")?.takeIf { id -> id == "custom" || PRESETS.any { it.id == id } } ?: "flat")
+    val preset: StateFlow<String> = _preset
+
+    private val _bassDb = MutableStateFlow(Store.get("tone.bass")?.toFloatOrNull()?.coerceIn(-9f, 9f) ?: 0f)
+    val bassDb: StateFlow<Float> = _bassDb
+
+    private val _midDb = MutableStateFlow(Store.get("tone.mid")?.toFloatOrNull()?.coerceIn(-9f, 9f) ?: 0f)
+    val midDb: StateFlow<Float> = _midDb
+
+    private val _trebleDb = MutableStateFlow(Store.get("tone.treble")?.toFloatOrNull()?.coerceIn(-9f, 9f) ?: 0f)
+    val trebleDb: StateFlow<Float> = _trebleDb
+
+    private val _spaceWet = MutableStateFlow(Store.get("tone.space")?.toFloatOrNull()?.coerceIn(0f, 0.40f) ?: 0f)
+    val spaceWet: StateFlow<Float> = _spaceWet
+
+    private var onApply: ((Float, Float, Float, Float) -> Unit)? = null
+
+    fun registerApplier(fn: (Float, Float, Float, Float) -> Unit) {
+        onApply = fn
+        fn(_bassDb.value, _midDb.value, _trebleDb.value, _spaceWet.value)
+    }
+
+    fun applyCurrent() {
+        onApply?.invoke(_bassDb.value, _midDb.value, _trebleDb.value, _spaceWet.value)
+    }
+
+    fun selectPreset(id: String) {
+        val p = PRESETS.firstOrNull { it.id == id } ?: return
+        _preset.value = p.id
+        _bassDb.value = p.bassDb
+        _midDb.value = p.midDb
+        _trebleDb.value = p.trebleDb
+        _spaceWet.value = p.spaceWet
+        save()
+        applyCurrent()
+    }
+
+    fun setBands(
+        bassDb: Float = _bassDb.value,
+        midDb: Float = _midDb.value,
+        trebleDb: Float = _trebleDb.value,
+        spaceWet: Float = _spaceWet.value,
+    ) {
+        _bassDb.value = bassDb.coerceIn(-9f, 9f)
+        _midDb.value = midDb.coerceIn(-9f, 9f)
+        _trebleDb.value = trebleDb.coerceIn(-9f, 9f)
+        _spaceWet.value = spaceWet.coerceIn(0f, 0.40f)
+        val matching = PRESETS.firstOrNull {
+            kotlin.math.abs(it.bassDb - _bassDb.value) < 0.05f &&
+                kotlin.math.abs(it.midDb - _midDb.value) < 0.05f &&
+                kotlin.math.abs(it.trebleDb - _trebleDb.value) < 0.05f &&
+                kotlin.math.abs(it.spaceWet - _spaceWet.value) < 0.005f
+        }
+        _preset.value = matching?.id ?: "custom"
+        save()
+        applyCurrent()
+    }
+
+    fun summary(): String = PRESETS.firstOrNull { it.id == _preset.value }?.label ?: "custom"
+
+    fun isActive(): Boolean =
+        kotlin.math.abs(_bassDb.value) > 0.1f ||
+            kotlin.math.abs(_midDb.value) > 0.1f ||
+            kotlin.math.abs(_trebleDb.value) > 0.1f ||
+            _spaceWet.value > 0.005f
+
+    private fun save() {
+        Store.set("tone.preset", _preset.value)
+        Store.set("tone.bass", _bassDb.value.toString())
+        Store.set("tone.mid", _midDb.value.toString())
+        Store.set("tone.treble", _trebleDb.value.toString())
+        Store.set("tone.space", _spaceWet.value.toString())
+    }
+}

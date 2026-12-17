@@ -612,6 +612,7 @@ private fun SoundPart(opened: Long) {
     val mixLength by Automix.lengthSec.collectAsState()
     val mixBeatMonitor by Automix.beatMonitor.collectAsState()
     val mixHistory by Automix.history.collectAsState()
+    val tonePreset by TonePrefs.preset.collectAsState()
     val rowOpen = rememberOpened("TRANSITIONS")
 
     Column(Modifier.cascade(1, opened)) {
@@ -622,6 +623,15 @@ private fun SoundPart(opened: Long) {
             "your server's stream (original stays lossless/raw; high is mp3 320; data saver is mp3 128). youtube music uses its best aac (256k with premium)",
         ) {
             Pick(SoundPrefs.QUALITY_WORDS.mapIndexed { i, w -> w to (quality == i) }) { SoundPrefs.setQuality(it) }
+        }
+
+        SettingRow(
+            "TONE / EQ",
+            TonePrefs.PRESETS.firstOrNull { it.id == tonePreset }?.label ?: "custom",
+            rowOpen,
+            "real-time 3-band bass, vocal presence, air & stereo space applied cleanly through the audio DSP tap",
+        ) {
+            ToneConsole()
         }
 
         SettingRow("SOFT PAUSE", if (softPause) "on" else "off", rowOpen, "a gentle fade out at pause, and fade back in at play") {

@@ -63,6 +63,8 @@ expect object Sound {
     /** Radio: on, the queue's end brings more like it (YouTube's radio from its last songs); kept. */
     val radio: StateFlow<Boolean>
     fun radio(on: Boolean)
+    /** Builds & plays a harmonically/BPM-matched AutoMix queue starting from [seed] using [pool] + library tracks. */
+    fun playMixRadio(seed: Song, pool: List<Song> = emptyList())
     /** Silent from now on (pictures of the screens taken while it plays). */
     fun quiet()
     /** Fade down smoothly over 10 seconds and pause (sleep timer). */

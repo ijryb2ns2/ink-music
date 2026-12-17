@@ -499,9 +499,36 @@ actual object Sound {
     private fun softPause() {
         userPaused = true
         softJob?.cancel(); softJob = null
-        if (muted || fadeJob != null || !SoundPrefs.softPause.value || player.rate <= 0f) {
+        LiveFx.setBrakeFilter(null)
+        if (muted || fadeJob != null || player.rate <= 0f) {
             player.pause()
             if (fadeJob != null) outgoing.pause()
+            tell()
+            return
+        }
+        if (PlayPrefs.turntableBrake.value) {
+            val baseRate = _speed.value.coerceIn(0.6f, 1.5f)
+            softJob = scope.launch {
+                try {
+                    for (step in 1..7) {
+                        val t = step / 7f
+                        player.rate = (baseRate * (1f - t * 0.48f)).coerceAtLeast(0.50f)
+                        LiveFx.setBrakeFilter(-0.72f * t * t)
+                        if (!muted) player.volume = (1f - t * 0.86f).coerceIn(0.10f, 1f)
+                        delay(40)
+                    }
+                    player.pause()
+                    player.volume = if (muted) 0f else 1f
+                } finally {
+                    LiveFx.setBrakeFilter(null)
+                    softJob = null
+                    tell()
+                }
+            }
+            return
+        }
+        if (!SoundPrefs.softPause.value) {
+            player.pause()
             tell()
             return
         }
@@ -520,13 +547,49 @@ actual object Sound {
     private fun softPlay() {
         userPaused = false
         softJob?.cancel(); softJob = null
+        LiveFx.setBrakeFilter(null)
         resumed = nowMs()
-        if (muted || fadeJob != null || !SoundPrefs.softPause.value) {
+        if (muted || fadeJob != null) {
             playAtSpeed(player)
             if (fadeJob != null) {
                 val outMult = currentPlan?.takeIf { it.matched }?.speed?.toFloat() ?: 1f
                 playAtSpeed(outgoing, outMult)
             }
+            tell()
+            queue.getOrNull(index)?.let { if (player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) watchBuffering(it, player.currentItem) }
+            return
+        }
+        if (PlayPrefs.turntableBrake.value) {
+            val targetRate = _speed.value.coerceIn(0.6f, 1.5f)
+            player.volume = 0.25f
+            ensureAudioSession()
+            player.play()
+            player.rate = (targetRate * 0.62f).coerceAtLeast(0.55f)
+            LiveFx.setBrakeFilter(-0.42f)
+            tell()
+            queue.getOrNull(index)?.let { if (player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) watchBuffering(it, player.currentItem) }
+            softJob = scope.launch {
+                try {
+                    for (step in 1..5) {
+                        val t = step / 5f
+                        if (player.rate > 0f) {
+                            player.rate = (targetRate * (0.62f + 0.38f * t)).coerceIn(0.55f, 2.0f)
+                        }
+                        LiveFx.setBrakeFilter(if (t < 1f) -0.42f * (1f - t) else null)
+                        if (!muted) player.volume = (0.25f + 0.75f * t).coerceIn(0f, 1f)
+                        delay(38)
+                    }
+                    player.volume = if (muted) 0f else 1f
+                    if (player.rate > 0f) player.rate = targetRate
+                } finally {
+                    LiveFx.setBrakeFilter(null)
+                    softJob = null
+                }
+            }
+            return
+        }
+        if (!SoundPrefs.softPause.value) {
+            playAtSpeed(player)
             tell()
             queue.getOrNull(index)?.let { if (player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) watchBuffering(it, player.currentItem) }
             return
@@ -576,6 +639,11 @@ actual object Sound {
         }
         // let AVPlayer buffer enough audio before starting so weak networks do not advance silently and reset to 0:00
         Automix.registerEndsLookup { AudioAnalysis.endsOf(it) }
+        LiveFx.registerSpeedApplier { spd -> setSpeed(spd) }
+        LiveFx.registerBeatMsProvider {
+            val s = queue.getOrNull(index) ?: return@registerBeatMsProvider null
+            AudioAnalysis.endsOf(s.id)?.tail?.period
+        }
         Automix.registerReplanHook {
             scope.launch {
                 invalidatePlan()
@@ -586,7 +654,16 @@ actual object Sound {
         players.forEachIndexed { slot, p ->
             p.automaticallyWaitsToMinimizeStalling = true
             p.addPeriodicTimeObserverForInterval(CMTimeMakeWithSeconds(0.1, 600), null) { _ ->
-                if (slot == active) { count(); tell(pushNowPlaying = false); checkMix() }
+                if (slot == active) {
+                    if (PlayPrefs.liveFx.value && fadeJob == null && p.rate > 0f) {
+                        val a = LiveFx.abStartMs.value
+                        val b = LiveFx.abEndMs.value
+                        if (a != null && b != null && b > a + 400L && position() >= b) {
+                            p.seekToTime(CMTimeMakeWithSeconds(a / 1000.0, 600))
+                        }
+                    }
+                    count(); tell(pushNowPlaying = false); checkMix()
+                }
             }
         }
         val c = MPRemoteCommandCenter.sharedCommandCenter()
@@ -639,6 +716,8 @@ actual object Sound {
         shuffled = false; ordered = null
         load()
     }
+
+    actual fun audioLevel(): Float = AudioFilterBridge.driver?.currentAudioLevel() ?: 0f
 
     actual fun playMixRadio(seed: Song, pool: List<Song>) {
         if (seed.kind == "station" || seed.kind == "episode") return
@@ -746,6 +825,8 @@ actual object Sound {
         watchJob?.cancel(); watchJob = null
         loadJob?.cancel(); loadJob = null
         analysisJob?.cancel(); analysisJob = null
+        LiveFx.setBrakeFilter(null)
+        LiveFx.clearAbLoop()
         cancelFade()
         invalidatePlan()
         val s = queue.getOrNull(index) ?: return
@@ -1446,6 +1527,8 @@ actual object Sound {
         alreadyLoaded: Boolean,
     ) {
         userPaused = false
+        LiveFx.setBrakeFilter(null)
+        LiveFx.clearAbLoop()
         ensureAudioSession()
         softJob?.cancel(); softJob = null
         rideJob?.cancel(); rideJob = null

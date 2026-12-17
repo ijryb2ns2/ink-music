@@ -29,8 +29,10 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -182,6 +184,8 @@ fun ListenPlace(top: Dp, foot: Dp) {
             .filter { it.kind != "station" && it.kind != "episode" }
             .distinctBy { it.id }
     }
+    val receiptEnabled by PlayPrefs.receipt.collectAsState()
+    var showReceipt by remember { mutableStateOf(false) }
     val heroSong = now?.song ?: heard?.recent?.firstOrNull() ?: heard?.repeat?.firstOrNull() ?: tube?.liked?.firstOrNull()
     val heroList = remember(now, heard, tube) {
         when {
@@ -191,6 +195,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
             else -> emptyList()
         }
     }
+    Box(Modifier.fillMaxSize()) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = top - 14.dp, bottom = foot)) {
         item {
             val companion = when {
@@ -286,7 +291,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
                 }
             }
         }
-        if (quickSeeds.size > 1 || cratePool.isNotEmpty() || tube?.liked?.isNotEmpty() == true || keptSongs.isNotEmpty()) {
+        if (quickSeeds.size > 1 || cratePool.isNotEmpty() || tube?.liked?.isNotEmpty() == true || keptSongs.isNotEmpty() || receiptEnabled) {
             item(key = "quick-crate") {
                 Box(Modifier.cascade(2, opened)) {
                     QuickCrateBar(
@@ -294,6 +299,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
                         canPick = cratePool.isNotEmpty(),
                         likedCount = tube?.liked?.size ?: 0,
                         keptCount = keptSongs.size,
+                        showReceipt = receiptEnabled,
                         onShuffle = { Sound.play(quickSeeds.shuffled(), 0) },
                         onPick = {
                             val pick = cratePool.shuffled()
@@ -306,6 +312,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
                         onKept = {
                             if (keptSongs.isNotEmpty()) Sound.play(keptSongs.shuffled(), 0) else Pages.open(Page.Kept)
                         },
+                        onReceipt = { showReceipt = true },
                     )
                 }
             }
@@ -393,6 +400,10 @@ fun ListenPlace(top: Dp, foot: Dp) {
             shelves += "server:$name" to { ShelfLabel(name, PX_DISC); Shelf(albums, key = { it.id }) { a -> Tile(a.cover, a.title, a.artist) { Pages.open(Page.Record(a)) } } }
         }
         shelves.forEachIndexed { i, (k, body) -> item(key = k) { Column(Modifier.cascade(3 + i, opened)) { body() } } }
+    }
+    if (showReceipt) {
+        ListeningReceiptSheet { showReceipt = false }
+    }
     }
 }
 
@@ -548,10 +559,12 @@ private fun QuickCrateBar(
     canPick: Boolean,
     likedCount: Int,
     keptCount: Int,
+    showReceipt: Boolean,
     onShuffle: () -> Unit,
     onPick: () -> Unit,
     onLiked: () -> Unit,
     onKept: () -> Unit,
+    onReceipt: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 8.dp)) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
@@ -574,6 +587,9 @@ private fun QuickCrateBar(
             }
             if (keptCount > 0) {
                 CrateChip(PX_TAPE, "kept $keptCount", onKept)
+            }
+            if (showReceipt) {
+                CrateChip(PX_NOTE, "receipt", onReceipt)
             }
         }
     }

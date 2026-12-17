@@ -17,7 +17,9 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -30,21 +32,30 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -57,6 +68,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -71,8 +83,15 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.coroutineScope
@@ -473,4 +492,447 @@ private fun ToneSliderRow(
             maxLines = 1,
         )
     }
+}
+
+/**
+ * Real-time 1.5dp pixel audio envelope meter sampled directly from SwiftAudioCrossover's audio tap.
+ */
+@Composable
+fun LiveWaveform(
+    playing: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    val enabled by PlayPrefs.liveWaveform.collectAsState()
+    if (!enabled) return
+    val bars = 40
+    val history = remember { FloatArray(bars) }
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(playing, enabled) {
+        if (!playing) {
+            for (i in history.indices) history[i] = history[i] * 0.4f
+            tick++
+            return@LaunchedEffect
+        }
+        while (true) {
+            val raw = Sound.audioLevel().coerceIn(0f, 1f)
+            val shaped = kotlin.math.sqrt(raw).coerceIn(0.03f, 1f)
+            for (i in 0 until bars - 1) history[i] = history[i + 1]
+            history[bars - 1] = shaped
+            tick++
+            delay(44)
+        }
+    }
+    Canvas(modifier.height(16.dp)) {
+        val t = tick // subscribe to tick
+        if (t < 0) return@Canvas
+        val step = size.width / bars
+        val barW = 1.5.dp.toPx().coerceAtMost((step * 0.55f).coerceAtLeast(1f))
+        val cy = size.height / 2f
+        for (i in 0 until bars) {
+            val amp = history[i].coerceIn(0.04f, 1f)
+            val h = (amp * size.height * 0.92f).coerceAtLeast(2.dp.toPx())
+            val x = i * step + (step - barW) / 2f
+            val recency = i / (bars - 1f)
+            val col = if (i >= bars - 6 && playing) accent.copy(alpha = 0.92f)
+            else Ink.ink.copy(alpha = (0.18f + 0.48f * recency * amp).coerceIn(0.14f, 0.72f))
+            drawRect(col, Offset(x, cy - h / 2f), Size(barW, h))
+        }
+    }
+}
+
+/**
+ * Interactive DJ Playground: Vibe presets (Slowed+Reverb / Nightcore / Tape), XY Filter + Echo/Reverb touchpad,
+ * Hold-to-Stutter beat pads, independent Key Shift (-6..+6 st), and A-B Practice Loop.
+ */
+@Composable
+fun LiveFxConsole(
+    positionMs: Long,
+    accent: Color = Ink.ink,
+    compact: Boolean = false,
+) {
+    val vibe by LiveFx.vibe.collectAsState()
+    val filterNorm by LiveFx.filterNorm.collectAsState()
+    val washWet by LiveFx.washWet.collectAsState()
+    val fxHold by LiveFx.fxHold.collectAsState()
+    val keyShift by LiveFx.keyShift.collectAsState()
+    val stutterSubdiv by LiveFx.stutterSubdiv.collectAsState()
+    val abStart by LiveFx.abStartMs.collectAsState()
+    val abEnd by LiveFx.abEndMs.collectAsState()
+    val haptic = LocalHapticFeedback.current
+
+    Column(Modifier.fillMaxWidth()) {
+        // 1. Vibe presets + Reset
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            LiveFx.VIBES.forEach { v ->
+                val active = vibe == v.id
+                Word(
+                    v.label.uppercase(),
+                    pixel(12.sp, if (active) Ink.ink else Ink.dim),
+                    touch = 5.dp,
+                ) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    LiveFx.selectVibe(v.id)
+                }
+            }
+            if (LiveFx.isActive()) {
+                Word("RESET", pixel(11.sp, accent), touch = 5.dp) {
+                    LiveFx.resetAll()
+                }
+            }
+        }
+        Spacer(Modifier.height(if (compact) 8.dp else 10.dp))
+
+        // 2. XY Filter & Echo/Reverb Touchpad + Hold Latch
+        Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            val filterText = when {
+                filterNorm < -0.04f -> {
+                    val hz = (18_000.0 * (260.0 / 18_000.0).pow((-filterNorm).toDouble())).roundToInt()
+                    if (hz >= 1000) "LPF ${hz / 1000}.${(hz % 1000) / 100}K" else "LPF $hz"
+                }
+                filterNorm > 0.04f -> {
+                    val hz = (20.0 * (3_200.0 / 20.0).pow(filterNorm.toDouble())).roundToInt()
+                    if (hz >= 1000) "HPF ${hz / 1000}.${(hz % 1000) / 100}K" else "HPF $hz"
+                }
+                else -> "FILTER FLAT"
+            }
+            val washPct = (washWet * 100f).roundToInt()
+            BasicText("$filterText · WASH $washPct%", style = pixel(11.sp, Ink.mid), modifier = Modifier.weight(1f))
+            Word(
+                if (fxHold) "HOLD: ON" else "HOLD: OFF",
+                pixel(11.sp, if (fxHold) Ink.ink else Ink.dim),
+                touch = 4.dp,
+            ) { LiveFx.setHold(!fxHold) }
+        }
+        var padW by remember { mutableFloatStateOf(1f) }
+        var padH by remember { mutableFloatStateOf(1f) }
+        Box(
+            Modifier.fillMaxWidth().height(if (compact) 88.dp else 124.dp)
+                .border(1.dp, Ink.line)
+                .background(Ink.plate.copy(alpha = 0.45f))
+                .onSizeChanged { padW = it.width.toFloat().coerceAtLeast(1f); padH = it.height.toFloat().coerceAtLeast(1f) }
+                .pointerInput(fxHold) {
+                    detectTapGestures(
+                        onPress = { pos ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val fx = ((pos.x / padW) * 2f - 1f).coerceIn(-1f, 1f)
+                            val fy = (1f - (pos.y / padH)).coerceIn(0f, 1f)
+                            LiveFx.setXy(if (kotlin.math.abs(fx) < 0.07f) 0f else fx, if (fy < 0.06f) 0f else fy)
+                            val released = tryAwaitRelease()
+                            if (released && !LiveFx.fxHold.value) {
+                                LiveFx.setXy(0f, 0f)
+                            }
+                        },
+                    )
+                }
+                .pointerInput(fxHold) {
+                    detectDragGestures(
+                        onDragStart = { pos ->
+                            val fx = ((pos.x / padW) * 2f - 1f).coerceIn(-1f, 1f)
+                            val fy = (1f - (pos.y / padH)).coerceIn(0f, 1f)
+                            LiveFx.setXy(if (kotlin.math.abs(fx) < 0.07f) 0f else fx, if (fy < 0.06f) 0f else fy)
+                        },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            val fx = ((change.position.x / padW) * 2f - 1f).coerceIn(-1f, 1f)
+                            val fy = (1f - (change.position.y / padH)).coerceIn(0f, 1f)
+                            LiveFx.setXy(if (kotlin.math.abs(fx) < 0.07f) 0f else fx, if (fy < 0.06f) 0f else fy)
+                        },
+                        onDragEnd = {
+                            if (!LiveFx.fxHold.value) LiveFx.setXy(0f, 0f)
+                        },
+                        onDragCancel = {
+                            if (!LiveFx.fxHold.value) LiveFx.setXy(0f, 0f)
+                        },
+                    )
+                },
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val midX = size.width / 2f
+                val midY = size.height / 2f
+                drawLine(Ink.line, Offset(midX, 0f), Offset(midX, size.height), strokeWidth = 1.dp.toPx())
+                drawLine(Ink.line, Offset(0f, midY), Offset(size.width, midY), strokeWidth = 1.dp.toPx())
+                val px = ((filterNorm + 1f) / 2f).coerceIn(0f, 1f) * size.width
+                val py = (1f - washWet.coerceIn(0f, 1f)) * size.height
+                drawLine(accent.copy(alpha = 0.45f), Offset(px, 0f), Offset(px, size.height), strokeWidth = 1.dp.toPx())
+                drawLine(accent.copy(alpha = 0.45f), Offset(0f, py), Offset(size.width, py), strokeWidth = 1.dp.toPx())
+                val dot = 8.dp.toPx()
+                drawRect(Ink.ink, Offset(px - dot / 2f, py - dot / 2f), Size(dot, dot))
+            }
+            BasicText("LPF", style = pixel(9.sp, Ink.dim), modifier = Modifier.align(Alignment.BottomStart).padding(6.dp))
+            BasicText("WASH", style = pixel(9.sp, Ink.dim), modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp))
+            BasicText("HPF", style = pixel(9.sp, Ink.dim), modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp))
+        }
+        Spacer(Modifier.height(if (compact) 8.dp else 10.dp))
+
+        // 3. Hold-to-Stutter DJ Pads
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(2 to "1/2 BEAT", 4 to "1/4 BEAT", 8 to "1/8 STUTTER").forEach { (subdiv, label) ->
+                val active = stutterSubdiv == subdiv
+                Box(
+                    Modifier.weight(1f)
+                        .border(1.dp, if (active) accent else Ink.line)
+                        .background(if (active) accent.copy(alpha = 0.22f) else Color.Transparent)
+                        .pointerInput(subdiv) {
+                            detectTapGestures(
+                                onPress = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    LiveFx.setStutter(subdiv)
+                                    tryAwaitRelease()
+                                    LiveFx.setStutter(0)
+                                },
+                            )
+                        }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BasicText(label, style = pixel(11.sp, if (active) Ink.ink else Ink.mid), maxLines = 1)
+                }
+            }
+        }
+        Spacer(Modifier.height(if (compact) 8.dp else 10.dp))
+
+        // 4. Independent Key Shift + A-B Practice Loop
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            val st = kotlin.math.round(keyShift * 2f) / 2f
+            val keyStr = when {
+                st > 0.05f -> "+${st.toInt()}"
+                st < -0.05f -> "${st.toInt()}"
+                else -> "0"
+            }
+            BasicText("KEY $keyStr ST", style = pixel(11.sp, if (kotlin.math.abs(st) > 0.05f) Ink.ink else Ink.mid))
+            Spacer(Modifier.width(10.dp))
+            Word("-", pixel(14.sp, Ink.mid), touch = 6.dp) { LiveFx.setKeyShift((keyShift - 1f).roundToInt().toFloat()) }
+            Spacer(Modifier.width(4.dp))
+            Word("0", pixel(11.sp, Ink.dim), touch = 6.dp) { LiveFx.setKeyShift(0f) }
+            Spacer(Modifier.width(4.dp))
+            Word("+", pixel(14.sp, Ink.mid), touch = 6.dp) { LiveFx.setKeyShift((keyShift + 1f).roundToInt().toFloat()) }
+            Spacer(Modifier.weight(1f))
+            val abLabel = when {
+                abStart == null -> "LOOP: SET A"
+                abEnd == null -> "A ${clock(abStart)} · SET B"
+                else -> "${clock(abStart)}-${clock(abEnd)} · CLR"
+            }
+            Word(
+                abLabel,
+                pixel(11.sp, if (abStart != null) Ink.ink else Ink.mid),
+                touch = 6.dp,
+            ) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                LiveFx.tapAb(positionMs)
+            }
+        }
+    }
+}
+
+/**
+ * Thermal-paper Ink Records Listening Receipt generated from local `Heard` history + `Automix.signatures`.
+ */
+@Composable
+fun ListeningReceiptSheet(onClose: () -> Unit) {
+    val heardTick by Heard.changed.collectAsState()
+    val sigs by Automix.signatures.collectAsState()
+    val tubeLib by Tube.library.collectAsState()
+    val receipt by produceState<ReceiptData?>(null, heardTick, sigs, tubeLib) {
+        value = Here.off { buildReceiptData(sigs, tubeLib?.liked.orEmpty()) }
+    }
+    Box(
+        Modifier.fillMaxSize()
+            .background(Ink.black.copy(alpha = 0.82f))
+            .clickable(remember { MutableInteractionSource() }, indication = null) { onClose() }
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier.widthIn(max = 380.dp).fillMaxWidth(0.90f)
+                .heightIn(max = 620.dp)
+                .clickable(remember { MutableInteractionSource() }, indication = null) {},
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            // Serrated top thermal-paper edge
+            Canvas(Modifier.fillMaxWidth().height(8.dp)) {
+                val tooth = 8.dp.toPx()
+                val n = (size.width / tooth).toInt().coerceAtLeast(12)
+                val step = size.width / n
+                val path = Path().apply {
+                    moveTo(0f, size.height)
+                    for (i in 0 until n) {
+                        lineTo(i * step + step / 2f, 0f)
+                        lineTo((i + 1) * step, size.height)
+                    }
+                    close()
+                }
+                drawPath(path, Ink.ink)
+            }
+            Column(
+                Modifier.fillMaxWidth()
+                    .background(Ink.ink)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+            ) {
+                BasicText("INK RECORDS · RECEIPT", style = headline(22.sp, Ink.black))
+                BasicText(
+                    "ISSUE ${Moment.issue()}   ${Listening.day().uppercase()}",
+                    style = pixel(11.sp, Ink.black.copy(alpha = 0.65f)),
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+                Spacer(Modifier.height(10.dp))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.black.copy(alpha = 0.25f)))
+                Spacer(Modifier.height(10.dp))
+                val r = receipt
+                if (r == null) {
+                    BasicText("PRINTING RECEIPT...", style = pixel(12.sp, Ink.black.copy(alpha = 0.7f)))
+                } else if (r.totalPlays == 0) {
+                    BasicText("NO TRACKS HEARD YET — PLAY A RECORD TO PRINT YOUR RECEIPT", style = pixel(12.sp, Ink.black.copy(alpha = 0.7f)))
+                } else {
+                    ReceiptStatRow("TOTAL PLAYS", "${r.totalPlays} TRACKS")
+                    ReceiptStatRow("LISTENING TIME", "${r.totalMinutes} MIN")
+                    r.avgBpm?.let { ReceiptStatRow("AVG TEMPO", "$it BPM") }
+                    r.topKey?.let { ReceiptStatRow("FAV KEY", it) }
+                    Spacer(Modifier.height(10.dp))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.black.copy(alpha = 0.25f)))
+                    Spacer(Modifier.height(10.dp))
+                    BasicText("TOP ROTATION", style = pixel(11.sp, Ink.black.copy(alpha = 0.65f)))
+                    Spacer(Modifier.height(6.dp))
+                    r.topSongs.forEachIndexed { idx, entry ->
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                                    Sound.play(r.topSongs.map { it.song }, idx)
+                                    onClose()
+                                })
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BasicText("${idx + 1}".padStart(2, '0'), style = pixel(11.sp, Ink.black.copy(alpha = 0.65f)), modifier = Modifier.width(24.dp))
+                            Column(Modifier.weight(1f)) {
+                                BasicText(entry.song.title.uppercase(), style = headline(14.sp, Ink.black), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                BasicText(entry.song.artist.lowercase(), style = pixel(10.sp, Ink.black.copy(alpha = 0.65f)), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            BasicText("${entry.plays}X", style = pixel(12.sp, Ink.black), modifier = Modifier.padding(start = 10.dp))
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.black.copy(alpha = 0.25f)))
+                    Spacer(Modifier.height(10.dp))
+                    BasicText(r.archetype, style = headline(15.sp, Ink.black))
+                    BasicText(r.note, style = pixel(11.sp, Ink.black.copy(alpha = 0.68f)), modifier = Modifier.padding(top = 3.dp))
+                    Spacer(Modifier.height(14.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.background(Ink.black)
+                                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                                    Sound.play(r.topSongs.map { it.song }, 0)
+                                    onClose()
+                                })
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                        ) {
+                            BasicText("PLAY TOP ${r.topSongs.size}", style = pixel(12.sp, Ink.ink))
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Word("CLOSE", pixel(12.sp, Ink.black), touch = 6.dp, onClick = onClose)
+                    }
+                }
+                if (r != null && r.totalPlays == 0) {
+                    Spacer(Modifier.height(12.dp))
+                    Word("CLOSE", pixel(12.sp, Ink.black), touch = 6.dp, onClick = onClose)
+                }
+            }
+            // Serrated bottom thermal-paper edge
+            Canvas(Modifier.fillMaxWidth().height(8.dp)) {
+                val tooth = 8.dp.toPx()
+                val n = (size.width / tooth).toInt().coerceAtLeast(12)
+                val step = size.width / n
+                val path = Path().apply {
+                    moveTo(0f, 0f)
+                    for (i in 0 until n) {
+                        lineTo(i * step + step / 2f, size.height)
+                        lineTo((i + 1) * step, 0f)
+                    }
+                    close()
+                }
+                drawPath(path, Ink.ink)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReceiptStatRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        BasicText(label, style = pixel(11.sp, Ink.black.copy(alpha = 0.65f)), modifier = Modifier.weight(1f))
+        BasicText(value, style = pixel(12.sp, Ink.black).copy(textAlign = TextAlign.End))
+    }
+}
+
+private data class ReceiptSong(val song: Song, val plays: Int)
+private data class ReceiptData(
+    val totalPlays: Int,
+    val totalMinutes: Int,
+    val avgBpm: Int?,
+    val topKey: String?,
+    val topSongs: List<ReceiptSong>,
+    val archetype: String,
+    val note: String,
+)
+
+private fun buildReceiptData(sigs: Map<String, Automix.TrackSig>, liked: List<Song>): ReceiptData {
+    val all = Heard.all()
+    if (all.isEmpty()) return ReceiptData(0, 0, null, null, emptyList(), "NEW LISTENER", "")
+    val likedMap = liked.associateBy { it.id }
+    val totalMs = all.sumOf { it.optLong("ms").coerceAtLeast(0L) }
+    val counts = HashMap<String, Int>()
+    val lastObj = HashMap<String, JSONObject>()
+    val bpms = ArrayList<Int>()
+    val keys = HashMap<String, Int>()
+    var lateNight = 0
+    for (o in all) {
+        val id = o.optString("id")
+        if (id.isEmpty()) continue
+        counts[id] = (counts[id] ?: 0) + 1
+        lastObj[id] = o
+        val rawId = id.removePrefix("y").removePrefix("n")
+        val sig = sigs[rawId]
+        if (sig != null) {
+            if (sig.bpm > 0) bpms += sig.bpm
+            sig.camelot?.let { keys[it] = (keys[it] ?: 0) + 1 }
+        }
+        val at = o.optLong("at")
+        if (at > 0L) {
+            val hour = ((at / 3_600_000L) % 24L).toInt()
+            if (hour >= 23 || hour <= 4) lateNight++
+        }
+    }
+    val topSongs = counts.entries.sortedByDescending { it.value }.mapNotNull { (id, n) ->
+        val obj = lastObj[id] ?: return@mapNotNull null
+        val s = Listening.song(obj, likedMap) ?: return@mapNotNull null
+        ReceiptSong(s, n)
+    }.take(5)
+    val avgBpm = if (bpms.isNotEmpty()) bpms.sum() / bpms.size else null
+    val topKey = keys.maxByOrNull { it.value }?.key
+    val archetype = when {
+        lateNight > all.size / 3 -> "MIDNIGHT CRATE DIGGER"
+        (avgBpm ?: 0) >= 122 -> "HIGH-TEMPO RUNNER"
+        topKey != null && keys.size <= 4 -> "HARMONIC PURIST"
+        counts.size >= 40 -> "OMNIVOROUS ARCHIVIST"
+        else -> "ANALOG OBSESSIVE"
+    }
+    val note = when {
+        avgBpm != null && topKey != null -> "avg $avgBpm bpm · most resonant in $topKey"
+        topSongs.isNotEmpty() -> "${topSongs.first().song.title.lowercase()} led your rotation"
+        else -> "pressed from your listening log"
+    }
+    return ReceiptData(
+        totalPlays = all.size,
+        totalMinutes = (totalMs / 60_000L).toInt().coerceAtLeast(1),
+        avgBpm = avgBpm,
+        topKey = topKey,
+        topSongs = topSongs,
+        archetype = archetype,
+        note = note,
+    )
 }

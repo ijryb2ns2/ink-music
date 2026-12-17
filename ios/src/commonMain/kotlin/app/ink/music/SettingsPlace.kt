@@ -123,7 +123,9 @@ fun SettingsPage(part: String?, onClose: () -> Unit) {
     val opened = remember(part) { nowMs() }
     val title = when (part) { "music" -> "YOUR MUSIC"; "look" -> "THE LOOK"; "sound" -> "SOUND"; "offline" -> "OFFLINE"; "listening" -> "LISTENING"; "about" -> "ABOUT"; else -> "INK MUSIC" }
     val now by Sound.now.collectAsState()
+    var showReceipt by remember { mutableStateOf(false) }
     PageOver(onClose) { top ->
+        Box(Modifier.fillMaxSize()) {
         LazyColumn(
             Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -142,11 +144,15 @@ fun SettingsPage(part: String?, onClose: () -> Unit) {
                         "look" -> LookPart(opened)
                         "sound" -> SoundPart(opened)
                         "offline" -> OfflinePart(opened)
-                        "listening" -> ListeningPart(opened)
+                        "listening" -> ListeningPart(opened) { showReceipt = true }
                         "about" -> AboutPart(opened)
                     }
                 }
             }
+        }
+        if (showReceipt) {
+            ListeningReceiptSheet { showReceipt = false }
+        }
         }
     }
 }
@@ -434,6 +440,8 @@ private fun LookPart(opened: Long) {
     val lockScreenArt by Moving.lockScreen.collectAsState()
     val motionChoice by Moves.chosen.collectAsState()
     val beatMonitor by Automix.beatMonitor.collectAsState()
+    val liveWaveform by PlayPrefs.liveWaveform.collectAsState()
+    val standbyClock by PlayPrefs.standbyClock.collectAsState()
     val scope = rememberCoroutineScope()
     val rowOpen = rememberOpened("BEHIND THE PLAYER")
 
@@ -489,6 +497,22 @@ private fun LookPart(opened: Long) {
             "live bpm, 4-beat squares and camelot key monitor above the player scrubber when automix is on",
         ) {
             Pick(listOf("shown" to beatMonitor, "hidden" to !beatMonitor)) { Automix.setBeatMonitor(it == 0) }
+        }
+        SettingRow(
+            "LIVE WAVEFORM",
+            if (liveWaveform) "on" else "off",
+            rowOpen,
+            "real-time 1px pixel audio envelope meter above the player scrubber driven by the live audio tap",
+        ) {
+            Pick(listOf("on" to liveWaveform, "off" to !liveWaveform)) { PlayPrefs.setLiveWaveform(it == 0) }
+        }
+        SettingRow(
+            "STANDBY DESK CLOCK",
+            if (standbyClock) "on" else "off",
+            rowOpen,
+            "full-screen oled desk clock with a spinning vinyl record sleeve, live lyric & bpm/key readout in the player",
+        ) {
+            Pick(listOf("on" to standbyClock, "off" to !standbyClock)) { PlayPrefs.setStandbyClock(it == 0) }
         }
         SettingRow("LYRICS SIZE", lyricsSize, rowOpen, "how big the sung lines are on the player") {
             Pick(PlayerLook.SIZES.map { it to (it == lyricsSize) }) { PlayerLook.setLyricsSize(PlayerLook.SIZES[it]) }
@@ -613,6 +637,8 @@ private fun SoundPart(opened: Long) {
     val mixBeatMonitor by Automix.beatMonitor.collectAsState()
     val mixHistory by Automix.history.collectAsState()
     val tonePreset by TonePrefs.preset.collectAsState()
+    val liveFxOn by PlayPrefs.liveFx.collectAsState()
+    val turntableBrake by PlayPrefs.turntableBrake.collectAsState()
     val rowOpen = rememberOpened("TRANSITIONS")
 
     Column(Modifier.cascade(1, opened)) {
@@ -632,6 +658,24 @@ private fun SoundPart(opened: Long) {
             "real-time 3-band bass, vocal presence, air & stereo space applied cleanly through the audio DSP tap",
         ) {
             ToneConsole()
+        }
+
+        SettingRow(
+            "LIVE FX CONSOLE",
+            if (liveFxOn) "on" else "off",
+            rowOpen,
+            "vibe presets (slowed+reverb, nightcore, tape), xy filter/wash pad, beat-synced stutter pads, key shift (-6..+6 st) & a-b loop in the player",
+        ) {
+            Pick(listOf("on" to liveFxOn, "off" to !liveFxOn)) { PlayPrefs.setLiveFx(it == 0) }
+        }
+
+        SettingRow(
+            "TURNTABLE BRAKE",
+            if (turntableBrake) "on" else "off",
+            rowOpen,
+            "analog vinyl motor slowdown when pausing and spin-up when resuming (supersedes plain soft pause)",
+        ) {
+            Pick(listOf("on" to turntableBrake, "off" to !turntableBrake)) { PlayPrefs.setTurntableBrake(it == 0) }
         }
 
         SettingRow("SOFT PAUSE", if (softPause) "on" else "off", rowOpen, "a gentle fade out at pause, and fade back in at play") {
@@ -807,10 +851,11 @@ private fun OfflinePart(opened: Long) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ListeningPart(opened: Long) {
+private fun ListeningPart(opened: Long, onPrintReceipt: () -> Unit) {
     val lyrics by Lyrics.on.collectAsState()
     val privateOn by ListeningPrefs.privateOn.collectAsState()
     val skipTalking by ListeningPrefs.skipTalking.collectAsState()
+    val receiptOn by PlayPrefs.receipt.collectAsState()
     val blocked by Blocked.kept.collectAsState()
     val lb by ListenBrainz.account.collectAsState()
     val scope = rememberCoroutineScope()
@@ -818,6 +863,17 @@ private fun ListeningPart(opened: Long) {
     val rowOpen = rememberOpened()
 
     Column(Modifier.cascade(1, opened)) {
+        SettingRow(
+            "LISTENING RECEIPT",
+            if (receiptOn) "on" else "off",
+            rowOpen,
+            "thermal-paper ink records receipt generated from your listening log, top rotation, average bpm & favorite key",
+        ) {
+            Pick(listOf("on" to receiptOn, "off" to !receiptOn)) { PlayPrefs.setReceipt(it == 0) }
+            Spacer(Modifier.height(10.dp))
+            Word("print receipt ->", pixel(13.sp, Ink.ink), touch = 8.dp, onClick = onPrintReceipt)
+        }
+
         SettingRow("LYRICS", if (lyrics) "on" else "off", rowOpen, "the words over the player, line by line as they're sung: better lyrics, lrclib, else youtube music") {
             Pick(listOf("on" to lyrics, "off" to !lyrics)) { if ((it == 0) != lyrics) Lyrics.toggle() }
         }

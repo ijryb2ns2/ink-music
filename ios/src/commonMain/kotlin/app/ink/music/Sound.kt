@@ -65,6 +65,8 @@ expect object Sound {
     fun radio(on: Boolean)
     /** Builds & plays a harmonically/BPM-matched AutoMix queue starting from [seed] using [pool] + library tracks. */
     fun playMixRadio(seed: Song, pool: List<Song> = emptyList())
+    /** Instantaneous audio peak envelope (0..1) from the live audio tap for 1px waveform meters. */
+    fun audioLevel(): Float
     /** Silent from now on (pictures of the screens taken while it plays). */
     fun quiet()
     /** Fade down smoothly over 10 seconds and pause (sleep timer). */

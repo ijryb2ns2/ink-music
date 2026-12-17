@@ -517,10 +517,22 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var spaceWet: Float = 0
     }
 
+    private final class LiveFxControls {
+        var lock = os_unfair_lock()
+        var filterNorm: Float = 0      // -1 = low-pass sweep, 0 = bypass, +1 = high-pass sweep
+        var echoWet: Float = 0         // 0..0.75
+        var reverbWet: Float = 0       // 0..0.75
+        var pitchSemitones: Float = 0  // -6..+6
+        var stutterMix: Float = 0      // 0 or 1
+        var stutterSliceMs: Float = 250
+        var meterLevel: Float = 0      // smoothed peak amplitude 0..1 for real-time waveform
+    }
+
     /// Isolated DSP processor owned 1:1 by a single MTAudioProcessingTap (created in attach, released in tapFinalize).
     private final class TapProcessor {
         unowned let controls: SlotControls
         unowned let tone: ToneControls
+        unowned let liveFx: LiveFxControls
         let generation: UInt64
 
         var appliedHpHz: Float = -1
@@ -547,6 +559,12 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var lastUserMidDb: Float = 0
         var lastUserTrebleDb: Float = 0
         var lastUserSpaceWet: Float = 0
+        var lastLiveFilter: Float = 0
+        var lastLiveEchoWet: Float = 0
+        var lastLiveReverbWet: Float = 0
+        var lastLivePitch: Float = 0
+        var lastLiveStutterMix: Float = 0
+        var lastLiveStutterSliceMs: Float = 250
 
         var sampleRate: Double = 44100
         var isFloat: Bool = true
@@ -565,15 +583,17 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         let reverb = StereoReverbState()
         let repeater = BeatRepeaterState()
 
-        init(controls: SlotControls, tone: ToneControls, generation: UInt64) {
+        init(controls: SlotControls, tone: ToneControls, liveFx: LiveFxControls, generation: UInt64) {
             self.controls = controls
             self.tone = tone
+            self.liveFx = liveFx
             self.generation = generation
         }
     }
 
     private let slots = [SlotControls(), SlotControls()]
     private let toneControls = ToneControls()
+    private let liveFxControls = LiveFxControls()
 
     func setToneEq(bassDb: Float, midDb: Float, trebleDb: Float, spaceWet: Float) {
         os_unfair_lock_lock(&toneControls.lock)
@@ -582,6 +602,60 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         toneControls.trebleDb = min(max(trebleDb, -9), 9)
         toneControls.spaceWet = min(max(spaceWet, 0), 0.40)
         os_unfair_lock_unlock(&toneControls.lock)
+    }
+
+    func setLiveFx(
+        filterNorm: Float,
+        echoWet: Float,
+        reverbWet: Float,
+        pitchSemitones: Float,
+        stutterMix: Float,
+        stutterSliceMs: Float
+    ) {
+        let clampedPitch = min(max(pitchSemitones, -6), 6)
+        os_unfair_lock_lock(&liveFxControls.lock)
+        liveFxControls.filterNorm = min(max(filterNorm, -1), 1)
+        liveFxControls.echoWet = min(max(echoWet, 0), 0.75)
+        liveFxControls.reverbWet = min(max(reverbWet, 0), 0.75)
+        liveFxControls.pitchSemitones = clampedPitch
+        liveFxControls.stutterMix = min(max(stutterMix, 0), 1)
+        liveFxControls.stutterSliceMs = min(max(stutterSliceMs, 45), 900)
+        os_unfair_lock_unlock(&liveFxControls.lock)
+        if abs(clampedPitch) > 0.05 {
+            for c in slots {
+                var needBuild = false
+                var sr: Double = 44100
+                var ch: Int = 2
+                os_unfair_lock_lock(&c.lock)
+                sr = c.measuredSampleRate > 0 ? c.measuredSampleRate : 44100
+                ch = c.measuredChannels > 0 ? c.measuredChannels : 2
+                if c.preparedPitchNode == nil || c.preparedPitchSr != sr || c.preparedPitchCh != ch {
+                    needBuild = true
+                }
+                os_unfair_lock_unlock(&c.lock)
+                if needBuild {
+                    let built = SignalsmithPitchNode(sampleRate: sr, channels: Int32(ch))
+                    let lat = built.latencyMs()
+                    os_unfair_lock_lock(&c.lock)
+                    if c.preparedPitchNode == nil || c.preparedPitchSr != sr || c.preparedPitchCh != ch {
+                        c.preparedPitchNode = built
+                        c.preparedPitchSr = sr
+                        c.preparedPitchCh = ch
+                        c.measuredPitchLatencyMs = lat
+                    }
+                    os_unfair_lock_unlock(&c.lock)
+                }
+            }
+        }
+    }
+
+    func currentAudioLevel() -> Float {
+        var lvl: Float = 0
+        if os_unfair_lock_trylock(&liveFxControls.lock) {
+            lvl = liveFxControls.meterLevel
+            os_unfair_lock_unlock(&liveFxControls.lock)
+        }
+        return lvl
     }
 
     func setCutoffs(slot: Int32, highPassHz: Float, lowPassHz: Float) {
@@ -803,7 +877,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
 
             guard readSlotGen(controls).gen == gen else { return }
 
-            let processor = TapProcessor(controls: controls, tone: toneControls, generation: gen)
+            let processor = TapProcessor(controls: controls, tone: toneControls, liveFx: liveFxControls, generation: gen)
             let unmanaged = Unmanaged.passRetained(processor)
             var callbacks = MTAudioProcessingTapCallbacks(
                 version: kMTAudioProcessingTapCallbacksVersion_0,
@@ -905,14 +979,24 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         proc.lastReverbDecay = 0.72
         proc.lastRepeaterMix = 0
         proc.lastRepeaterSliceMs = 375
+        proc.lastLiveFilter = 0
+        proc.lastLiveEchoWet = 0
+        proc.lastLiveReverbWet = 0
+        proc.lastLivePitch = 0
+        proc.lastLiveStutterMix = 0
+        proc.lastLiveStutterSliceMs = 250
         proc.wasPitchEngaged = false
         var wantPitch = false
         var existingNode: SignalsmithPitchNode?
+        if os_unfair_lock_trylock(&proc.liveFx.lock) {
+            if abs(proc.liveFx.pitchSemitones) > 0.05 { wantPitch = true }
+            os_unfair_lock_unlock(&proc.liveFx.lock)
+        }
         os_unfair_lock_lock(&proc.controls.lock)
         if proc.controls.generation == proc.generation {
             proc.controls.measuredSampleRate = sr
             proc.controls.measuredChannels = ch
-            wantPitch = proc.controls.targetPitchEngaged
+            if proc.controls.targetPitchEngaged { wantPitch = true }
             if proc.controls.preparedPitchSr == sr && proc.controls.preparedPitchCh == ch {
                 existingNode = proc.controls.preparedPitchNode
             }
@@ -1008,22 +1092,67 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             os_unfair_lock_unlock(&proc.tone.lock)
         }
 
-        let hpHz = proc.lastHpHz
-        let lpHz = proc.lastLpHz
+        if os_unfair_lock_trylock(&proc.liveFx.lock) {
+            proc.lastLiveFilter = proc.liveFx.filterNorm
+            proc.lastLiveEchoWet = proc.liveFx.echoWet
+            proc.lastLiveReverbWet = proc.liveFx.reverbWet
+            proc.lastLivePitch = proc.liveFx.pitchSemitones
+            proc.lastLiveStutterMix = proc.liveFx.stutterMix
+            proc.lastLiveStutterSliceMs = proc.liveFx.stutterSliceMs
+            os_unfair_lock_unlock(&proc.liveFx.lock)
+        }
+
+        var hpHz = proc.lastHpHz
+        var lpHz = proc.lastLpHz
         let vocalCutDb = proc.lastVocalCutDb
         let dryGain = proc.lastDryGain
-        let echoWet = proc.lastEchoWet
+        var echoWet = proc.lastEchoWet
         let echoDelayMs = proc.lastEchoDelayMs
-        let echoFeedback = proc.lastEchoFeedback
-        let reverbWet = max(proc.lastReverbWet, proc.lastUserSpaceWet)
-        let reverbDecay = proc.lastReverbWet > 0.002 ? proc.lastReverbDecay : 0.62
-        let repeaterMix = proc.lastRepeaterMix
-        let repeaterSliceMs = proc.lastRepeaterSliceMs
-        let pitchSemitones = proc.lastPitchSemitones
-        let pitchEngaged = proc.lastPitchEngaged
+        var echoFeedback = proc.lastEchoFeedback
+        var reverbWet = max(proc.lastReverbWet, proc.lastUserSpaceWet)
+        let reverbDecay = proc.lastReverbWet > 0.002 ? proc.lastReverbDecay : 0.68
+        var repeaterMix = proc.lastRepeaterMix
+        var repeaterSliceMs = proc.lastRepeaterSliceMs
+        var pitchSemitones = proc.lastPitchSemitones
+        var pitchEngaged = proc.lastPitchEngaged
         let userBassDb = proc.lastUserBassDb
         let userMidDb = proc.lastUserMidDb
         let userTrebleDb = proc.lastUserTrebleDb
+
+        let automixEngaged = hpHz > 12 || lpHz < 19500 || echoWet > 0.002 || dryGain < 0.998 || pitchEngaged || repeaterMix > 0.002
+        if !automixEngaged {
+            if proc.lastLiveFilter < -0.02 {
+                let t = Double(min(1, max(0, -proc.lastLiveFilter)))
+                lpHz = Float(18_000.0 * pow(260.0 / 18_000.0, t))
+            } else if proc.lastLiveFilter > 0.02 {
+                let t = Double(min(1, max(0, proc.lastLiveFilter)))
+                hpHz = Float(20.0 * pow(3_200.0 / 20.0, t))
+            }
+            if proc.lastLiveEchoWet > 0.002 {
+                echoWet = proc.lastLiveEchoWet
+                echoFeedback = 0.56
+            }
+            if proc.lastLiveReverbWet > reverbWet {
+                reverbWet = proc.lastLiveReverbWet
+            }
+            if proc.lastLiveStutterMix > 0.002 {
+                repeaterMix = proc.lastLiveStutterMix
+                repeaterSliceMs = proc.lastLiveStutterSliceMs
+            }
+            if abs(proc.lastLivePitch) > 0.05 {
+                pitchSemitones = proc.lastLivePitch
+                pitchEngaged = true
+                if proc.pitchNode == nil {
+                    if os_unfair_lock_trylock(&proc.controls.lock) {
+                        if proc.controls.preparedPitchSr == proc.sampleRate &&
+                            proc.controls.preparedPitchCh == proc.channels {
+                            proc.pitchNode = proc.controls.preparedPitchNode
+                        }
+                        os_unfair_lock_unlock(&proc.controls.lock)
+                    }
+                }
+            }
+        }
 
         if hpHz != proc.appliedHpHz {
             proc.hp.configureHighPass(freq: Double(hpHz), sampleRate: proc.sampleRate)
@@ -1051,6 +1180,26 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         }
 
         let buffers = UnsafeMutableAudioBufferListPointer(bufferListInOut)
+
+        // Lightweight peak meter envelope for real-time 1px waveform (stride-8, zero allocations)
+        if let firstBuf = buffers.first, let rawFirst = firstBuf.mData {
+            let count = min(frames, Int(firstBuf.mDataByteSize) / MemoryLayout<Float>.size)
+            if count > 0 {
+                let p = rawFirst.assumingMemoryBound(to: Float.self)
+                var peak: Float = 0
+                var idx = 0
+                while idx < count {
+                    let a = abs(p[idx])
+                    if a.isFinite && a > peak { peak = a }
+                    idx += 8
+                }
+                if os_unfair_lock_trylock(&proc.liveFx.lock) {
+                    let prev = proc.liveFx.meterLevel
+                    proc.liveFx.meterLevel = peak > prev ? (prev * 0.35 + peak * 0.65) : (prev * 0.80 + peak * 0.20)
+                    os_unfair_lock_unlock(&proc.liveFx.lock)
+                }
+            }
+        }
 
         // 1) Signalsmith polyphonic harmonic key-lock pitch shift (only active when shift needed)
         if pitchEngaged, let pNode = proc.pitchNode {

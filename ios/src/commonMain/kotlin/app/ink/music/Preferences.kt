@@ -344,3 +344,232 @@ object TonePrefs {
         Store.set("tone.space", _spaceWet.value.toString())
     }
 }
+
+/**
+ * Persistent on/off switches for Ink's interactive & tactile playground features.
+ * Every feature can be cleanly disabled without affecting core playback or AutoMix.
+ */
+object PlayPrefs {
+    private val _liveFx = MutableStateFlow(Store.get("play.live_fx") != "off")
+    val liveFx: StateFlow<Boolean> = _liveFx
+    fun setLiveFx(on: Boolean) {
+        _liveFx.value = on
+        Store.set("play.live_fx", if (on) "on" else "off")
+        if (!on) LiveFx.resetAll()
+    }
+
+    private val _turntableBrake = MutableStateFlow(Store.get("play.brake") != "off")
+    val turntableBrake: StateFlow<Boolean> = _turntableBrake
+    fun setTurntableBrake(on: Boolean) {
+        _turntableBrake.value = on
+        Store.set("play.brake", if (on) "on" else "off")
+    }
+
+    private val _liveWaveform = MutableStateFlow(Store.get("play.waveform") != "off")
+    val liveWaveform: StateFlow<Boolean> = _liveWaveform
+    fun setLiveWaveform(on: Boolean) {
+        _liveWaveform.value = on
+        Store.set("play.waveform", if (on) "on" else "off")
+    }
+
+    private val _standbyClock = MutableStateFlow(Store.get("play.standby") != "off")
+    val standbyClock: StateFlow<Boolean> = _standbyClock
+    fun setStandbyClock(on: Boolean) {
+        _standbyClock.value = on
+        Store.set("play.standby", if (on) "on" else "off")
+    }
+
+    private val _receipt = MutableStateFlow(Store.get("play.receipt") != "off")
+    val receipt: StateFlow<Boolean> = _receipt
+    fun setReceipt(on: Boolean) {
+        _receipt.value = on
+        Store.set("play.receipt", if (on) "on" else "off")
+    }
+}
+
+/**
+ * Live interactive FX state: Vibe presets (Slowed+Reverb, Nightcore, Tape), XY Filter/Wash pad,
+ * Beat-Synced Stutter, independent Key Shift (-6..+6 st), and A-B Practice Loop.
+ */
+object LiveFx {
+    data class Vibe(
+        val id: String,
+        val label: String,
+        val speed: Float,
+        val pitchSt: Float,
+        val filterNorm: Float,
+        val washWet: Float,
+    )
+
+    val VIBES = listOf(
+        Vibe("normal", "normal", 1.0f, 0f, 0f, 0f),
+        Vibe("slowed", "slowed+rev", 0.84f, -2.0f, -0.22f, 0.42f),
+        Vibe("nightcore", "nightcore", 1.18f, 2.5f, 0f, 0f),
+        Vibe("tape", "tape", 0.97f, -0.5f, -0.18f, 0.14f),
+    )
+
+    private val _vibe = MutableStateFlow("normal")
+    val vibe: StateFlow<String> = _vibe
+
+    private val _keyShift = MutableStateFlow(0f)
+    val keyShift: StateFlow<Float> = _keyShift
+
+    private val _filterNorm = MutableStateFlow(0f)
+    val filterNorm: StateFlow<Float> = _filterNorm
+
+    private val _washWet = MutableStateFlow(0f)
+    val washWet: StateFlow<Float> = _washWet
+
+    private val _fxHold = MutableStateFlow(false)
+    val fxHold: StateFlow<Boolean> = _fxHold
+
+    private val _stutterSubdiv = MutableStateFlow(0)
+    val stutterSubdiv: StateFlow<Int> = _stutterSubdiv
+
+    private val _abStartMs = MutableStateFlow<Long?>(null)
+    val abStartMs: StateFlow<Long?> = _abStartMs
+
+    private val _abEndMs = MutableStateFlow<Long?>(null)
+    val abEndMs: StateFlow<Long?> = _abEndMs
+
+    private var brakeFilterOverride: Float? = null
+
+    private var applier: ((Float, Float, Float, Float, Float, Float) -> Unit)? = null
+    private var speedApplier: ((Float) -> Unit)? = null
+    private var beatMsProvider: (() -> Double?)? = null
+
+    fun registerApplier(fn: (filterNorm: Float, echoWet: Float, reverbWet: Float, pitchSemitones: Float, stutterMix: Float, stutterSliceMs: Float) -> Unit) {
+        applier = fn
+        push()
+    }
+
+    fun registerSpeedApplier(fn: (Float) -> Unit) {
+        speedApplier = fn
+    }
+
+    fun registerBeatMsProvider(fn: () -> Double?) {
+        beatMsProvider = fn
+    }
+
+    fun selectVibe(id: String) {
+        val v = VIBES.firstOrNull { it.id == id } ?: return
+        _vibe.value = v.id
+        _keyShift.value = v.pitchSt
+        _filterNorm.value = v.filterNorm
+        _washWet.value = v.washWet
+        _stutterSubdiv.value = 0
+        if (v.id == "slowed" || v.id == "tape") _fxHold.value = true
+        else if (v.id == "normal") _fxHold.value = false
+        speedApplier?.invoke(v.speed)
+        push()
+    }
+
+    fun setKeyShift(st: Float) {
+        _keyShift.value = st.coerceIn(-6f, 6f)
+        if (_vibe.value != "normal") _vibe.value = "custom"
+        push()
+    }
+
+    fun setXy(filterNorm: Float, washWet: Float) {
+        _filterNorm.value = filterNorm.coerceIn(-1f, 1f)
+        _washWet.value = washWet.coerceIn(0f, 1f)
+        push()
+    }
+
+    fun setHold(hold: Boolean) {
+        _fxHold.value = hold
+        if (!hold && _vibe.value == "normal") {
+            _filterNorm.value = 0f
+            _washWet.value = 0f
+            push()
+        }
+    }
+
+    fun setStutter(subdiv: Int) {
+        _stutterSubdiv.value = subdiv
+        push()
+    }
+
+    fun setBrakeFilter(filter: Float?) {
+        brakeFilterOverride = filter
+        push()
+    }
+
+    fun tapAb(posMs: Long) {
+        val a = _abStartMs.value
+        val b = _abEndMs.value
+        when {
+            a == null -> {
+                _abStartMs.value = posMs.coerceAtLeast(0L)
+                _abEndMs.value = null
+            }
+            b == null -> {
+                if (posMs > a + 500L) _abEndMs.value = posMs
+                else {
+                    _abStartMs.value = posMs.coerceAtLeast(0L)
+                }
+            }
+            else -> {
+                _abStartMs.value = null
+                _abEndMs.value = null
+            }
+        }
+    }
+
+    fun clearAbLoop() {
+        _abStartMs.value = null
+        _abEndMs.value = null
+    }
+
+    fun resetAll() {
+        _vibe.value = "normal"
+        _keyShift.value = 0f
+        _filterNorm.value = 0f
+        _washWet.value = 0f
+        _fxHold.value = false
+        _stutterSubdiv.value = 0
+        brakeFilterOverride = null
+        clearAbLoop()
+        speedApplier?.invoke(1f)
+        push()
+    }
+
+    fun isActive(): Boolean =
+        _vibe.value != "normal" ||
+            kotlin.math.abs(_keyShift.value) > 0.05f ||
+            kotlin.math.abs(_filterNorm.value) > 0.03f ||
+            _washWet.value > 0.03f ||
+            _stutterSubdiv.value > 0 ||
+            (_abStartMs.value != null && _abEndMs.value != null)
+
+    fun summary(): String {
+        val v = VIBES.firstOrNull { it.id == _vibe.value }
+        return when {
+            v != null && v.id != "normal" -> v.label
+            kotlin.math.abs(_keyShift.value) > 0.05f -> {
+                val st = kotlin.math.round(_keyShift.value * 2f) / 2f
+                "key ${if (st > 0) "+" else ""}$st"
+            }
+            _abStartMs.value != null && _abEndMs.value != null -> "a-b loop"
+            isActive() -> "fx on"
+            else -> "fx"
+        }
+    }
+
+    private fun push() {
+        val f = brakeFilterOverride ?: _filterNorm.value
+        val w = _washWet.value.coerceIn(0f, 1f)
+        val echoWet = (w * 0.48f).coerceIn(0f, 0.55f)
+        val revWet = (w * 0.65f).coerceIn(0f, 0.70f)
+        val subdiv = _stutterSubdiv.value
+        val beatMs = (beatMsProvider?.invoke() ?: 500.0).coerceIn(300.0, 900.0)
+        val sliceMs = when (subdiv) {
+            2 -> (beatMs * 0.50).toFloat()
+            4 -> (beatMs * 0.25).toFloat()
+            8 -> (beatMs * 0.125).toFloat()
+            else -> 250f
+        }
+        applier?.invoke(f, echoWet, revWet, _keyShift.value, if (subdiv > 0) 1f else 0f, sliceMs)
+    }
+}
+

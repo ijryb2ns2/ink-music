@@ -66,13 +66,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -413,6 +417,9 @@ fun Player(n: Now, onClose: () -> Unit) {
         val marqueeOn by PlayerLook.marquee.collectAsState()
         val nameSize by PlayerLook.nameSize.collectAsState()
         val look by Looks.on.collectAsState()
+        val fxEnabled by PlayPrefs.liveFx.collectAsState()
+        val standbyEnabled by PlayPrefs.standbyClock.collectAsState()
+        var standbyUp by remember { mutableStateOf(false) }
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val wide = maxWidth >= 680.dp && maxWidth > maxHeight
             val maxW = maxWidth
@@ -441,6 +448,9 @@ fun Player(n: Now, onClose: () -> Unit) {
                     mixThrough = mixThrough,
                     maxW = maxW,
                     maxH = maxH,
+                    fxEnabled = fxEnabled,
+                    standbyEnabled = standbyEnabled,
+                    onStandby = { standbyUp = true },
                     onClose = onClose,
                 )
             } else {
@@ -452,6 +462,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                 var sleepUp by remember { mutableStateOf(false) }
                 var pitchUp by remember { mutableStateOf(false) }
                 var toneUp by remember { mutableStateOf(false) }
+                var fxUp by remember { mutableStateOf(false) }
                 val sleepAt by Sleep.at.collectAsState()
                 val fold = allowFold && folded && lyric != null
                 LaunchedEffect(sing, lyric == null, allowFold) { if (!allowFold || !sing || lyric == null) folded = false }
@@ -460,9 +471,14 @@ fun Player(n: Now, onClose: () -> Unit) {
                     Fit(least = 12f / 13) {
                         Centred(
                             start = {
-                                if (n.song.kind != "station" && n.song.kind != "episode") {
-                                    val fadesLabel = when (mixMode) { Automix.AUTOMIX -> "automix"; Automix.CROSSFADE -> "xfade"; else -> "no fades" }
-                                    Word(fadesLabel, pixel(TOP, if (mixMode != Automix.OFF) Ink.ink else SAID), touch = 10.dp) { Automix.cycleMode() }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (n.song.kind != "station" && n.song.kind != "episode") {
+                                        val fadesLabel = when (mixMode) { Automix.AUTOMIX -> "automix"; Automix.CROSSFADE -> "xfade"; else -> "no fades" }
+                                        Word(fadesLabel, pixel(TOP, if (mixMode != Automix.OFF) Ink.ink else SAID), touch = 10.dp) { Automix.cycleMode() }
+                                    }
+                                    if (standbyEnabled) {
+                                        Word("desk", pixel(TOP, SAID), touch = 10.dp) { standbyUp = true }
+                                    }
                                 }
                             },
                             middle = { Pixel(CLOSE, "close", SAID, cell = 3.dp, onClick = onClose) },
@@ -479,7 +495,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                                 Word(said, pixel(TOP, if (sleepAt != 0L || sleepUp) Ink.ink else SAID), touch = 10.dp) {
                                     if (sleepAt != 0L) Sleep.set(null) else {
                                         sleepUp = !sleepUp
-                                        if (sleepUp) { pitchUp = false; toneUp = false }
+                                        if (sleepUp) { pitchUp = false; toneUp = false; fxUp = false }
                                     }
                                 }
                             },
@@ -595,7 +611,24 @@ fun Player(n: Now, onClose: () -> Unit) {
                                 }
                                 Spacer(Modifier.height(if (tabletPortrait) 10.dp else 6.dp))
                                 Box(Modifier.widthIn(max = colMax).fillMaxWidth()) {
-                                    if (toneUp) {
+                                    if (fxUp && fxEnabled) {
+                                        val fxPos by produceState(n.position, n) {
+                                            val since = nowMs()
+                                            while (true) {
+                                                value = n.positionNow(0, since)
+                                                if (!n.playing || !n.moving) break
+                                                delay(150)
+                                            }
+                                        }
+                                        Column(Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 24.dp else 16.dp)) {
+                                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                                BasicText("LIVE FX", style = pixel(12.sp, Ink.mid), modifier = Modifier.weight(1f))
+                                                Word("done", pixel(13.sp, Ink.ink), touch = 6.dp) { fxUp = false }
+                                            }
+                                            Spacer(Modifier.height(6.dp))
+                                            LiveFxConsole(positionMs = fxPos, accent = accent, compact = true)
+                                        }
+                                    } else if (toneUp) {
                                         Column(Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 24.dp else 16.dp)) {
                                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                                 BasicText("TONE / EQ", style = pixel(12.sp, Ink.mid), modifier = Modifier.weight(1f))
@@ -623,6 +656,10 @@ fun Player(n: Now, onClose: () -> Unit) {
                                     } else {
                                         val tonePreset by TonePrefs.preset.collectAsState()
                                         val toneOn = tonePreset != "flat" || TonePrefs.isActive()
+                                        LiveFx.vibe.collectAsState().value
+                                        LiveFx.keyShift.collectAsState().value
+                                        LiveFx.abStartMs.collectAsState().value
+                                        val fxOn = fxEnabled && LiveFx.isActive()
                                         Fit(least = 12f / 14) {
                                             Row(Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 24.dp else 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                                                 Word("up next", pixel(16.sp, SAID), touch = 10.dp) { queueUp = true }
@@ -635,14 +672,28 @@ fun Player(n: Now, onClose: () -> Unit) {
                                                     touch = 10.dp,
                                                 ) {
                                                     toneUp = true
+                                                    fxUp = false
                                                     pitchUp = false
                                                     sleepUp = false
+                                                }
+                                                if (fxEnabled) {
+                                                    Word(
+                                                        if (fxOn) LiveFx.summary() else "fx",
+                                                        pixel(16.sp, if (fxOn) Ink.ink else OFF),
+                                                        touch = 10.dp,
+                                                    ) {
+                                                        fxUp = true
+                                                        toneUp = false
+                                                        pitchUp = false
+                                                        sleepUp = false
+                                                    }
                                                 }
                                                 if (n.song.kind != "station") {
                                                     val spdOn = kotlin.math.abs(n.speed - 1f) > 0.005f
                                                     Word(if (spdOn) fmtSpeed(n.speed) else "pitch", pixel(16.sp, if (spdOn) Ink.ink else OFF), touch = 10.dp) {
                                                         pitchUp = true
                                                         toneUp = false
+                                                        fxUp = false
                                                         sleepUp = false
                                                     }
                                                 }
@@ -679,6 +730,13 @@ fun Player(n: Now, onClose: () -> Unit) {
             enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { (it * .06f).toInt() } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
             exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { (it * .04f).toInt() } + fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
         ) { QueuePage { queueUp = false } }
+        AnimatedVisibility(
+            standbyUp && standbyEnabled,
+            enter = fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+            exit = fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
+        ) {
+            StandByClockOverlay(n = n, cover = cover, accent = accent, lyric = lyric, onClose = { standbyUp = false })
+        }
     }
 }
 
@@ -711,13 +769,22 @@ private fun WidePlayer(
     mixThrough: Float?,
     maxW: Dp,
     maxH: Dp,
+    fxEnabled: Boolean,
+    standbyEnabled: Boolean,
+    onStandby: () -> Unit,
     onClose: () -> Unit,
 ) {
     val artistSp = when (nameSize) { "small" -> 104.sp; "large" -> 164.sp; else -> 140.sp }
     val footReserve = if (marqueeOn) (artistSp.value * 1.12f).dp else 74.dp
-    val tabs = remember(n.song.kind) {
-        if (n.song.kind == "station" || n.song.kind == "episode") listOf("lyrics", "up next", "tone", "notes")
-        else listOf("record", "lyrics", "up next", "tone", "notes")
+    val tabs = remember(n.song.kind, fxEnabled) {
+        buildList {
+            if (n.song.kind != "station" && n.song.kind != "episode") add("record")
+            add("lyrics")
+            add("up next")
+            add("tone")
+            if (fxEnabled) add("fx")
+            add("notes")
+        }
     }
     var chosenTab by remember { mutableStateOf("up next") }
     val panel = chosenTab.takeIf { it in tabs } ?: "up next"
@@ -744,12 +811,15 @@ private fun WidePlayer(
         }
 
         Column(Modifier.fillMaxSize()) {
-            // top bar (speaker + close at top right, matching Desktop)
+            // top bar (standby + speaker + close at top right, matching Desktop)
             Row(
                 Modifier.fillMaxWidth().padding(start = 32.dp, end = 24.dp, top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Spacer(Modifier.weight(1f))
+                if (standbyEnabled) {
+                    Word("STANDBY", pixel(12.sp, SAID), Modifier.padding(end = 14.dp), touch = 8.dp, onClick = onStandby)
+                }
                 Box(Modifier.padding(10.dp)) { Sprite(SPEAKER, SAID, 2.dp) }
                 Spacer(Modifier.width(8.dp))
                 Pixel(CLOSE, "close", SAID, onClick = onClose)
@@ -921,6 +991,19 @@ private fun WidePlayer(
                             "record" -> WideRecordPanel(n.song)
                             "tone" -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                                 ToneConsole(accent = accent)
+                            }
+                            "fx" -> {
+                                val fxPos by produceState(n.position, n) {
+                                    val since = nowMs()
+                                    while (true) {
+                                        value = n.positionNow(0, since)
+                                        if (!n.playing || !n.moving) break
+                                        delay(150)
+                                    }
+                                }
+                                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                                    LiveFxConsole(positionMs = fxPos, accent = accent, compact = false)
+                                }
                             }
                             else -> WideNotesPanel(n.song)
                         }
@@ -1153,6 +1236,9 @@ private fun Scrubber(
     val mixMode by Automix.mode.collectAsState()
     val mixStage by Automix.stage.collectAsState()
     val showBeatMonitor by Automix.beatMonitor.collectAsState()
+    val abStart by LiveFx.abStartMs.collectAsState()
+    val abEnd by LiveFx.abEndMs.collectAsState()
+    val fxEnabled by PlayPrefs.liveFx.collectAsState()
     val activeMix = mixing?.takeIf { it.intoId == n.song.id }
     val activeThrough = if (activeMix != null) mixThrough else null
     val oldCover = activeMix?.fromCover?.let { rememberCover(it, 300) }
@@ -1184,6 +1270,13 @@ private fun Scrubber(
     ) {
         if (showBeatMonitor && showMiddle && activeThrough == null && mixMode == Automix.AUTOMIX) {
             BeatCounter(n, Modifier.fillMaxWidth().padding(bottom = 8.dp))
+        }
+        if (showMiddle && activeThrough == null) {
+            LiveWaveform(
+                playing = n.playing && n.moving,
+                accent = accent,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+            )
         }
         Box(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
             if (activeMix != null && activeThrough != null) {
@@ -1293,6 +1386,17 @@ private fun Scrubber(
                 if (n.duration > 0) {
                     val ks = (if (held) 8.dp else 5.dp).toPx()
                     drawRect(accent, Offset((w * frac - ks / 2).coerceIn(0f, (w - ks).coerceAtLeast(0f)), y + linePx / 2 - ks / 2), Size(ks, ks))
+                }
+            }
+            if (fxEnabled && n.duration > 0 && abStart != null && activeThrough == null) {
+                val ax = w * (abStart!!.toFloat() / n.duration).coerceIn(0f, 1f)
+                drawRect(Ink.ink, Offset(ax - 1.dp.toPx(), y - 5.dp.toPx()), Size(2.dp.toPx(), 10.dp.toPx()))
+                abEnd?.let { b ->
+                    val bx = w * (b.toFloat() / n.duration).coerceIn(0f, 1f)
+                    if (bx > ax) {
+                        drawRect(Ink.ink.copy(alpha = 0.45f), Offset(ax, y - 1.dp.toPx()), Size(bx - ax, 2.dp.toPx() + linePx))
+                    }
+                    drawRect(Ink.ink, Offset(bx - 1.dp.toPx(), y - 5.dp.toPx()), Size(2.dp.toPx(), 10.dp.toPx()))
                 }
             }
         }
@@ -2497,3 +2601,174 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier, fill: Boolean = false, onT
         }
     }
 }
+
+/**
+ * Full-screen StandBy Desk Vinyl Clock: pure OLED black, giant pixel clock, gently spinning vinyl record sleeve
+ * (freezes on pause), live lyric + BPM/Camelot readout, and minimal monochrome transport controls.
+ */
+@Composable
+private fun StandByClockOverlay(
+    n: Now,
+    cover: Art?,
+    accent: Color,
+    lyric: Lyric?,
+    onClose: () -> Unit,
+) {
+    val less by Moves.less.collectAsState()
+    var angle by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(n.playing, n.moving, less) {
+        if (!n.playing || !n.moving || less) return@LaunchedEffect
+        var lastNs = 0L
+        while (true) {
+            withFrameNanos { ns ->
+                if (lastNs != 0L) {
+                    val dt = (ns - lastNs) / 1_000_000_000f
+                    angle = (angle + dt * 42f) % 360f
+                }
+                lastNs = ns
+            }
+        }
+    }
+    val clockStr by produceState("--:--") {
+        while (true) {
+            val now = localNow()
+            value = "${now.hour.toString().padStart(2, '0')}:${now.minute.toString().padStart(2, '0')}"
+            delay(1_000)
+        }
+    }
+    val endsVer by Automix.endsVersion.collectAsState()
+    val ends = remember(n.song.id, endsVer) { Automix.endsOf(n.song.id) }
+    val bpm = ends?.tail?.takeIf { it.sure >= Beat.SURE }?.bpm ?: ends?.head?.takeIf { it.sure >= Beat.SURE }?.bpm
+    val key = ends?.tailKey?.camelot ?: ends?.headKey?.camelot
+    val currentLine = lyric?.lines?.getOrNull(lyric.now)?.words?.takeIf { it.isNotBlank() }
+
+    Box(
+        Modifier.fillMaxSize()
+            .background(Ink.black)
+            .clickable(remember { MutableInteractionSource() }, indication = null) {}
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(24.dp),
+    ) {
+        Box(
+            Modifier.fillMaxSize().background(
+                Brush.radialGradient(listOf(accent.copy(alpha = 0.16f), Color.Transparent)),
+            ),
+        )
+        Row(
+            Modifier.align(Alignment.TopEnd),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Word("EXIT STANDBY", pixel(12.sp, Ink.mid), touch = 10.dp, onClick = onClose)
+        }
+        BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            val wide = maxWidth > maxHeight
+            val discSize = minOf(maxWidth * if (wide) 0.36f else 0.54f, maxHeight * 0.44f, 260.dp).coerceAtLeast(130.dp)
+            if (wide) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(40.dp, Alignment.CenterHorizontally),
+                ) {
+                    StandByVinylDisc(cover, n.song, discSize, angle)
+                    Column(Modifier.weight(1f, fill = false).widthIn(max = 460.dp)) {
+                        BasicText(clockStr, style = headline(72.sp, Ink.ink))
+                        Spacer(Modifier.height(10.dp))
+                        BasicText(n.song.title.uppercase(), style = headline(28.sp, Ink.ink), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        BasicText(n.song.artist.lowercase(), style = pixel(14.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+                        if (bpm != null || !key.isNullOrBlank()) {
+                            BasicText(
+                                listOfNotNull(bpm?.let { "${kotlin.math.round(it).toInt()} BPM" }, key).joinToString(" · "),
+                                style = pixel(12.sp, accent),
+                                modifier = Modifier.padding(top = 8.dp),
+                            )
+                        }
+                        if (currentLine != null) {
+                            BasicText(
+                                currentLine.uppercase(),
+                                style = pixel(13.sp, Ink.ink.copy(alpha = 0.85f)),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 14.dp),
+                            )
+                        }
+                        Spacer(Modifier.height(18.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Pixel(BACK, "back", Ink.mid, cell = 3.dp) { Sound.previous() }
+                            Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
+                            Pixel(NEXT, "next", Ink.mid, cell = 3.dp) { Sound.next() }
+                        }
+                    }
+                }
+            } else {
+                Column(
+                    Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    BasicText(clockStr, style = headline(68.sp, Ink.ink))
+                    Spacer(Modifier.height(22.dp))
+                    StandByVinylDisc(cover, n.song, discSize, angle)
+                    Spacer(Modifier.height(24.dp))
+                    BasicText(
+                        n.song.title.uppercase(),
+                        style = headline(26.sp, Ink.ink).copy(textAlign = TextAlign.Center),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    BasicText(
+                        n.song.artist.lowercase(),
+                        style = pixel(14.sp, Ink.mid).copy(textAlign = TextAlign.Center),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                    if (bpm != null || !key.isNullOrBlank()) {
+                        BasicText(
+                            listOfNotNull(bpm?.let { "${kotlin.math.round(it).toInt()} BPM" }, key).joinToString(" · "),
+                            style = pixel(12.sp, accent),
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                    if (currentLine != null) {
+                        BasicText(
+                            currentLine.uppercase(),
+                            style = pixel(13.sp, Ink.ink.copy(alpha = 0.85f)).copy(textAlign = TextAlign.Center),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 14.dp, start = 16.dp, end = 16.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(22.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(26.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Pixel(BACK, "back", Ink.mid, cell = 3.dp) { Sound.previous() }
+                        Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
+                        Pixel(NEXT, "next", Ink.mid, cell = 3.dp) { Sound.next() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StandByVinylDisc(cover: Art?, song: Song, size: Dp, angle: Float) {
+    Box(
+        Modifier.size(size)
+            .graphicsLayer { rotationZ = angle }
+            .clip(CircleShape)
+            .border(1.5.dp, Ink.line, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (cover != null) {
+            Image(cover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        } else {
+            NameCover(song.album.ifEmpty { song.title }, size)
+        }
+        Box(
+            Modifier.size(size * 0.16f)
+                .clip(CircleShape)
+                .background(Ink.black)
+                .border(1.dp, Ink.line, CircleShape),
+        )
+    }
+}
+

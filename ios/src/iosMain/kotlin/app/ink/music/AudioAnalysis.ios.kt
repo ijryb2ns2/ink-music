@@ -67,6 +67,15 @@ interface AudioCrossoverDriver {
         repeaterSliceMs: Float,
     )
     fun setToneEq(bassDb: Float, midDb: Float, trebleDb: Float, spaceWet: Float)
+    fun setLiveFx(
+        filterNorm: Float,
+        echoWet: Float,
+        reverbWet: Float,
+        pitchSemitones: Float,
+        stutterMix: Float,
+        stutterSliceMs: Float,
+    )
+    fun currentAudioLevel(): Float
     fun pitchLatencyMs(slot: Int): Double
     fun isItemReady(item: AVPlayerItem, requireBuffered: Boolean): Boolean
     fun isTapReady(slot: Int): Boolean
@@ -81,6 +90,9 @@ object AudioFilterBridge {
             if (value != null) {
                 TonePrefs.registerApplier { bass, mid, treble, space ->
                     value.setToneEq(bass, mid, treble, space)
+                }
+                LiveFx.registerApplier { f, echo, rev, pitch, stutterMix, sliceMs ->
+                    value.setLiveFx(f, echo, rev, pitch, stutterMix, sliceMs)
                 }
             }
         }

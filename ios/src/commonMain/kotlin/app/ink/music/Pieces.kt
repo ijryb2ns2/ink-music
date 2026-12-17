@@ -16,6 +16,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -33,6 +34,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -67,12 +69,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -80,22 +84,25 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 
 fun clock(ms: Long): String {
     val s = (ms.coerceAtLeast(0) / 1000).toInt()
@@ -938,3 +945,454 @@ private fun buildReceiptData(sigs: Map<String, Automix.TrackSig>, liked: List<So
         note = note,
     )
 }
+
+/**
+ * Swiss Internationalist Daily Lyric Broadside poster for yesterday's top replayed song (or the playing song).
+ * Supports Ink Black / Archival Paper inversion, Dither cover toggle, quote cycling, and 1080x1920 PNG Photos export.
+ */
+@Composable
+fun BroadsideSheet(
+    initialSong: Song? = null,
+    onClose: () -> Unit,
+) {
+    val heardTick by Heard.changed.collectAsState()
+    val tubeLib by Tube.library.collectAsState()
+    val sigs by Automix.signatures.collectAsState()
+    val now by Sound.now.collectAsState()
+    val picked by produceState<BroadsidePick?>(null, heardTick, tubeLib) {
+        value = Here.off { resolveYesterdayPick(tubeLib?.liked.orEmpty()) }
+    }
+    var useNow by remember(initialSong?.id) { mutableStateOf(initialSong != null && picked?.song?.id != initialSong.id) }
+    val activePick = remember(picked, now?.song, initialSong, useNow) {
+        val live = initialSong ?: now?.song
+        when {
+            useNow && live != null -> BroadsidePick(live, 0, "NOW PLAYING")
+            picked != null -> picked!!
+            live != null -> BroadsidePick(live, 0, "NOW PLAYING")
+            else -> null
+        }
+    }
+    val song = activePick?.song
+    val quotes by produceState<List<Line>>(emptyList(), song?.id) {
+        val s = song ?: run { value = emptyList(); return@produceState }
+        value = Here.off {
+            val base = runCatching { Lyrics.of(s) }.getOrNull().orEmpty()
+            val withTrans = if (base.isNotEmpty() && Lyrics.needsTranslation(s, base)) {
+                runCatching { Lyrics.translateIfNeeded(s, base, Lyrics.TRANS_AUTO) }.getOrNull() ?: base
+            } else {
+                base
+            }
+            curateBroadsideQuotes(withTrans)
+        }
+    }
+    var quoteIdx by remember(song?.id) { mutableIntStateOf(0) }
+    var invert by remember { mutableStateOf(false) }
+    var dither by remember { mutableStateOf(true) }
+    var saveNote by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val textMeasurer = rememberTextMeasurer()
+    val haptic = LocalHapticFeedback.current
+
+    val art = song?.let { rememberCover(it.cover, 1200) }
+    val ditheredArt by produceState<ImageBitmap?>(null, art, dither) {
+        val a = art ?: run { value = null; return@produceState }
+        value = if (!dither) a.image else Here.off { Looks.draw(a.image, Look.DITHER, a.accent, 680f, 1f) } ?: a.image
+    }
+    val rawSig = song?.let { sigs[it.id.removePrefix("y").removePrefix("n")] }
+    val quote = quotes.getOrNull(if (quotes.isEmpty()) 0 else quoteIdx % quotes.size)
+    val bg = if (invert) Ink.ink else Ink.black
+    val fg = if (invert) Ink.black else Ink.ink
+    val dim = if (invert) Ink.black.copy(alpha = 0.55f) else Ink.mid
+    val line = if (invert) Ink.black.copy(alpha = 0.22f) else Ink.line
+    val accent = art?.accent ?: fg
+    val dateHeader = remember {
+        val d = localNow().date
+        "${d.day.toString().padStart(2, '0')} · ${d.month.name.take(3)} · ${d.year}"
+    }
+    val issueTag = remember { "ISSUE #${Moment.issue().toString().padStart(3, '0')}" }
+
+    Box(
+        Modifier.fillMaxSize()
+            .background(Ink.black.copy(alpha = 0.88f))
+            .clickable(remember { MutableInteractionSource() }, indication = null) { onClose() }
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier.widthIn(max = 390.dp).fillMaxWidth(0.90f)
+                .heightIn(max = 680.dp)
+                .clickable(remember { MutableInteractionSource() }, indication = null) {},
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+                    .border(1.dp, line)
+                    .background(bg)
+                    .padding(18.dp),
+            ) {
+                // Swiss Internationalist top masthead
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    BasicText(issueTag, style = pixel(11.sp, fg), modifier = Modifier.weight(1f))
+                    BasicText(dateHeader, style = pixel(11.sp, dim))
+                }
+                Spacer(Modifier.height(6.dp))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(line))
+                Spacer(Modifier.height(10.dp))
+
+                if (song == null) {
+                    BasicText("NO TRACKS HEARD YET — PLAY A RECORD TO PRINT A POSTER", style = pixel(12.sp, dim))
+                } else {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        BasicText(activePick.sourceTag, style = pixel(10.sp, accent), modifier = Modifier.weight(1f))
+                        if (activePick.plays > 0) {
+                            BasicText("${activePick.plays} PLAYS", style = pixel(10.sp, dim))
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+                        Box(
+                            Modifier.weight(1f).aspectRatio(1f).border(1.dp, line),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val img = ditheredArt ?: art?.image
+                            if (img != null) {
+                                Image(
+                                    img,
+                                    null,
+                                    Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop,
+                                    filterQuality = if (dither) FilterQuality.None else FilterQuality.Low,
+                                )
+                            } else {
+                                BasicText(song.title.take(1).uppercase(), style = headline(56.sp, dim))
+                            }
+                        }
+                        Column(Modifier.width(74.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            rawSig?.bpm?.takeIf { it > 0 }?.let { bpm ->
+                                BroadsideMetaCell("TEMPO", "$bpm", fg, dim, line)
+                            }
+                            rawSig?.camelot?.let { key ->
+                                BroadsideMetaCell("KEY", key, fg, dim, line)
+                            }
+                            BroadsideMetaCell("PRINT", if (dither) "DITHER" else "CLEAR", fg, dim, line)
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    BasicText(song.title.uppercase(), style = headline(26.sp, fg), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    BasicText(song.artist.lowercase(), style = pixel(12.sp, dim), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
+                    Spacer(Modifier.height(14.dp))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(line))
+                    Spacer(Modifier.height(14.dp))
+
+                    if (quote != null) {
+                        BasicText("“${quote.words.uppercase()}”", style = headline(20.sp, fg))
+                        if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                            BasicText(quote.translation, style = pixel(13.sp, fg.copy(alpha = 0.85f)), modifier = Modifier.padding(top = 8.dp))
+                        } else if (quote.roman.isNotBlank() && !quote.roman.equals(quote.words, ignoreCase = true)) {
+                            BasicText(quote.roman.lowercase(), style = pixel(12.sp, dim), modifier = Modifier.padding(top = 8.dp))
+                        }
+                    } else {
+                        BasicText(
+                            if (song.album.isNotBlank()) song.album.uppercase() else "INK RECORDS ARCHIVE EDITION",
+                            style = headline(18.sp, dim),
+                        )
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    // Deterministic pixel barcode
+                    Canvas(Modifier.fillMaxWidth().height(20.dp)) {
+                        val bars = 46
+                        val step = size.width / bars
+                        val seed = song.id.hashCode()
+                        for (i in 0 until bars) {
+                            val v = ((seed xor (i * 2654435761L).toInt()) ushr (i % 13)) and 0x7
+                            val w = (step * (0.28f + (v % 3) * 0.24f)).coerceAtLeast(1.5f)
+                            drawRect(fg.copy(alpha = if (v > 1) 0.85f else 0.35f), Offset(i * step, 0f), Size(w, size.height))
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        BasicText("INK RECORDS · DAILY BROADSIDE", style = pixel(9.sp, dim))
+                        BasicText(song.id.take(8).uppercase(), style = pixel(9.sp, dim))
+                    }
+                }
+            }
+
+            // Control strip below the poster
+            Spacer(Modifier.height(10.dp))
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (song != null) {
+                    Box(
+                        Modifier.background(Ink.ink)
+                            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                                if (saving) return@felt
+                                saving = true
+                                saveNote = "RENDERING..."
+                                scope.launch {
+                                    val bmp = renderBroadsidePoster(
+                                        bg = bg,
+                                        fg = fg,
+                                        dim = dim,
+                                        line = line,
+                                        accent = accent,
+                                        song = song,
+                                        coverImg = ditheredArt ?: art?.image,
+                                        quote = quote,
+                                        sourceTag = activePick.sourceTag,
+                                        plays = activePick.plays,
+                                        bpm = rawSig?.bpm?.takeIf { it > 0 },
+                                        camelot = rawSig?.camelot,
+                                        dateHeader = dateHeader,
+                                        issueTag = issueTag,
+                                        textMeasurer = textMeasurer,
+                                    )
+                                    val res = savePosterToPhotos(bmp)
+                                    saveNote = if (res.isSuccess) "SAVED TO PHOTOS" else (res.exceptionOrNull()?.message?.uppercase() ?: "SAVE FAILED")
+                                    saving = false
+                                }
+                            })
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                    ) {
+                        BasicText(if (saving) "SAVING..." else "SAVE TO PHOTOS", style = pixel(11.sp, Ink.black))
+                    }
+                    if (quotes.size > 1) {
+                        Word("NEXT QUOTE", pixel(11.sp, Ink.ink), touch = 6.dp) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            quoteIdx = (quoteIdx + 1) % quotes.size
+                            saveNote = null
+                        }
+                    }
+                    Word(if (invert) "INK BLACK" else "PAPER", pixel(11.sp, Ink.mid), touch = 6.dp) { invert = !invert; saveNote = null }
+                    Word(if (dither) "CLEAR ART" else "DITHER", pixel(11.sp, Ink.mid), touch = 6.dp) { dither = !dither; saveNote = null }
+                    val altSong = initialSong ?: now?.song
+                    if (altSong != null && picked?.song != null && altSong.id != picked?.song?.id) {
+                        Word(if (useNow) "YESTERDAY" else "NOW", pixel(11.sp, Ink.mid), touch = 6.dp) { useNow = !useNow; saveNote = null }
+                    }
+                }
+                Word("CLOSE", pixel(11.sp, Ink.ink), touch = 6.dp, onClick = onClose)
+            }
+            saveNote?.let {
+                BasicText(it, style = pixel(10.sp, Ink.ink), modifier = Modifier.padding(top = 6.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun BroadsideMetaCell(label: String, value: String, fg: Color, dim: Color, line: Color) {
+    Column(Modifier.fillMaxWidth().border(1.dp, line).padding(horizontal = 8.dp, vertical = 6.dp)) {
+        BasicText(label, style = pixel(9.sp, dim))
+        BasicText(value, style = headline(15.sp, fg), maxLines = 1)
+    }
+}
+
+private data class BroadsidePick(val song: Song, val plays: Int, val sourceTag: String)
+
+private fun resolveYesterdayPick(liked: List<Song>): BroadsidePick? {
+    val all = Heard.all()
+    if (all.isEmpty()) return null
+    val likedMap = liked.associateBy { it.id }
+    val yesterday = localDay(nowMs() - 86_400_000L)
+    val yCounts = HashMap<String, Int>()
+    val yObj = HashMap<String, JSONObject>()
+    val allCounts = HashMap<String, Int>()
+    val allObj = HashMap<String, JSONObject>()
+    for (o in all) {
+        val id = o.optString("id")
+        if (id.isEmpty()) continue
+        allCounts[id] = (allCounts[id] ?: 0) + 1
+        allObj[id] = o
+        val at = o.optLong("at")
+        if (at > 0L && localDay(at) == yesterday) {
+            yCounts[id] = (yCounts[id] ?: 0) + 1
+            yObj[id] = o
+        }
+    }
+    val yWinner = yCounts.entries.sortedByDescending { it.value }.firstNotNullOfOrNull { (id, n) ->
+        val obj = yObj[id] ?: return@firstNotNullOfOrNull null
+        Listening.song(obj, likedMap)?.let { BroadsidePick(it, n, "YESTERDAY'S PICK") }
+    }
+    if (yWinner != null) return yWinner
+    return allCounts.entries.sortedByDescending { it.value }.firstNotNullOfOrNull { (id, n) ->
+        val obj = allObj[id] ?: return@firstNotNullOfOrNull null
+        Listening.song(obj, likedMap)?.let { BroadsidePick(it, n, "HEAVY ROTATION") }
+    }
+}
+
+private fun curateBroadsideQuotes(lines: List<Line>): List<Line> {
+    val noise = listOf("作词", "作詞", "作曲", "编曲", "編曲", "制作", "製作", "词/", "曲/", "lyrics by", "produced by", "arranged by", "mixed by")
+    val cleaned = lines.filter { l ->
+        val w = l.words.trim()
+        w.length >= 6 && noise.none { w.lowercase().contains(it) }
+    }
+    if (cleaned.isEmpty()) return emptyList()
+    return cleaned.sortedByDescending { l ->
+        var score = 0
+        if (l.translation.isNotBlank() && !l.translation.equals(l.words, ignoreCase = true)) score += 100
+        if (l.roman.isNotBlank() && !l.roman.equals(l.words, ignoreCase = true)) score += 20
+        val len = l.words.trim().length
+        if (len in 14..58) score += 40 else if (len in 8..80) score += 15
+        score
+    }.take(16)
+}
+
+private fun renderBroadsidePoster(
+    bg: Color,
+    fg: Color,
+    dim: Color,
+    line: Color,
+    accent: Color,
+    song: Song,
+    coverImg: ImageBitmap?,
+    quote: Line?,
+    sourceTag: String,
+    plays: Int,
+    bpm: Int?,
+    camelot: String?,
+    dateHeader: String,
+    issueTag: String,
+    textMeasurer: TextMeasurer,
+): ImageBitmap {
+    val w = 1080
+    val h = 1920
+    val pad = 84f
+    val innerW = w - pad * 2f
+    val out = ImageBitmap(w, h)
+    CanvasDrawScope().draw(Density(1f), LayoutDirection.Ltr, androidx.compose.ui.graphics.Canvas(out), Size(w.toFloat(), h.toFloat())) {
+        drawRect(bg, Offset.Zero, Size(w.toFloat(), h.toFloat()))
+        var y = 110f
+
+        // Header bar
+        val issueM = textMeasurer.measure(issueTag, pixel(26.sp, fg))
+        val dateM = textMeasurer.measure(dateHeader, pixel(26.sp, dim))
+        drawText(issueM, topLeft = Offset(pad, y))
+        drawText(dateM, topLeft = Offset(w - pad - dateM.size.width, y))
+        y += maxOf(issueM.size.height, dateM.size.height) + 24f
+        drawRect(line, Offset(pad, y), Size(innerW, 2f))
+        y += 28f
+
+        val tagM = textMeasurer.measure(if (plays > 0) "$sourceTag · $plays PLAYS" else sourceTag, pixel(22.sp, accent))
+        drawText(tagM, topLeft = Offset(pad, y))
+        y += tagM.size.height + 28f
+
+        // Artwork + side catalog rail
+        val artSide = 700
+        val artX = pad.toInt()
+        val artY = y.toInt()
+        if (coverImg != null) {
+            drawImage(
+                image = coverImg,
+                srcOffset = IntOffset.Zero,
+                srcSize = IntSize(coverImg.width, coverImg.height),
+                dstOffset = IntOffset(artX, artY),
+                dstSize = IntSize(artSide, artSide),
+                filterQuality = FilterQuality.None,
+            )
+        } else {
+            drawRect(fg.copy(alpha = 0.08f), Offset(artX.toFloat(), artY.toFloat()), Size(artSide.toFloat(), artSide.toFloat()))
+        }
+        // Border around art
+        drawLine(line, Offset(artX.toFloat(), artY.toFloat()), Offset(artX + artSide.toFloat(), artY.toFloat()), 2f)
+        drawLine(line, Offset(artX.toFloat(), artY + artSide.toFloat()), Offset(artX + artSide.toFloat(), artY + artSide.toFloat()), 2f)
+        drawLine(line, Offset(artX.toFloat(), artY.toFloat()), Offset(artX.toFloat(), artY + artSide.toFloat()), 2f)
+        drawLine(line, Offset(artX + artSide.toFloat(), artY.toFloat()), Offset(artX + artSide.toFloat(), artY + artSide.toFloat()), 2f)
+
+        val metaX = pad + artSide + 28f
+        val metaW = (w - pad - metaX).toInt().coerceAtLeast(120)
+        var metaY = y
+        listOfNotNull(
+            bpm?.let { "TEMPO" to "$it" },
+            camelot?.let { "KEY" to it },
+            "FORMAT" to "ARCHIVE",
+        ).forEach { (lbl, v) ->
+            val lM = textMeasurer.measure(lbl, pixel(20.sp, dim), constraints = Constraints(maxWidth = metaW - 24))
+            val vM = textMeasurer.measure(v, headline(36.sp, fg), maxLines = 1, constraints = Constraints(maxWidth = metaW - 24))
+            val cellH = lM.size.height + vM.size.height + 34f
+            drawLine(line, Offset(metaX, metaY), Offset(metaX + metaW, metaY), 2f)
+            drawLine(line, Offset(metaX, metaY + cellH), Offset(metaX + metaW, metaY + cellH), 2f)
+            drawLine(line, Offset(metaX, metaY), Offset(metaX, metaY + cellH), 2f)
+            drawLine(line, Offset(metaX + metaW, metaY), Offset(metaX + metaW, metaY + cellH), 2f)
+            drawText(lM, topLeft = Offset(metaX + 14f, metaY + 14f))
+            drawText(vM, topLeft = Offset(metaX + 14f, metaY + 18f + lM.size.height))
+            metaY += cellH + 20f
+        }
+        y += artSide + 46f
+
+        // Title & artist
+        val titleM = textMeasurer.measure(
+            song.title.uppercase(),
+            headline(62.sp, fg),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            constraints = Constraints(maxWidth = innerW.toInt()),
+        )
+        drawText(titleM, topLeft = Offset(pad, y))
+        y += titleM.size.height + 12f
+        val artistM = textMeasurer.measure(
+            song.artist.lowercase(),
+            pixel(28.sp, dim),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            constraints = Constraints(maxWidth = innerW.toInt()),
+        )
+        drawText(artistM, topLeft = Offset(pad, y))
+        y += artistM.size.height + 36f
+        drawRect(line, Offset(pad, y), Size(innerW, 2f))
+        y += 42f
+
+        // Featured bilingual lyric quote
+        if (quote != null) {
+            val qM = textMeasurer.measure(
+                "“${quote.words.uppercase()}”",
+                headline(46.sp, fg),
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+                constraints = Constraints(maxWidth = innerW.toInt()),
+            )
+            drawText(qM, topLeft = Offset(pad, y))
+            y += qM.size.height + 24f
+            if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                val tM = textMeasurer.measure(
+                    quote.translation,
+                    pixel(32.sp, fg.copy(alpha = 0.86f)),
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    constraints = Constraints(maxWidth = innerW.toInt()),
+                )
+                drawText(tM, topLeft = Offset(pad, y))
+            } else if (quote.roman.isNotBlank() && !quote.roman.equals(quote.words, ignoreCase = true)) {
+                val rM = textMeasurer.measure(
+                    quote.roman.lowercase(),
+                    pixel(26.sp, dim),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    constraints = Constraints(maxWidth = innerW.toInt()),
+                )
+                drawText(rM, topLeft = Offset(pad, y))
+            }
+        }
+
+        // Footer barcode
+        val barY = h - 180f
+        val bars = 56
+        val step = innerW / bars
+        val seed = song.id.hashCode()
+        for (i in 0 until bars) {
+            val v = ((seed xor (i * 2654435761L).toInt()) ushr (i % 13)) and 0x7
+            val bw = (step * (0.28f + (v % 3) * 0.24f)).coerceAtLeast(3f)
+            drawRect(fg.copy(alpha = if (v > 1) 0.88f else 0.35f), Offset(pad + i * step, barY), Size(bw, 56f))
+        }
+        val footL = textMeasurer.measure("INK RECORDS · DAILY BROADSIDE", pixel(20.sp, dim))
+        val footR = textMeasurer.measure(song.id.take(10).uppercase(), pixel(20.sp, dim))
+        drawText(footL, topLeft = Offset(pad, barY + 72f))
+        drawText(footR, topLeft = Offset(w - pad - footR.size.width, barY + 72f))
+    }
+    return out
+}
+

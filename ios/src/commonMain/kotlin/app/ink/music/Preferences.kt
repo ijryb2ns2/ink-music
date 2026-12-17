@@ -385,6 +385,42 @@ object PlayPrefs {
         _receipt.value = on
         Store.set("play.receipt", if (on) "on" else "off")
     }
+
+    const val LYRIC_SCROLL = "scroll"
+    const val LYRIC_FLASH = "flash"
+    const val LYRIC_CINEMA = "cinema"
+    val LYRIC_MODES = listOf(LYRIC_SCROLL, LYRIC_FLASH, LYRIC_CINEMA)
+
+    private val _editorialLyrics = MutableStateFlow(Store.get("play.editorial_lyrics") != "off")
+    val editorialLyrics: StateFlow<Boolean> = _editorialLyrics
+    fun setEditorialLyrics(on: Boolean) {
+        _editorialLyrics.value = on
+        Store.set("play.editorial_lyrics", if (on) "on" else "off")
+        if (!on) setLyricMode(LYRIC_SCROLL)
+    }
+
+    private val _lyricMode = MutableStateFlow(
+        if (_editorialLyrics.value) Store.get("play.lyric_mode")?.takeIf { it in LYRIC_MODES } ?: LYRIC_SCROLL
+        else LYRIC_SCROLL,
+    )
+    val lyricMode: StateFlow<String> = _lyricMode
+    fun setLyricMode(mode: String) {
+        val clean = if (_editorialLyrics.value && mode in LYRIC_MODES) mode else LYRIC_SCROLL
+        _lyricMode.value = clean
+        Store.set("play.lyric_mode", clean)
+    }
+
+    fun cycleLyricMode() {
+        val next = LYRIC_MODES[(LYRIC_MODES.indexOf(_lyricMode.value) + 1) % LYRIC_MODES.size]
+        setLyricMode(next)
+    }
+
+    private val _broadside = MutableStateFlow(Store.get("play.broadside") != "off")
+    val broadside: StateFlow<Boolean> = _broadside
+    fun setBroadside(on: Boolean) {
+        _broadside.value = on
+        Store.set("play.broadside", if (on) "on" else "off")
+    }
 }
 
 /**

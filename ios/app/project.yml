@@ -81,3 +81,4 @@ targets:
           NSAllowsLocalNetworking: true
         NSBonjourServices: [_inksync._tcp, _inkmusic._tcp]
         NSLocalNetworkUsageDescription: "ink music plays from your server and keeps in step with ink music on your computer, on this wifi."
+        NSPhotoLibraryAddUsageDescription: "ink music saves daily lyric broadside posters to your photo library."

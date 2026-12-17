@@ -420,7 +420,11 @@ fun Player(n: Now, onClose: () -> Unit) {
         val look by Looks.on.collectAsState()
         val fxEnabled by PlayPrefs.liveFx.collectAsState()
         val standbyEnabled by PlayPrefs.standbyClock.collectAsState()
+        val broadsideEnabled by PlayPrefs.broadside.collectAsState()
+        val editorialLyrics by PlayPrefs.editorialLyrics.collectAsState()
+        val lyricMode by PlayPrefs.lyricMode.collectAsState()
         var standbyUp by remember { mutableStateOf(false) }
+        var broadsideUp by remember { mutableStateOf(false) }
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val wide = maxWidth >= 680.dp && maxWidth > maxHeight
             val maxW = maxWidth
@@ -451,7 +455,11 @@ fun Player(n: Now, onClose: () -> Unit) {
                     maxH = maxH,
                     fxEnabled = fxEnabled,
                     standbyEnabled = standbyEnabled,
+                    broadsideEnabled = broadsideEnabled,
+                    editorialLyrics = editorialLyrics,
+                    lyricMode = lyricMode,
                     onStandby = { standbyUp = true },
+                    onBroadside = { broadsideUp = true },
                     onClose = onClose,
                 )
             } else {
@@ -479,6 +487,9 @@ fun Player(n: Now, onClose: () -> Unit) {
                                     }
                                     if (standbyEnabled) {
                                         Word("desk", pixel(TOP, SAID), touch = 10.dp) { standbyUp = true }
+                                    }
+                                    if (broadsideEnabled && n.song.kind != "station" && n.song.kind != "episode") {
+                                        Word("poster", pixel(TOP, SAID), touch = 10.dp) { broadsideUp = true }
                                     }
                                 }
                             },
@@ -518,6 +529,14 @@ fun Player(n: Now, onClose: () -> Unit) {
                                         horizontalArrangement = Arrangement.End,
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
+                                        if (editorialLyrics) {
+                                            Word(
+                                                lyricMode.uppercase(),
+                                                pixel(12.sp, if (lyricMode != PlayPrefs.LYRIC_SCROLL) Ink.ink else OFF),
+                                                Modifier.padding(end = 16.dp),
+                                                touch = 8.dp,
+                                            ) { PlayPrefs.cycleLyricMode() }
+                                        }
                                         Word("ROMAN", pixel(12.sp, if (romanOn) Ink.ink else OFF), Modifier.padding(end = 16.dp), touch = 8.dp) {
                                             Lyrics.toggleRoman()
                                         }
@@ -738,6 +757,13 @@ fun Player(n: Now, onClose: () -> Unit) {
         ) {
             StandByClockOverlay(n = n, cover = cover, accent = accent, lyric = lyric, onClose = { standbyUp = false })
         }
+        AnimatedVisibility(
+            broadsideUp && broadsideEnabled,
+            enter = fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+            exit = fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
+        ) {
+            BroadsideSheet(initialSong = n.song) { broadsideUp = false }
+        }
     }
 }
 
@@ -772,7 +798,11 @@ private fun WidePlayer(
     maxH: Dp,
     fxEnabled: Boolean,
     standbyEnabled: Boolean,
+    broadsideEnabled: Boolean,
+    editorialLyrics: Boolean,
+    lyricMode: String,
     onStandby: () -> Unit,
+    onBroadside: () -> Unit,
     onClose: () -> Unit,
 ) {
     val artistSp = when (nameSize) { "small" -> 104.sp; "large" -> 164.sp; else -> 140.sp }
@@ -812,12 +842,15 @@ private fun WidePlayer(
         }
 
         Column(Modifier.fillMaxSize()) {
-            // top bar (standby + speaker + close at top right, matching Desktop)
+            // top bar (poster + standby + speaker + close at top right, matching Desktop)
             Row(
                 Modifier.fillMaxWidth().padding(start = 32.dp, end = 24.dp, top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Spacer(Modifier.weight(1f))
+                if (broadsideEnabled && n.song.kind != "station" && n.song.kind != "episode") {
+                    Word("POSTER", pixel(12.sp, SAID), Modifier.padding(end = 14.dp), touch = 8.dp, onClick = onBroadside)
+                }
                 if (standbyEnabled) {
                     Word("STANDBY", pixel(12.sp, SAID), Modifier.padding(end = 14.dp), touch = 8.dp, onClick = onStandby)
                 }
@@ -951,6 +984,14 @@ private fun WidePlayer(
                         }
                         Spacer(Modifier.weight(1f))
                         if (panel == "lyrics" && sing) {
+                            if (editorialLyrics) {
+                                Word(
+                                    lyricMode.uppercase(),
+                                    pixel(13.sp, if (lyricMode != PlayPrefs.LYRIC_SCROLL) Ink.ink else OFF),
+                                    Modifier.padding(end = 18.dp),
+                                    touch = 6.dp,
+                                ) { PlayPrefs.cycleLyricMode() }
+                            }
                             Word("ROMAN", pixel(13.sp, if (romanOn) Ink.ink else OFF), Modifier.padding(end = 18.dp), touch = 6.dp) {
                                 Lyrics.toggleRoman()
                             }
@@ -2519,6 +2560,9 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier, fill: Boolean = false, onT
     }
     val drag = androidx.compose.foundation.gestures.rememberDraggableState { d -> touched = nowMs(); scroll.dispatchRawDelta(-d) }
     val lyricsSize by PlayerLook.lyricsSize.collectAsState()
+    val editorialOn by PlayPrefs.editorialLyrics.collectAsState()
+    val lyricMode by PlayPrefs.lyricMode.collectAsState()
+    val activeStyle = if (editorialOn) lyricMode else PlayPrefs.LYRIC_SCROLL
     val sizeMul = when (lyricsSize) { "small" -> 0.82f; "large" -> 1.18f; else -> 1.0f }
     BoxWithConstraints(
         modifier.clipToBounds().feather({ if (touched != 0L || (untimed && scroll.value > 0)) 1f else 0f }, { 1f })
@@ -2554,6 +2598,120 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier, fill: Boolean = false, onT
                             BasicText(line.words.uppercase(), style = headline((if (untimed) 20.sp else 24.sp) * k, if (untimed || i == l.index) Ink.ink else Ink.dim))
                             if (ro.isNotEmpty()) BasicText(ro.lowercase(), style = pixel(13.sp * k, Ink.mid), modifier = Modifier.padding(top = 4.dp * k))
                             if (tr.isNotEmpty()) BasicText(tr, style = pixel(14.sp * k, if (untimed || i == l.index) Ink.ink.copy(alpha = 0.85f) else Ink.mid), modifier = Modifier.padding(top = 4.dp * k))
+                        }
+                    }
+                }
+            } else if (activeStyle == PlayPrefs.LYRIC_FLASH) {
+                val sung = lines.getOrNull(l.index)?.takeIf { it.words.isNotBlank() }
+                if (sung == null) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        BasicText("...", style = headline(40.sp * k, Ink.dim))
+                    }
+                } else {
+                    val activeWord = remember(sung, l.position, l.index) {
+                        if (sung.parts.isNotEmpty()) {
+                            (sung.parts.lastOrNull { it.first <= l.position + Lyrics.LEAD } ?: sung.parts.first()).second.trim()
+                        } else {
+                            val tokens = flashWordsOf(sung.words)
+                            if (tokens.size <= 1) sung.words.trim()
+                            else {
+                                val nextAt = lines.drop(l.index + 1).firstOrNull { it.words.isNotBlank() }?.at ?: (sung.at + 3200L)
+                                val span = (nextAt - sung.at).coerceIn(800L, 6500L)
+                                val prog = ((l.position + Lyrics.LEAD - sung.at).toFloat() / span.toFloat()).coerceIn(0f, 0.999f)
+                                tokens[(prog * tokens.size).toInt().coerceIn(0, tokens.lastIndex)]
+                            }
+                        }
+                    }
+                    Column(
+                        Modifier.fillMaxSize().padding(horizontal = 8.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        AnimatedContent(
+                            targetState = activeWord.uppercase(),
+                            transitionSpec = {
+                                (scaleIn(tween(90, easing = Motion.expo), initialScale = 0.90f) + fadeIn(tween(90))) togetherWith
+                                    fadeOut(tween(70))
+                            },
+                            label = "wordFlash",
+                        ) { w ->
+                            Fit(least = 0.42f) {
+                                BasicText(
+                                    w,
+                                    style = headline(72.sp * k, Ink.ink).copy(textAlign = TextAlign.Center),
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(18.dp * k))
+                        BasicText(
+                            sung.words.uppercase(),
+                            style = pixel(13.sp * k, Ink.mid).copy(textAlign = TextAlign.Center),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Lyrics.romanOf(sung).takeIf { it.isNotEmpty() }?.let { ro ->
+                            BasicText(ro.lowercase(), style = pixel(11.sp * k, Ink.dim).copy(textAlign = TextAlign.Center), modifier = Modifier.padding(top = 4.dp))
+                        }
+                        Lyrics.transOf(sung).takeIf { it.isNotEmpty() }?.let { tr ->
+                            BasicText(tr, style = pixel(14.sp * k, Ink.ink.copy(alpha = 0.85f)).copy(textAlign = TextAlign.Center), modifier = Modifier.padding(top = 6.dp))
+                        }
+                    }
+                }
+            } else if (activeStyle == PlayPrefs.LYRIC_CINEMA) {
+                Box(Modifier.fillMaxSize()) {
+                    // 16mm film grain & letterbox hairline frame
+                    Canvas(Modifier.fillMaxSize()) {
+                        val lineW = 1.dp.toPx()
+                        drawRect(Ink.line.copy(alpha = 0.6f), Offset.Zero, Size(size.width, lineW))
+                        drawRect(Ink.line.copy(alpha = 0.6f), Offset(0f, size.height - lineW), Size(size.width, lineW))
+                        val grainSeed = (l.position / 120L).toInt()
+                        var g = 0
+                        while (g < 28) {
+                            val gx = (((grainSeed * 1103515245 + g * 2654435761L).toInt() ushr 16) and 0xFFFF) / 65535f * size.width
+                            val gy = (((grainSeed * 214013 + g * 1597334677L).toInt() ushr 16) and 0xFFFF) / 65535f * size.height
+                            drawRect(Ink.ink.copy(alpha = 0.06f), Offset(gx, gy), Size(2.dp.toPx(), 1.dp.toPx()))
+                            g++
+                        }
+                    }
+                    AnimatedContent(
+                        targetState = l.index,
+                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                        modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = 14.dp, start = 8.dp, end = 8.dp),
+                        label = "cinemaSub",
+                    ) { i ->
+                        val sung = lines.getOrNull(i)?.takeIf { it.words.isNotBlank() }
+                        Column(
+                            Modifier.fillMaxWidth()
+                                .background(Ink.black.copy(alpha = 0.72f))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            if (sung != null) {
+                                BasicText(
+                                    sung.words.uppercase(),
+                                    style = headline(20.sp * k, Ink.ink).copy(textAlign = TextAlign.Center),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Lyrics.transOf(sung).takeIf { it.isNotEmpty() }?.let { tr ->
+                                    BasicText(
+                                        tr,
+                                        style = pixel(14.sp * k, Ink.ink.copy(alpha = 0.90f)).copy(textAlign = TextAlign.Center),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 5.dp),
+                                    )
+                                } ?: Lyrics.romanOf(sung).takeIf { it.isNotEmpty() }?.let { ro ->
+                                    BasicText(
+                                        ro.lowercase(),
+                                        style = pixel(12.sp * k, Ink.mid).copy(textAlign = TextAlign.Center),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 5.dp),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -2772,5 +2930,14 @@ private fun StandByVinylDisc(cover: Art?, song: Song, size: Dp, angle: Float) {
                 .border(1.dp, Ink.line, CircleShape),
         )
     }
+}
+
+private fun flashWordsOf(text: String): List<String> {
+    val clean = text.trim()
+    if (clean.isEmpty()) return emptyList()
+    val bySpace = clean.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (bySpace.size > 1) return bySpace
+    // CJK or single unbroken string: group into crisp 2-char rhythmic pulses
+    return clean.chunked(2)
 }
 

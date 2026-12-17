@@ -33,6 +33,16 @@ expect fun appVersion(): String
 expect fun copyText(text: String)
 /** Stream-download `url` directly to disk (`$baseDestPath.<ext>`), returning the final file path or null on failure. */
 expect suspend fun downloadToFile(url: String, baseDestPath: String, maxBytes: Long = 256L * 1024L * 1024L): String?
+/** Save a rendered poster ImageBitmap as lossless PNG into the system Photo Library. */
+expect suspend fun savePosterToPhotos(img: ImageBitmap): Result<Unit>
+
+interface PhotoSaveDriver {
+    fun saveImageAtPath(path: String, done: (String?) -> Unit)
+}
+
+object PhotoSaveBridge {
+    var driver: PhotoSaveDriver? = null
+}
 
 /** Live network reachability / unmetered Wi-Fi state pushed from Swift's NWPathMonitor. */
 object OfflineNetworkBridge {

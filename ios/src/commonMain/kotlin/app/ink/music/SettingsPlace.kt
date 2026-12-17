@@ -124,6 +124,7 @@ fun SettingsPage(part: String?, onClose: () -> Unit) {
     val title = when (part) { "music" -> "YOUR MUSIC"; "look" -> "THE LOOK"; "sound" -> "SOUND"; "offline" -> "OFFLINE"; "listening" -> "LISTENING"; "about" -> "ABOUT"; else -> "INK MUSIC" }
     val now by Sound.now.collectAsState()
     var showReceipt by remember { mutableStateOf(false) }
+    var showBroadside by remember { mutableStateOf(false) }
     PageOver(onClose) { top ->
         Box(Modifier.fillMaxSize()) {
         LazyColumn(
@@ -144,7 +145,7 @@ fun SettingsPage(part: String?, onClose: () -> Unit) {
                         "look" -> LookPart(opened)
                         "sound" -> SoundPart(opened)
                         "offline" -> OfflinePart(opened)
-                        "listening" -> ListeningPart(opened) { showReceipt = true }
+                        "listening" -> ListeningPart(opened, onPrintReceipt = { showReceipt = true }, onOpenBroadside = { showBroadside = true })
                         "about" -> AboutPart(opened)
                     }
                 }
@@ -152,6 +153,9 @@ fun SettingsPage(part: String?, onClose: () -> Unit) {
         }
         if (showReceipt) {
             ListeningReceiptSheet { showReceipt = false }
+        }
+        if (showBroadside) {
+            BroadsideSheet(initialSong = now?.song) { showBroadside = false }
         }
         }
     }
@@ -442,6 +446,8 @@ private fun LookPart(opened: Long) {
     val beatMonitor by Automix.beatMonitor.collectAsState()
     val liveWaveform by PlayPrefs.liveWaveform.collectAsState()
     val standbyClock by PlayPrefs.standbyClock.collectAsState()
+    val editorialLyrics by PlayPrefs.editorialLyrics.collectAsState()
+    val lyricMode by PlayPrefs.lyricMode.collectAsState()
     val scope = rememberCoroutineScope()
     val rowOpen = rememberOpened("BEHIND THE PLAYER")
 
@@ -513,6 +519,18 @@ private fun LookPart(opened: Long) {
             "full-screen oled desk clock with a spinning vinyl record sleeve, live lyric & bpm/key readout in the player",
         ) {
             Pick(listOf("on" to standbyClock, "off" to !standbyClock)) { PlayPrefs.setStandbyClock(it == 0) }
+        }
+        SettingRow(
+            "EDITORIAL LYRICS",
+            if (!editorialLyrics) "off" else lyricMode,
+            rowOpen,
+            "adds word flash (72sp kinetic word-by-word) and cinema subtitle (16mm grain letterbox) lyric modes in the player",
+        ) {
+            Pick(listOf("on" to editorialLyrics, "off" to !editorialLyrics)) { PlayPrefs.setEditorialLyrics(it == 0) }
+            if (editorialLyrics) {
+                PickLabel("default lyric style")
+                Pick(PlayPrefs.LYRIC_MODES.map { it to (it == lyricMode) }) { PlayPrefs.setLyricMode(PlayPrefs.LYRIC_MODES[it]) }
+            }
         }
         SettingRow("LYRICS SIZE", lyricsSize, rowOpen, "how big the sung lines are on the player") {
             Pick(PlayerLook.SIZES.map { it to (it == lyricsSize) }) { PlayerLook.setLyricsSize(PlayerLook.SIZES[it]) }
@@ -851,11 +869,12 @@ private fun OfflinePart(opened: Long) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ListeningPart(opened: Long, onPrintReceipt: () -> Unit) {
+private fun ListeningPart(opened: Long, onPrintReceipt: () -> Unit, onOpenBroadside: () -> Unit) {
     val lyrics by Lyrics.on.collectAsState()
     val privateOn by ListeningPrefs.privateOn.collectAsState()
     val skipTalking by ListeningPrefs.skipTalking.collectAsState()
     val receiptOn by PlayPrefs.receipt.collectAsState()
+    val broadsideOn by PlayPrefs.broadside.collectAsState()
     val blocked by Blocked.kept.collectAsState()
     val lb by ListenBrainz.account.collectAsState()
     val scope = rememberCoroutineScope()
@@ -863,6 +882,17 @@ private fun ListeningPart(opened: Long, onPrintReceipt: () -> Unit) {
     val rowOpen = rememberOpened()
 
     Column(Modifier.cascade(1, opened)) {
+        SettingRow(
+            "DAILY BROADSIDE",
+            if (broadsideOn) "on" else "off",
+            rowOpen,
+            "swiss internationalist bilingual lyric poster for yesterday's most-replayed track, exportable at 1080x1920 to your photo library",
+        ) {
+            Pick(listOf("on" to broadsideOn, "off" to !broadsideOn)) { PlayPrefs.setBroadside(it == 0) }
+            Spacer(Modifier.height(10.dp))
+            Word("open daily poster ->", pixel(13.sp, Ink.ink), touch = 8.dp, onClick = onOpenBroadside)
+        }
+
         SettingRow(
             "LISTENING RECEIPT",
             if (receiptOn) "on" else "off",

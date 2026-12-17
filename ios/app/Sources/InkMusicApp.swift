@@ -1,6 +1,28 @@
 import SwiftUI
 import Network
+import Photos
 import InkMusic
+
+final class SwiftPhotoSaver: NSObject, PhotoSaveDriver {
+    static let shared = SwiftPhotoSaver()
+
+    func saveImageAtPath(path: String, done: @escaping (String?) -> Void) {
+        let url = URL(fileURLWithPath: path)
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async { done("photos permission denied") }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
+            }) { ok, err in
+                DispatchQueue.main.async {
+                    done(ok ? nil : (err?.localizedDescription ?? "failed to save"))
+                }
+            }
+        }
+    }
+}
 
 final class NetworkMonitor {
     static let shared = NetworkMonitor()
@@ -41,6 +63,7 @@ struct InkMusicApp: App {
         LockArtworkBridge.shared.driver = SwiftLockArtwork.shared
         FullScreenBridge.shared.driver = FullScreenState.shared
         LyricTranslationBridge.shared.driver = SwiftLyricTranslator.shared
+        PhotoSaveBridge.shared.driver = SwiftPhotoSaver.shared
     }
 
     var body: some Scene {

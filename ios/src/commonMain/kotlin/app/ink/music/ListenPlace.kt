@@ -185,7 +185,9 @@ fun ListenPlace(top: Dp, foot: Dp) {
             .distinctBy { it.id }
     }
     val receiptEnabled by PlayPrefs.receipt.collectAsState()
+    val broadsideEnabled by PlayPrefs.broadside.collectAsState()
     var showReceipt by remember { mutableStateOf(false) }
+    var showBroadside by remember { mutableStateOf(false) }
     val heroSong = now?.song ?: heard?.recent?.firstOrNull() ?: heard?.repeat?.firstOrNull() ?: tube?.liked?.firstOrNull()
     val heroList = remember(now, heard, tube) {
         when {
@@ -291,7 +293,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
                 }
             }
         }
-        if (quickSeeds.size > 1 || cratePool.isNotEmpty() || tube?.liked?.isNotEmpty() == true || keptSongs.isNotEmpty() || receiptEnabled) {
+        if (quickSeeds.size > 1 || cratePool.isNotEmpty() || tube?.liked?.isNotEmpty() == true || keptSongs.isNotEmpty() || receiptEnabled || broadsideEnabled) {
             item(key = "quick-crate") {
                 Box(Modifier.cascade(2, opened)) {
                     QuickCrateBar(
@@ -300,6 +302,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
                         likedCount = tube?.liked?.size ?: 0,
                         keptCount = keptSongs.size,
                         showReceipt = receiptEnabled,
+                        showBroadside = broadsideEnabled,
                         onShuffle = { Sound.play(quickSeeds.shuffled(), 0) },
                         onPick = {
                             val pick = cratePool.shuffled()
@@ -313,6 +316,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
                             if (keptSongs.isNotEmpty()) Sound.play(keptSongs.shuffled(), 0) else Pages.open(Page.Kept)
                         },
                         onReceipt = { showReceipt = true },
+                        onBroadside = { showBroadside = true },
                     )
                 }
             }
@@ -403,6 +407,9 @@ fun ListenPlace(top: Dp, foot: Dp) {
     }
     if (showReceipt) {
         ListeningReceiptSheet { showReceipt = false }
+    }
+    if (showBroadside) {
+        BroadsideSheet { showBroadside = false }
     }
     }
 }
@@ -560,11 +567,13 @@ private fun QuickCrateBar(
     likedCount: Int,
     keptCount: Int,
     showReceipt: Boolean,
+    showBroadside: Boolean,
     onShuffle: () -> Unit,
     onPick: () -> Unit,
     onLiked: () -> Unit,
     onKept: () -> Unit,
     onReceipt: () -> Unit,
+    onBroadside: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 8.dp)) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
@@ -590,6 +599,9 @@ private fun QuickCrateBar(
             }
             if (showReceipt) {
                 CrateChip(PX_NOTE, "receipt", onReceipt)
+            }
+            if (showBroadside) {
+                CrateChip(PX_SPARK, "poster", onBroadside)
             }
         }
     }

@@ -27,6 +27,7 @@ import platform.Foundation.dataWithBytes
 import platform.Foundation.dataWithContentsOfFile
 import platform.Foundation.downloadTaskWithRequest
 import platform.Foundation.setValue
+import platform.Foundation.writeToFile
 import platform.UIKit.presentationController
 import platform.posix.memcpy
 import kotlin.coroutines.resume
@@ -350,3 +351,26 @@ actual suspend fun downloadToFile(url: String, baseDestPath: String, maxBytes: L
         task.resume()
     }
 }
+
+actual suspend fun savePosterToPhotos(img: ImageBitmap): Result<Unit> {
+    val bytes = runCatching {
+        org.jetbrains.skia.Image.makeFromBitmap(img.asSkiaBitmap())
+            .encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG, 100)?.bytes
+    }.getOrNull() ?: return Result.failure(IllegalStateException("could not encode poster"))
+    val driver = PhotoSaveBridge.driver
+        ?: return Result.failure(IllegalStateException("photo saver unavailable"))
+    val tmpDir = platform.Foundation.NSTemporaryDirectory().trimEnd('/')
+    val path = "$tmpDir/ink-broadside-${nowMs()}.png"
+    val wrote = bytes.toNSData().writeToFile(path, true)
+    if (!wrote) return Result.failure(IllegalStateException("could not write temporary poster"))
+    return suspendCancellableCoroutine { cont ->
+        driver.saveImageAtPath(path) { err ->
+            runCatching { NSFileManager.defaultManager.removeItemAtPath(path, null) }
+            if (cont.isActive) {
+                if (err == null) cont.resume(Result.success(Unit))
+                else cont.resume(Result.failure(IllegalStateException(err)))
+            }
+        }
+    }
+}
+

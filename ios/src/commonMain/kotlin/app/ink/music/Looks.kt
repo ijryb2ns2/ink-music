@@ -1,7 +1,9 @@
 package app.ink.music
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toArgb
@@ -180,7 +182,10 @@ object Covers {
 
 /** A song's cover with its colour, about `px` across: kept at once, else read (null while reading, or none). */
 @Composable
-fun rememberCover(id: String?, px: Int = 640): Art? = produceState(Covers.kept(id, px), id, px) {
-    value = Covers.kept(id, px)
-    if (value == null && id != null) value = Covers.of(id, px)
-}.value
+fun rememberCover(id: String?, px: Int = 640): Art? {
+    val cached = remember(id, px) { Covers.kept(id, px) }
+    val loaded by produceState<Pair<String?, Art?>?>(null, id, px) {
+        value = if (cached != null) id to cached else id to (if (id != null) Covers.of(id, px) else null)
+    }
+    return loaded?.takeIf { it.first == id }?.second ?: cached
+}

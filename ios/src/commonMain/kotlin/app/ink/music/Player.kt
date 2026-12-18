@@ -1748,16 +1748,17 @@ private fun Backdrop(cover: Art?, n: Now, mixing: Automix.Mixing?, mixThrough: F
     val activeMix = mixing?.takeIf { it.intoId == n.song.id }
     val activeThrough = if (activeMix != null) mixThrough else null
     if (activeThrough != null) lastMixProgress = activeThrough
+    val latestCover by rememberUpdatedState(cover)
 
-    // Update current slot cover if upgraded asynchronously on the same song, or swap slots when song changes
-    LaunchedEffect(n.song.id, cover) {
+    // Swap slots and run transition strictly on song change so async cover loading never cancels the fade
+    LaunchedEffect(n.song.id) {
         val current = if (activeSlot == 0) slot0 else slot1
         if (current?.song?.id == n.song.id) {
-            val updated = BackdropSlot(n.song, cover)
+            val updated = BackdropSlot(n.song, latestCover)
             if (activeSlot == 0) slot0 = updated else slot1 = updated
         } else {
             val nextSlot = 1 - activeSlot
-            val nextItem = BackdropSlot(n.song, cover)
+            val nextItem = BackdropSlot(n.song, latestCover)
             if (nextSlot == 0) slot0 = nextItem else slot1 = nextItem
             activeSlot = nextSlot
             val isAuto = mixing?.intoId == n.song.id
@@ -1770,6 +1771,15 @@ private fun Backdrop(cover: Art?, n: Now, mixing: Automix.Mixing?, mixThrough: F
                 manualMix.animateTo(1f, tween(650, easing = Motion.expo))
                 if (nextSlot == 0) slot1 = null else slot0 = null
             }
+        }
+    }
+
+    // Update current song's cover asynchronously without interrupting any active fade or cleanup
+    LaunchedEffect(cover, n.song.id) {
+        val current = if (activeSlot == 0) slot0 else slot1
+        if (current?.song?.id == n.song.id && current.cover !== cover) {
+            val updated = BackdropSlot(n.song, cover)
+            if (activeSlot == 0) slot0 = updated else slot1 = updated
         }
     }
 
@@ -1797,13 +1807,13 @@ private fun Backdrop(cover: Art?, n: Now, mixing: Automix.Mixing?, mixThrough: F
         slots.forEachIndexed { idx, item ->
             if (item == null) return@forEachIndexed
             val isCurrent = idx == activeSlot
-            val hasBoth = slot0 != null && slot1 != null
+            val hasBoth = slot0 != null && slot1 != null && slot0?.song?.id != slot1?.song?.id
             val weight = when {
                 !hasBoth -> if (isCurrent) 1f else 0f
                 isCurrent -> progress
                 else -> 1f - progress
             }.coerceIn(0f, 1f)
-            androidx.compose.runtime.key(idx) {
+            androidx.compose.runtime.key(item.song.id) {
                 BackdropLayerContent(
                     item = item,
                     playing = n.playing,
@@ -1852,9 +1862,13 @@ private fun BackdropLayerContent(
             }
             return@Box
         }
-        val drawn by produceState<Pair<ImageBitmap, Look>?>(null, cover, look, shown) {
-            if (cover == null || look == Look.PLAIN) { value = null; return@produceState }
-            Here.off { Looks.draw(cover.image, look, cover.accent, shown, density) }?.let { value = it to look }
+        val drawn by produceState<Pair<ImageBitmap, Look>?>(null, song.id, cover, look, shown) {
+            if (cover == null || look == Look.PLAIN) {
+                value = null
+                return@produceState
+            }
+            val rendered = Here.off { Looks.draw(cover.image, look, cover.accent, shown, density) }
+            value = rendered?.let { it to look }
         }
         drawn?.let { (img, shape) ->
             val fade = remember(img) { Animatable(0f) }

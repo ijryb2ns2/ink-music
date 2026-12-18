@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -548,15 +549,23 @@ fun CanvasBehind(
     val pass by SpotifyHanded.pass.collectAsState()
     if (!on || !canvasOn || strength <= 0f) return
     val firstArtist = remember(artist) { artist.substringBefore(", ").substringBefore(" & ").substringBefore(" feat. ").substringBefore(" ft. ").trim() }
-    val url by produceState<String?>(null, title, firstArtist, album, pass != null) {
-        value = Here.off {
+    val lookupKey = "$title|$firstArtist|$album"
+    val url by produceState<Pair<String, String?>?>(null, lookupKey, pass != null) {
+        value = lookupKey to null
+        val found = Here.off {
             SpotifyHanded.canvas(title, firstArtist)
                 ?: if (album.isNotBlank()) MotionCover.of(firstArtist, album) else MotionCover.ofSong(firstArtist, title)
         }
+        value = lookupKey to found
     }
-    val u = url ?: return
+    val u = url?.takeIf { it.first == lookupKey }?.second
+    DisposableEffect(u) {
+        if (u == null) onShown(false)
+        onDispose { onShown(false) }
+    }
+    if (u == null) return
     var ready by remember(u) { mutableStateOf(false) }
-    LaunchedEffect(ready) { onShown(ready) }
+    LaunchedEffect(ready, u) { onShown(ready) }
     val come by animateFloatAsState(if (ready) 1f else 0f, if (ready) tween(700) else snap(), label = "canvas-behind")
     VideoLoop(u, playing, alpha = (come * strength * mixAlpha).coerceIn(0f, 1f), modifier = modifier) { ready = it }
 }

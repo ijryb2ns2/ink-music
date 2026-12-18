@@ -122,6 +122,44 @@ object Looks {
         }
         return out
     }
+
+    /** Poster 1-bit Bayer halftone using explicit highlight (`on`) and shadow (`off`) ink colors. */
+    fun drawPosterDither(src: ImageBitmap, dots: Int, highlight: Color, shadow: Color, gain: Float = 1.02f): ImageBitmap? = runCatching {
+        val n = dots.coerceIn(48, 420)
+        val small = (n / 3).coerceAtLeast(24)
+        val px = pixelsOf(imageOf(soft(src, small, 1), small), n)
+        val lum = FloatArray(n * n) { i -> val p = px[i]; (.3f * (p shr 16 and 255) + .59f * (p shr 8 and 255) + .11f * (p and 255)) / 255 }
+        val lo = lum.min(); val span = (lum.max() - lo).coerceAtLeast(.01f)
+        val on = (255 shl 24) or (highlight.toArgb() and 0xFFFFFF)
+        val off = (255 shl 24) or (shadow.toArgb() and 0xFFFFFF)
+        val out = IntArray(n * n)
+        for (y in 0 until n) for (x in 0 until n) {
+            val t = (BAYER[(y and 3) * 4 + (x and 3)] + .5f) / 16
+            out[y * n + x] = if ((lum[y * n + x] - lo) / span * gain > t) on else off
+        }
+        imageOf(out, n)
+    }.getOrNull()
+
+    /** Poster silver-gelatin / duotone film print interpolating shadows (`dark`) to highlights (`light`). */
+    fun drawPosterDuotone(src: ImageBitmap, side: Int, dark: Color, light: Color): ImageBitmap? = runCatching {
+        val n = side.coerceIn(64, 540)
+        val px = pixelsOf(src, n)
+        val lum = FloatArray(n * n) { i -> val p = px[i]; (.299f * (p shr 16 and 255) + .587f * (p shr 8 and 255) + .114f * (p and 255)) / 255f }
+        val lo = lum.min(); val span = (lum.max() - lo).coerceAtLeast(0.04f)
+        val dr = (dark.red * 255f); val dg = (dark.green * 255f); val db = (dark.blue * 255f)
+        val lr = (light.red * 255f); val lg = (light.green * 255f); val lb = (light.blue * 255f)
+        val out = IntArray(n * n)
+        for (i in 0 until n * n) {
+            val u = ((lum[i] - lo) / span).coerceIn(0f, 1f)
+            // Gentle silver-gelatin S-curve contrast
+            val t = u * u * (3f - 2f * u)
+            val r = (dr + (lr - dr) * t).roundToInt().coerceIn(0, 255)
+            val g = (dg + (lg - dg) * t).roundToInt().coerceIn(0, 255)
+            val b = (db + (lb - db) * t).roundToInt().coerceIn(0, 255)
+            out[i] = (255 shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        imageOf(out, n)
+    }.getOrNull()
 }
 
 /** One box blur pass over an `n` x `n` image, `r` px each side, along rows (or columns), edges held. */
@@ -164,6 +202,37 @@ fun accentOf(img: ImageBitmap): Color = runCatching {
     val h = sumH[k] / count[k]; val s = (sumS[k] / count[k]).coerceIn(0f, 1f); val l = (sumL[k] / count[k]).coerceIn(.52f, .72f)
     Color.hsl(h, s, l)
 }.getOrDefault(Ink.ink)
+
+/** Extracts dominant hue (0..360), saturation (0..1), and luminance (0..1) from album art for poster theming. */
+fun extractAlbumHsl(img: ImageBitmap): FloatArray = runCatching {
+    val px = pixelsOf(img, 40)
+    val count = FloatArray(24); val sumH = FloatArray(24); val sumS = FloatArray(24); val sumL = FloatArray(24)
+    var totalL = 0f
+    for (p in px) {
+        val r = (p shr 16 and 255) / 255f; val g = (p shr 8 and 255) / 255f; val b = (p and 255) / 255f
+        val max = maxOf(r, g, b); val min = minOf(r, g, b); val l = (max + min) / 2; val d = max - min
+        totalL += l
+        if (d < 0.05f || l < 0.06f || l > 0.94f) continue
+        val s = d / (1f - kotlin.math.abs(2f * l - 1f)).coerceAtLeast(0.001f)
+        if (s < 0.14f) continue
+        var h = when (max) { r -> ((g - b) / d) % 6f; g -> (b - r) / d + 2f; else -> (r - g) / d + 4f } * 60f
+        if (h < 0f) h += 360f
+        val k = (h / 15f).toInt().coerceIn(0, 23)
+        val w = 0.25f + s * s
+        count[k] += w; sumH[k] += h * w; sumS[k] += s * w; sumL[k] += l * w
+    }
+    val k = count.indices.maxByOrNull { count[it] + (if (it > 0) count[it - 1] else count[23]) * 0.5f + (if (it < 23) count[it + 1] else count[0]) * 0.5f }
+    val avgL = (totalL / px.size.coerceAtLeast(1)).coerceIn(0f, 1f)
+    if (k == null || count[k] < px.size * 0.008f) {
+        floatArrayOf(38f, 0.06f, avgL)
+    } else {
+        floatArrayOf(
+            (sumH[k] / count[k]).coerceIn(0f, 360f),
+            (sumS[k] / count[k]).coerceIn(0f, 1f),
+            (sumL[k] / count[k]).coerceIn(0f, 1f),
+        )
+    }
+}.getOrDefault(floatArrayOf(38f, 0.06f, 0.5f))
 
 /** Covers with their colour, the last few kept. */
 object Covers {

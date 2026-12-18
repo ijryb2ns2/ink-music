@@ -421,6 +421,62 @@ object PlayPrefs {
         _broadside.value = on
         Store.set("play.broadside", if (on) "on" else "off")
     }
+
+    val POSTER_ART_LOOKS = listOf("clear", "dither", "fluted", "pixels", "mono")
+    val POSTER_LAYOUTS = listOf("swiss", "gallery", "obi", "ticket")
+    val POSTER_COLOR_MODES = listOf("album", "ink", "paper", "cream", "vermilion", "cobalt", "forest", "oxblood", "ochre", "custom")
+
+    private val _posterArtLook = MutableStateFlow(Store.get("poster.art")?.takeIf { it in POSTER_ART_LOOKS } ?: "dither")
+    val posterArtLook: StateFlow<String> = _posterArtLook
+    fun setPosterArtLook(look: String) {
+        val clean = look.takeIf { it in POSTER_ART_LOOKS } ?: "dither"
+        _posterArtLook.value = clean
+        Store.set("poster.art", clean)
+    }
+
+    private val _posterLayout = MutableStateFlow(Store.get("poster.layout")?.takeIf { it in POSTER_LAYOUTS } ?: "swiss")
+    val posterLayout: StateFlow<String> = _posterLayout
+    fun setPosterLayout(layout: String) {
+        val clean = layout.takeIf { it in POSTER_LAYOUTS } ?: "swiss"
+        _posterLayout.value = clean
+        Store.set("poster.layout", clean)
+    }
+
+    private val _posterColorMode = MutableStateFlow(Store.get("poster.color")?.takeIf { it in POSTER_COLOR_MODES } ?: "album")
+    val posterColorMode: StateFlow<String> = _posterColorMode
+    fun setPosterColorMode(mode: String) {
+        val clean = mode.takeIf { it in POSTER_COLOR_MODES } ?: "album"
+        _posterColorMode.value = clean
+        Store.set("poster.color", clean)
+    }
+
+    private val _posterAlbumDark = MutableStateFlow(Store.get("poster.album_dark") != "off")
+    val posterAlbumDark: StateFlow<Boolean> = _posterAlbumDark
+    fun setPosterAlbumDark(dark: Boolean) {
+        _posterAlbumDark.value = dark
+        Store.set("poster.album_dark", if (dark) "on" else "off")
+    }
+
+    private val _posterCustomHue = MutableStateFlow(Store.get("poster.hue")?.toFloatOrNull()?.coerceIn(0f, 360f) ?: 14f)
+    val posterCustomHue: StateFlow<Float> = _posterCustomHue
+
+    private val _posterCustomSat = MutableStateFlow(Store.get("poster.sat")?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 0.56f)
+    val posterCustomSat: StateFlow<Float> = _posterCustomSat
+
+    private val _posterCustomLight = MutableStateFlow(Store.get("poster.light")?.toFloatOrNull()?.coerceIn(0.06f, 0.92f) ?: 0.16f)
+    val posterCustomLight: StateFlow<Float> = _posterCustomLight
+
+    fun setPosterCustomColor(hue: Float = _posterCustomHue.value, sat: Float = _posterCustomSat.value, light: Float = _posterCustomLight.value) {
+        val h = hue.coerceIn(0f, 360f)
+        val s = sat.coerceIn(0f, 1f)
+        val l = light.coerceIn(0.06f, 0.92f)
+        _posterCustomHue.value = h
+        _posterCustomSat.value = s
+        _posterCustomLight.value = l
+        Store.set("poster.hue", h.toString())
+        Store.set("poster.sat", s.toString())
+        Store.set("poster.light", l.toString())
+    }
 }
 
 /**

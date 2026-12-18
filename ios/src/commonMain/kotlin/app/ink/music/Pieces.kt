@@ -4,6 +4,7 @@ package app.ink.music
 // them, so the two read as one family.
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
@@ -12,6 +13,10 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -23,6 +28,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -31,10 +38,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,6 +55,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -63,6 +73,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -72,8 +83,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -947,8 +961,10 @@ private fun buildReceiptData(sigs: Map<String, Automix.TrackSig>, liked: List<So
 }
 
 /**
- * Swiss Internationalist Daily Lyric Broadside poster for yesterday's top replayed song (or the playing song).
- * Supports Ink Black / Archival Paper inversion, Dither cover toggle, quote cycling, and 1080x1920 PNG Photos export.
+ * Luxury Daily Lyric Broadside Press:
+ * Opens with a matte-black mechanical extractor from which the poster card physically pulls downward out of the slit.
+ * Supports 4 editorial layouts (SWISS / GALLERY / OBI / TICKET), 5 print finishes (CLEAR / DITHER / FLUTED / PIXELS / MONO),
+ * Album-derived adaptive color themes, curated studio swatches, custom HSL color picker, quote cycling, and 1080x1920 PNG export.
  */
 @Composable
 fun BroadsideSheet(
@@ -959,6 +975,15 @@ fun BroadsideSheet(
     val tubeLib by Tube.library.collectAsState()
     val sigs by Automix.signatures.collectAsState()
     val now by Sound.now.collectAsState()
+
+    val artLook by PlayPrefs.posterArtLook.collectAsState()
+    val layoutStyle by PlayPrefs.posterLayout.collectAsState()
+    val colorMode by PlayPrefs.posterColorMode.collectAsState()
+    val albumDark by PlayPrefs.posterAlbumDark.collectAsState()
+    val customHue by PlayPrefs.posterCustomHue.collectAsState()
+    val customSat by PlayPrefs.posterCustomSat.collectAsState()
+    val customLight by PlayPrefs.posterCustomLight.collectAsState()
+
     val picked by produceState<BroadsidePick?>(null, heardTick, tubeLib) {
         value = Here.off { resolveYesterdayPick(tubeLib?.liked.orEmpty()) }
     }
@@ -986,201 +1011,1255 @@ fun BroadsideSheet(
         }
     }
     var quoteIdx by remember(song?.id) { mutableIntStateOf(0) }
-    var invert by remember { mutableStateOf(false) }
-    var dither by remember { mutableStateOf(true) }
+    var showCustomPicker by remember { mutableStateOf(false) }
     var saveNote by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
+
     val scope = rememberCoroutineScope()
     val textMeasurer = rememberTextMeasurer()
     val haptic = LocalHapticFeedback.current
 
     val art = song?.let { rememberCover(it.cover, 1200) }
-    val ditheredArt by produceState<ImageBitmap?>(null, art, dither) {
-        val a = art ?: run { value = null; return@produceState }
-        value = if (!dither) a.image else Here.off { Looks.draw(a.image, Look.DITHER, a.accent, 680f, 1f) } ?: a.image
+    val albumHsl = remember(art?.image) {
+        art?.image?.let { extractAlbumHsl(it) }
     }
+    val palette = remember(colorMode, albumDark, customHue, customSat, customLight, albumHsl, art?.accent) {
+        resolvePosterPalette(
+            mode = colorMode,
+            albumDark = albumDark,
+            customHue = customHue,
+            customSat = customSat,
+            customLight = customLight,
+            albumHsl = albumHsl,
+            albumAccent = art?.accent,
+        )
+    }
+
+    val animBg by animateColorAsState(palette.bg, tween(220), label = "posterBg")
+    val animFg by animateColorAsState(palette.fg, tween(220), label = "posterFg")
+    val animAccent by animateColorAsState(palette.accent, tween(220), label = "posterAccent")
+    val animPalette = remember(animBg, animFg, animAccent, palette) {
+        palette.copy(
+            bg = animBg,
+            fg = animFg,
+            dim = animFg.copy(alpha = if (palette.dark) 0.62f else 0.56f),
+            line = animFg.copy(alpha = if (palette.dark) 0.18f else 0.20f),
+            accent = animAccent,
+        )
+    }
+
+    val processedArt by produceState<ImageBitmap?>(null, art, artLook, palette.bg, palette.fg, palette.accent, palette.dark) {
+        val a = art ?: run { value = null; return@produceState }
+        value = when (artLook) {
+            "clear" -> a.image
+            "dither" -> Here.off {
+                val hi = if (palette.dark) palette.fg else palette.bg
+                val lo = if (palette.dark) palette.bg else palette.fg
+                Looks.drawPosterDither(a.image, 360, hi, lo)
+            } ?: a.image
+            "fluted" -> Here.off { Looks.draw(a.image, Look.FLUTED, palette.accent, 680f, 1f) } ?: a.image
+            "pixels" -> Here.off { Looks.draw(a.image, Look.PIXELS, palette.accent, 680f, 1f) } ?: a.image
+            "mono" -> Here.off {
+                val baseDark = if (palette.dark) lerp(palette.bg, Color.Black, 0.45f) else lerp(palette.fg, Color.Black, 0.25f)
+                val baseLight = if (palette.dark) lerp(palette.fg, Color.White, 0.15f) else lerp(palette.bg, Color.White, 0.22f)
+                Looks.drawPosterDuotone(a.image, 480, baseDark, baseLight)
+            } ?: a.image
+            else -> a.image
+        }
+    }
+
     val rawSig = song?.let { sigs[it.id.removePrefix("y").removePrefix("n")] }
     val quote = quotes.getOrNull(if (quotes.isEmpty()) 0 else quoteIdx % quotes.size)
-    val bg = if (invert) Ink.ink else Ink.black
-    val fg = if (invert) Ink.black else Ink.ink
-    val dim = if (invert) Ink.black.copy(alpha = 0.55f) else Ink.mid
-    val line = if (invert) Ink.black.copy(alpha = 0.22f) else Ink.line
-    val accent = art?.accent ?: fg
     val dateHeader = remember {
         val d = localNow().date
         "${d.day.toString().padStart(2, '0')} · ${d.month.name.take(3)} · ${d.year}"
     }
     val issueTag = remember { "ISSUE #${Moment.issue().toString().padStart(3, '0')}" }
 
+    // Matte-black extractor + tactile pull-down reveal state
+    var ejected by remember { mutableStateOf(Moves.less.value) }
+    var isPulling by remember { mutableStateOf(false) }
+    val chassisAnim = remember { Animatable(0f) }
+    val pullAnim = remember { Animatable(if (Moves.less.value) 1f else 0f) }
+    var cardHeightPx by remember { mutableFloatStateOf(920f) }
+    var lastDetent by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        if (Moves.less.value) {
+            ejected = true
+            pullAnim.snapTo(1f)
+            chassisAnim.snapTo(0f)
+        } else {
+            chassisAnim.animateTo(1f, tween(240, easing = Motion.expo))
+            pullAnim.animateTo(0.22f, tween(280, easing = Motion.expo))
+        }
+    }
+
+    fun completePull() {
+        if (ejected) return
+        scope.launch {
+            isPulling = true
+            pullAnim.animateTo(1f, tween(420, easing = Motion.expo))
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            delay(130)
+            isPulling = false
+            ejected = true
+        }
+    }
+
+    fun replayExtractor() {
+        scope.launch {
+            saveNote = null
+            showCustomPicker = false
+            ejected = false
+            lastDetent = 0
+            chassisAnim.snapTo(0f)
+            pullAnim.snapTo(0f)
+            chassisAnim.animateTo(1f, tween(220, easing = Motion.expo))
+            pullAnim.animateTo(0.22f, tween(260, easing = Motion.expo))
+        }
+    }
+
     Box(
         Modifier.fillMaxSize()
-            .background(Ink.black.copy(alpha = 0.88f))
+            .background(Color.Black.copy(alpha = 0.90f))
             .clickable(remember { MutableInteractionSource() }, indication = null) { onClose() }
             .windowInsetsPadding(WindowInsets.safeDrawing),
         contentAlignment = Alignment.Center,
     ) {
         Column(
-            Modifier.widthIn(max = 390.dp).fillMaxWidth(0.90f)
-                .heightIn(max = 680.dp)
+            Modifier.widthIn(max = 400.dp).fillMaxWidth(0.92f)
+                .heightIn(max = 740.dp)
                 .clickable(remember { MutableInteractionSource() }, indication = null) {},
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            // 1. Matte-Black Extractor Housing (visible until the card finishes pulling out)
+            AnimatedVisibility(
+                visible = !ejected,
+                enter = fadeIn(tween(180)) + expandVertically(tween(240, easing = Motion.expo)),
+                exit = fadeOut(tween(180)) + shrinkVertically(tween(260, easing = Motion.expo)),
+            ) {
+                ExtractorHousing(
+                    issueTag = issueTag,
+                    accent = animPalette.accent,
+                    progress = pullAnim.value,
+                    isPulling = isPulling,
+                    chassisProgress = chassisAnim.value,
+                    onClose = onClose,
+                )
+            }
+
+            // 2. Poster Card Stage (emerging out of the extractor slit before ejection, scrollable after ejection)
+            if (!ejected) {
+                val dragMod = Modifier.pointerInput(Unit) {
+                    var lastDy = 0f
+                    detectVerticalDragGestures(
+                        onDragStart = {
+                            isPulling = true
+                            lastDy = 0f
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        },
+                        onDragEnd = {
+                            isPulling = false
+                            if (pullAnim.value >= 0.36f || lastDy > 8f) {
+                                completePull()
+                            } else {
+                                scope.launch {
+                                    pullAnim.animateTo(0.22f, tween(240, easing = Motion.expo))
+                                    lastDetent = 0
+                                }
+                            }
+                        },
+                        onDragCancel = {
+                            isPulling = false
+                            scope.launch {
+                                pullAnim.animateTo(0.22f, tween(240, easing = Motion.expo))
+                                lastDetent = 0
+                            }
+                        },
+                        onVerticalDrag = { change, dragAmount ->
+                            change.consume()
+                            lastDy = dragAmount
+                            val travel = (cardHeightPx * 0.72f).coerceAtLeast(240f)
+                            val next = (pullAnim.value + dragAmount / travel).coerceIn(0.10f, 1f)
+                            val detent = when {
+                                next >= 0.85f -> 3
+                                next >= 0.60f -> 2
+                                next >= 0.38f -> 1
+                                else -> 0
+                            }
+                            if (detent > lastDetent) {
+                                lastDetent = detent
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            } else if (detent < lastDetent) {
+                                lastDetent = detent
+                            }
+                            scope.launch { pullAnim.snapTo(next) }
+                        },
+                    )
+                }
+
+                Column(
+                    Modifier.fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .then(dragMod),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .clipToBounds()
+                            .layout { measurable, constraints ->
+                                val placeable = measurable.measure(constraints.copy(maxHeight = Constraints.Infinity))
+                                cardHeightPx = placeable.height.toFloat().coerceAtLeast(300f)
+                                val p = pullAnim.value.coerceIn(0f, 1f)
+                                val rawH = (placeable.height * p).roundToInt().coerceAtLeast(1)
+                                val visibleH = if (constraints.hasBoundedHeight) minOf(rawH, constraints.maxHeight) else rawH
+                                layout(placeable.width, visibleH) {
+                                    placeable.placeRelative(0, visibleH - placeable.height)
+                                }
+                            },
+                    ) {
+                        PosterCardView(
+                            layoutStyle = layoutStyle,
+                            artLook = artLook,
+                            palette = animPalette,
+                            song = song,
+                            activePick = activePick,
+                            coverImg = processedArt ?: art?.image,
+                            quote = quote,
+                            bpm = rawSig?.bpm?.takeIf { it > 0 },
+                            camelot = rawSig?.camelot,
+                            dateHeader = dateHeader,
+                            issueTag = issueTag,
+                        )
+                        // Recessed dark mouth shadow right under the extractor slit
+                        val slitShadowAlpha = (1f - pullAnim.value).coerceIn(0f, 1f) * 0.88f
+                        if (slitShadowAlpha > 0.02f) {
+                            Box(
+                                Modifier.fillMaxWidth().height(26.dp).align(Alignment.TopCenter)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(
+                                                Color.Black.copy(alpha = slitShadowAlpha),
+                                                Color.Transparent,
+                                            ),
+                                        ),
+                                    ),
+                            )
+                        }
+                    }
+
+                    // Tactile perforated pull-tab attached below the emerging card
+                    ExtractorPullTab(
+                        progress = pullAnim.value,
+                        accent = animPalette.accent,
+                        onTap = { completePull() },
+                    )
+                }
+            } else {
+                // Fully extracted poster inside scrollable stage
+                Column(
+                    Modifier.fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    PosterCardView(
+                        layoutStyle = layoutStyle,
+                        artLook = artLook,
+                        palette = animPalette,
+                        song = song,
+                        activePick = activePick,
+                        coverImg = processedArt ?: art?.image,
+                        quote = quote,
+                        bpm = rawSig?.bpm?.takeIf { it > 0 },
+                        camelot = rawSig?.camelot,
+                        dateHeader = dateHeader,
+                        issueTag = issueTag,
+                    )
+                }
+            }
+
+            // 3. Studio Customization & Export Controls (revealed cleanly after card is extracted)
+            AnimatedVisibility(
+                visible = ejected,
+                enter = fadeIn(tween(220)) + expandVertically(tween(260, easing = Motion.expo)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(160)),
+            ) {
+                Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+                    // Color Swatch Rail: ALBUM + 8 curated swatches + CUSTOM
+                    PosterColorRail(
+                        colorMode = colorMode,
+                        albumDark = albumDark,
+                        customHue = customHue,
+                        customSat = customSat,
+                        customLight = customLight,
+                        albumAccent = art?.accent ?: Ink.ink,
+                        albumHsl = albumHsl,
+                        showCustomPicker = showCustomPicker,
+                        onSelectMode = { mode ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (mode == "album" && colorMode == "album") {
+                                PlayPrefs.setPosterAlbumDark(!albumDark)
+                            } else {
+                                PlayPrefs.setPosterColorMode(mode)
+                                showCustomPicker = (mode == "custom")
+                            }
+                            saveNote = null
+                        },
+                        onToggleAlbumTone = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            PlayPrefs.setPosterAlbumDark(!albumDark)
+                            saveNote = null
+                        },
+                        onToggleCustom = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (colorMode != "custom") {
+                                PlayPrefs.setPosterColorMode("custom")
+                                showCustomPicker = true
+                            } else {
+                                showCustomPicker = !showCustomPicker
+                            }
+                            saveNote = null
+                        },
+                    )
+
+                    AnimatedVisibility(visible = showCustomPicker && colorMode == "custom") {
+                        PosterCustomColorSliders(
+                            hue = customHue,
+                            sat = customSat,
+                            light = customLight,
+                            onChange = { h, s, l ->
+                                PlayPrefs.setPosterCustomColor(h, s, l)
+                                saveNote = null
+                            },
+                        )
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+
+                    // Layout Style Row
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BasicText("STYLE", style = pixel(9.sp, Ink.dim))
+                        PlayPrefs.POSTER_LAYOUTS.forEach { styleId ->
+                            val active = layoutStyle == styleId
+                            Word(
+                                styleId.uppercase(),
+                                pixel(10.sp, if (active) animPalette.accent else Ink.mid),
+                                touch = 4.dp,
+                            ) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                PlayPrefs.setPosterLayout(styleId)
+                                saveNote = null
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(4.dp))
+
+                    // Art Print Look Row
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BasicText("PRINT", style = pixel(9.sp, Ink.dim))
+                        PlayPrefs.POSTER_ART_LOOKS.forEach { lookId ->
+                            val active = artLook == lookId
+                            Word(
+                                lookId.uppercase(),
+                                pixel(10.sp, if (active) Ink.ink else Ink.dim),
+                                touch = 4.dp,
+                            ) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                PlayPrefs.setPosterArtLook(lookId)
+                                saveNote = null
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    // Action Strip
+                    FlowRow(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (song != null) {
+                            Box(
+                                Modifier.background(Ink.ink)
+                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                                        if (saving) return@felt
+                                        saving = true
+                                        saveNote = "RENDERING..."
+                                        scope.launch {
+                                            val bmp = renderBroadsidePoster(
+                                                layoutStyle = layoutStyle,
+                                                artLook = artLook,
+                                                palette = palette,
+                                                song = song,
+                                                coverImg = processedArt ?: art?.image,
+                                                quote = quote,
+                                                sourceTag = activePick.sourceTag,
+                                                plays = activePick.plays,
+                                                bpm = rawSig?.bpm?.takeIf { it > 0 },
+                                                camelot = rawSig?.camelot,
+                                                dateHeader = dateHeader,
+                                                issueTag = issueTag,
+                                                textMeasurer = textMeasurer,
+                                            )
+                                            val res = savePosterToPhotos(bmp)
+                                            saveNote = if (res.isSuccess) "SAVED TO PHOTOS" else (res.exceptionOrNull()?.message?.uppercase() ?: "SAVE FAILED")
+                                            saving = false
+                                        }
+                                    })
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                BasicText(if (saving) "SAVING..." else "SAVE TO PHOTOS", style = pixel(11.sp, Ink.black))
+                            }
+                            if (quotes.size > 1) {
+                                Word("NEXT QUOTE", pixel(11.sp, Ink.ink), touch = 5.dp) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    quoteIdx = (quoteIdx + 1) % quotes.size
+                                    saveNote = null
+                                }
+                            }
+                            val altSong = initialSong ?: now?.song
+                            if (altSong != null && picked?.song != null && altSong.id != picked?.song?.id) {
+                                Word(if (useNow) "YESTERDAY" else "NOW", pixel(11.sp, Ink.mid), touch = 5.dp) {
+                                    useNow = !useNow
+                                    saveNote = null
+                                }
+                            }
+                            Word("RE-PULL", pixel(11.sp, Ink.dim), touch = 5.dp) { replayExtractor() }
+                        }
+                        Word("CLOSE", pixel(11.sp, Ink.ink), touch = 5.dp, onClick = onClose)
+                    }
+                    saveNote?.let {
+                        BasicText(it, style = pixel(10.sp, Ink.ink), modifier = Modifier.padding(top = 6.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExtractorHousing(
+    issueTag: String,
+    accent: Color,
+    progress: Float,
+    isPulling: Boolean,
+    chassisProgress: Float,
+    onClose: () -> Unit,
+) {
+    val pulse = rememberInfiniteTransition(label = "extractorLed")
+    val ledAlpha by pulse.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Reverse),
+        label = "ledAlpha",
+    )
+
+    Column(
+        Modifier.fillMaxWidth()
+            .graphicsLayer {
+                alpha = chassisProgress
+                translationY = -(1f - chassisProgress) * 42f
+            }
+            .border(1.dp, Ink.ink.copy(alpha = 0.24f))
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xFF101010), Color(0xFF060606), Color(0xFF020202)),
+                ),
+            ),
+    ) {
+        // Top machined instrument bar
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.size(6.dp)
+                    .background(accent.copy(alpha = if (isPulling) 1f else ledAlpha)),
+            )
+            Spacer(Modifier.width(8.dp))
+            BasicText(
+                if (isPulling) "FEEDING ARCHIVE PRINT..." else "INK PRESS // EXTRACTOR",
+                style = pixel(10.sp, Ink.ink),
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+            )
+            BasicText(issueTag, style = pixel(9.sp, Ink.dim), modifier = Modifier.padding(end = 10.dp))
+            Word("CLOSE", pixel(10.sp, Ink.mid), touch = 6.dp, onClick = onClose)
+        }
+
+        // Machined micro-scale & tension progress gauge
+        Box(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp).height(10.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val ticks = 28
+                for (i in 0..ticks) {
+                    val x = size.width * (i / ticks.toFloat())
+                    val h = if (i % 7 == 0) size.height * 0.7f else size.height * 0.35f
+                    drawLine(Ink.ink.copy(alpha = 0.16f), Offset(x, size.height - h), Offset(x, size.height), 1f)
+                }
+                val barW = size.width * progress.coerceIn(0f, 1f)
+                if (barW > 0f) {
+                    drawRect(accent.copy(alpha = 0.85f), Offset(0f, size.height - 2.dp.toPx()), Size(barW, 2.dp.toPx()))
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Recessed black feed slit mouth
+        Box(
+            Modifier.fillMaxWidth()
+                .height(8.dp)
+                .background(Color.Black)
+                .border(1.dp, Ink.ink.copy(alpha = 0.14f)),
+        ) {
+            Box(
+                Modifier.fillMaxWidth().height(1.dp).align(Alignment.BottomCenter)
+                    .background(Ink.ink.copy(alpha = 0.25f)),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExtractorPullTab(
+    progress: Float,
+    accent: Color,
+    onTap: () -> Unit,
+) {
+    val pulse = rememberInfiniteTransition(label = "pullArrow")
+    val nudge by pulse.animateFloat(
+        initialValue = 0f,
+        targetValue = 4f,
+        animationSpec = infiniteRepeatable(tween(750, easing = LinearEasing), RepeatMode.Reverse),
+        label = "nudge",
+    )
+
+    Column(
+        Modifier.fillMaxWidth()
+            .background(Color(0xFF0A0A0A))
+            .border(1.dp, Ink.ink.copy(alpha = 0.20f))
+            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = onTap)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        // Perforated tear line
+        Canvas(Modifier.fillMaxWidth().height(2.dp)) {
+            drawLine(
+                color = Ink.ink.copy(alpha = 0.24f),
+                start = Offset(0f, size.height / 2f),
+                end = Offset(size.width, size.height / 2f),
+                strokeWidth = 1.dp.toPx(),
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f),
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BasicText("≡", style = pixel(12.sp, accent))
+            BasicText(
+                if (progress > 0.36f) "RELEASE TO PRINT" else "PULL DOWN TO EXTRACT",
+                style = pixel(10.sp, Ink.ink),
+            )
+            BasicText(
+                "↓",
+                style = pixel(12.sp, accent),
+                modifier = Modifier.graphicsLayer { translationY = nudge },
+            )
+        }
+    }
+}
+
+private data class PosterPalette(
+    val bg: Color,
+    val fg: Color,
+    val dim: Color,
+    val line: Color,
+    val accent: Color,
+    val dark: Boolean,
+    val label: String,
+)
+
+private data class PosterPreset(
+    val id: String,
+    val bg: Color,
+    val fg: Color,
+    val accent: Color,
+    val dark: Boolean,
+)
+
+private val POSTER_PRESETS = listOf(
+    PosterPreset("ink", Color.Black, Color(0xFFF1F0EC), Color(0xFFF1F0EC), true),
+    PosterPreset("paper", Color(0xFFF1F0EC), Color(0xFF0B0B0B), Color(0xFF2B2B2B), false),
+    PosterPreset("cream", Color(0xFFE8DFCE), Color(0xFF1D1813), Color(0xFF9E4427), false),
+    PosterPreset("vermilion", Color(0xFFB52F24), Color(0xFFF7F2EA), Color(0xFFF6D28B), true),
+    PosterPreset("cobalt", Color(0xFF133463), Color(0xFFEEF2F7), Color(0xFF8EC5FC), true),
+    PosterPreset("forest", Color(0xFF153326), Color(0xFFEBF0EC), Color(0xFFA3D9B1), true),
+    PosterPreset("oxblood", Color(0xFF45141E), Color(0xFFF4E8EA), Color(0xFFE5A9B3), true),
+    PosterPreset("ochre", Color(0xFFCFA042), Color(0xFF151109), Color(0xFF4A2B0A), false),
+)
+
+private fun colorLum(c: Color): Float =
+    0.2126f * c.red * c.red + 0.7152f * c.green * c.green + 0.0722f * c.blue * c.blue
+
+private fun contrastingOn(bg: Color): Color =
+    if (colorLum(bg) > 0.30f) Color(0xFF101010) else Color(0xFFF4F2ED)
+
+private fun resolvePosterPalette(
+    mode: String,
+    albumDark: Boolean,
+    customHue: Float,
+    customSat: Float,
+    customLight: Float,
+    albumHsl: FloatArray?,
+    albumAccent: Color?,
+): PosterPalette {
+    if (mode == "album") {
+        val h = albumHsl?.getOrNull(0) ?: 36f
+        val s = albumHsl?.getOrNull(1) ?: 0.08f
+        return if (albumDark) {
+            val bg = Color.hsl(h, (s * 0.44f).coerceIn(0.06f, 0.44f), 0.10f)
+            val fg = Color.hsl(h, (s * 0.14f).coerceIn(0.02f, 0.16f), 0.93f)
+            val acc = albumAccent?.takeIf { colorLum(it) > 0.18f } ?: Color.hsl(h, (s * 0.85f).coerceIn(0.20f, 0.85f), 0.68f)
+            PosterPalette(
+                bg = bg,
+                fg = fg,
+                dim = fg.copy(alpha = 0.62f),
+                line = fg.copy(alpha = 0.18f),
+                accent = acc,
+                dark = true,
+                label = "ALBUM DARK",
+            )
+        } else {
+            val bg = Color.hsl(h, (s * 0.28f).coerceIn(0.05f, 0.34f), 0.90f)
+            val fg = Color.hsl(h, (s * 0.36f).coerceIn(0.06f, 0.38f), 0.12f)
+            val acc = Color.hsl(h, (s * 0.82f).coerceIn(0.24f, 0.86f), 0.38f)
+            PosterPalette(
+                bg = bg,
+                fg = fg,
+                dim = fg.copy(alpha = 0.56f),
+                line = fg.copy(alpha = 0.20f),
+                accent = acc,
+                dark = false,
+                label = "ALBUM PAPER",
+            )
+        }
+    }
+
+    if (mode == "custom") {
+        val bg = Color.hsl(customHue.coerceIn(0f, 360f), customSat.coerceIn(0f, 1f), customLight.coerceIn(0.06f, 0.92f))
+        val lightCard = colorLum(bg) > 0.30f
+        val fg = if (lightCard) Color(0xFF101010) else Color(0xFFF3F1EC)
+        val acc = if (lightCard) {
+            Color.hsl(customHue.coerceIn(0f, 360f), (customSat * 0.90f).coerceAtLeast(0.25f), 0.28f)
+        } else {
+            Color.hsl(customHue.coerceIn(0f, 360f), (customSat * 0.85f).coerceAtLeast(0.25f), 0.72f)
+        }
+        return PosterPalette(
+            bg = bg,
+            fg = fg,
+            dim = fg.copy(alpha = if (lightCard) 0.56f else 0.62f),
+            line = fg.copy(alpha = if (lightCard) 0.20f else 0.18f),
+            accent = acc,
+            dark = !lightCard,
+            label = "CUSTOM",
+        )
+    }
+
+    val p = POSTER_PRESETS.firstOrNull { it.id == mode } ?: POSTER_PRESETS.first()
+    val acc = if (p.id == "ink") (albumAccent ?: p.accent) else p.accent
+    return PosterPalette(
+        bg = p.bg,
+        fg = p.fg,
+        dim = p.fg.copy(alpha = if (p.dark) 0.62f else 0.56f),
+        line = p.fg.copy(alpha = if (p.dark) 0.18f else 0.20f),
+        accent = acc,
+        dark = p.dark,
+        label = p.id.uppercase(),
+    )
+}
+
+@Composable
+private fun PosterColorRail(
+    colorMode: String,
+    albumDark: Boolean,
+    customHue: Float,
+    customSat: Float,
+    customLight: Float,
+    albumAccent: Color,
+    albumHsl: FloatArray?,
+    showCustomPicker: Boolean,
+    onSelectMode: (String) -> Unit,
+    onToggleAlbumTone: () -> Unit,
+    onToggleCustom: () -> Unit,
+) {
+    val albumBg = remember(albumHsl, albumDark) {
+        val h = albumHsl?.getOrNull(0) ?: 36f
+        val s = albumHsl?.getOrNull(1) ?: 0.08f
+        if (albumDark) Color.hsl(h, (s * 0.44f).coerceIn(0.06f, 0.44f), 0.16f)
+        else Color.hsl(h, (s * 0.30f).coerceIn(0.05f, 0.34f), 0.86f)
+    }
+    val customPreview = remember(customHue, customSat, customLight) {
+        Color.hsl(customHue.coerceIn(0f, 360f), customSat.coerceIn(0f, 1f), customLight.coerceIn(0.06f, 0.92f))
+    }
+
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // ALBUM auto-color chip
+        val albumActive = colorMode == "album"
+        Row(
+            Modifier
+                .border(1.dp, if (albumActive) Ink.ink else Ink.line)
+                .background(if (albumActive) Ink.plate else Color.Transparent)
+                .clickable(remember { MutableInteractionSource() }, indication = null) { onSelectMode("album") }
+                .padding(horizontal = 7.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                Modifier.size(12.dp).clip(CircleShape).background(albumBg).border(1.dp, albumAccent, CircleShape),
+            )
+            BasicText("ALBUM", style = pixel(9.sp, if (albumActive) Ink.ink else Ink.mid))
+            if (albumActive) {
+                BasicText(
+                    if (albumDark) "DARK" else "LIGHT",
+                    style = pixel(8.sp, albumAccent),
+                    modifier = Modifier.clickable(remember { MutableInteractionSource() }, indication = null) { onToggleAlbumTone() },
+                )
+            }
+        }
+
+        // Curated studio swatches
+        POSTER_PRESETS.forEach { preset ->
+            val active = colorMode == preset.id
+            Box(
+                Modifier.size(22.dp)
+                    .border(if (active) 2.dp else 1.dp, if (active) Ink.ink else Ink.line)
+                    .padding(2.dp)
+                    .background(preset.bg)
+                    .clickable(remember { MutableInteractionSource() }, indication = null) { onSelectMode(preset.id) },
+            )
+        }
+
+        // Custom spectrum swatch
+        val customActive = colorMode == "custom"
+        Row(
+            Modifier
+                .border(1.dp, if (customActive) Ink.ink else Ink.line)
+                .background(if (customActive) Ink.plate else Color.Transparent)
+                .clickable(remember { MutableInteractionSource() }, indication = null) { onToggleCustom() }
+                .padding(horizontal = 7.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(
+                Modifier.size(12.dp).clip(CircleShape).background(
+                    if (customActive) customPreview else Color.Transparent,
+                ).border(1.dp, Ink.ink, CircleShape),
+            ) {
+                if (!customActive) {
+                    Canvas(Modifier.fillMaxSize()) {
+                        drawCircle(
+                            Brush.sweepGradient(
+                                listOf(Color(0xFFE05252), Color(0xFFE0C852), Color(0xFF52E08A), Color(0xFF5292E0), Color(0xFFC052E0), Color(0xFFE05252)),
+                            ),
+                        )
+                    }
+                }
+            }
+            BasicText(if (customActive && showCustomPicker) "PICK −" else "PICK +", style = pixel(9.sp, if (customActive) Ink.ink else Ink.mid))
+        }
+    }
+}
+
+@Composable
+private fun PosterCustomColorSliders(
+    hue: Float,
+    sat: Float,
+    light: Float,
+    onChange: (Float, Float, Float) -> Unit,
+) {
+    Column(
+        Modifier.fillMaxWidth().padding(top = 8.dp).border(1.dp, Ink.line).background(Ink.plate.copy(alpha = 0.55f)).padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Hue Bar
+        SliderStrip(
+            label = "HUE",
+            value = (hue / 360f).coerceIn(0f, 1f),
+            brush = Brush.horizontalGradient(
+                listOf(
+                    Color.hsl(0f, 0.85f, 0.5f),
+                    Color.hsl(60f, 0.85f, 0.5f),
+                    Color.hsl(120f, 0.85f, 0.5f),
+                    Color.hsl(180f, 0.85f, 0.5f),
+                    Color.hsl(240f, 0.85f, 0.5f),
+                    Color.hsl(300f, 0.85f, 0.5f),
+                    Color.hsl(360f, 0.85f, 0.5f),
+                ),
+            ),
+            onValue = { u -> onChange(u * 360f, sat, light) },
+        )
+        // Tone / Lightness Bar
+        SliderStrip(
+            label = "TONE",
+            value = ((light - 0.06f) / 0.86f).coerceIn(0f, 1f),
+            brush = Brush.horizontalGradient(
+                listOf(
+                    Color.hsl(hue, sat, 0.06f),
+                    Color.hsl(hue, sat, 0.48f),
+                    Color.hsl(hue, sat, 0.92f),
+                ),
+            ),
+            onValue = { u -> onChange(hue, sat, 0.06f + u * 0.86f) },
+        )
+        // Saturation Bar
+        SliderStrip(
+            label = "SAT",
+            value = sat.coerceIn(0f, 1f),
+            brush = Brush.horizontalGradient(
+                listOf(
+                    Color.hsl(hue, 0f, light),
+                    Color.hsl(hue, 1f, light),
+                ),
+            ),
+            onValue = { u -> onChange(hue, u, light) },
+        )
+    }
+}
+
+@Composable
+private fun SliderStrip(
+    label: String,
+    value: Float,
+    brush: Brush,
+    onValue: (Float) -> Unit,
+) {
+    var widthPx by remember { mutableFloatStateOf(1f) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        BasicText(label, style = pixel(9.sp, Ink.dim), modifier = Modifier.width(34.dp))
+        Box(
+            Modifier.weight(1f).height(16.dp)
+                .border(1.dp, Ink.line)
+                .background(brush)
+                .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
+                .pointerInput(Unit) {
+                    detectTapGestures { pos -> onValue((pos.x / widthPx).coerceIn(0f, 1f)) }
+                }
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { pos -> onValue((pos.x / widthPx).coerceIn(0f, 1f)) },
+                    ) { change, _ ->
+                        change.consume()
+                        onValue((change.position.x / widthPx).coerceIn(0f, 1f))
+                    }
+                },
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val x = (value.coerceIn(0f, 1f) * size.width).coerceIn(2.dp.toPx(), size.width - 2.dp.toPx())
+                drawRect(Color.Black, Offset(x - 2.5.dp.toPx(), 0f), Size(5.dp.toPx(), size.height))
+                drawRect(Ink.ink, Offset(x - 1.dp.toPx(), 0f), Size(2.dp.toPx(), size.height))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PosterCardView(
+    layoutStyle: String,
+    artLook: String,
+    palette: PosterPalette,
+    song: Song?,
+    activePick: BroadsidePick?,
+    coverImg: ImageBitmap?,
+    quote: Line?,
+    bpm: Int?,
+    camelot: String?,
+    dateHeader: String,
+    issueTag: String,
+) {
+    val crispFilter = if (artLook == "dither" || artLook == "pixels") FilterQuality.None else FilterQuality.Low
+    val printTag = artLook.uppercase()
+
+    if (song == null || activePick == null) {
+        Column(Modifier.fillMaxWidth().border(1.dp, palette.line).background(palette.bg).padding(20.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                BasicText(issueTag, style = pixel(11.sp, palette.fg), modifier = Modifier.weight(1f))
+                BasicText(dateHeader, style = pixel(11.sp, palette.dim))
+            }
+            Spacer(Modifier.height(10.dp))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(palette.line))
+            Spacer(Modifier.height(14.dp))
+            BasicText("NO TRACKS HEARD YET — PLAY A RECORD TO PRINT A POSTER", style = pixel(12.sp, palette.dim))
+        }
+        return
+    }
+
+    when (layoutStyle) {
+        "gallery" -> {
+            // Exhibition Mat Frame Layout
             Column(
                 Modifier.fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .verticalScroll(rememberScrollState())
-                    .border(1.dp, line)
-                    .background(bg)
-                    .padding(18.dp),
+                    .border(1.dp, palette.line)
+                    .background(palette.bg)
+                    .padding(20.dp),
             ) {
-                // Swiss Internationalist top masthead
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    BasicText(issueTag, style = pixel(11.sp, fg), modifier = Modifier.weight(1f))
-                    BasicText(dateHeader, style = pixel(11.sp, dim))
-                }
-                Spacer(Modifier.height(6.dp))
-                Box(Modifier.fillMaxWidth().height(1.dp).background(line))
-                Spacer(Modifier.height(10.dp))
-
-                if (song == null) {
-                    BasicText("NO TRACKS HEARD YET — PLAY A RECORD TO PRINT A POSTER", style = pixel(12.sp, dim))
-                } else {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .border(1.dp, palette.line)
+                        .padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        BasicText(activePick.sourceTag, style = pixel(10.sp, accent), modifier = Modifier.weight(1f))
-                        if (activePick.plays > 0) {
-                            BasicText("${activePick.plays} PLAYS", style = pixel(10.sp, dim))
-                        }
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
-                        Box(
-                            Modifier.weight(1f).aspectRatio(1f).border(1.dp, line),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            val img = ditheredArt ?: art?.image
-                            if (img != null) {
-                                Image(
-                                    img,
-                                    null,
-                                    Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop,
-                                    filterQuality = if (dither) FilterQuality.None else FilterQuality.Low,
-                                )
-                            } else {
-                                BasicText(song.title.take(1).uppercase(), style = headline(56.sp, dim))
-                            }
-                        }
-                        Column(Modifier.width(74.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            rawSig?.bpm?.takeIf { it > 0 }?.let { bpm ->
-                                BroadsideMetaCell("TEMPO", "$bpm", fg, dim, line)
-                            }
-                            rawSig?.camelot?.let { key ->
-                                BroadsideMetaCell("KEY", key, fg, dim, line)
-                            }
-                            BroadsideMetaCell("PRINT", if (dither) "DITHER" else "CLEAR", fg, dim, line)
-                        }
+                        BasicText("PLATE · ${issueTag.removePrefix("ISSUE ")}", style = pixel(9.sp, palette.dim), modifier = Modifier.weight(1f))
+                        BasicText(dateHeader, style = pixel(9.sp, palette.dim))
                     }
                     Spacer(Modifier.height(14.dp))
-                    BasicText(song.title.uppercase(), style = headline(26.sp, fg), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    BasicText(song.artist.lowercase(), style = pixel(12.sp, dim), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
+                    Box(
+                        Modifier.fillMaxWidth(0.84f).aspectRatio(1f).border(1.dp, palette.line),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (coverImg != null) {
+                            Image(coverImg, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = crispFilter)
+                        } else {
+                            BasicText(song.title.take(1).uppercase(), style = headline(56.sp, palette.dim))
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    BasicText(
+                        song.title.uppercase(),
+                        style = headline(22.sp, palette.fg).copy(textAlign = TextAlign.Center),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    BasicText(
+                        song.artist.lowercase(),
+                        style = pixel(11.sp, palette.accent).copy(textAlign = TextAlign.Center),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                    val specLine = listOfNotNull(
+                        bpm?.let { "$it BPM" },
+                        camelot,
+                        printTag,
+                    ).joinToString(" · ")
+                    BasicText(specLine, style = pixel(9.sp, palette.dim), modifier = Modifier.padding(top = 6.dp))
                     Spacer(Modifier.height(14.dp))
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(line))
+                    Box(Modifier.fillMaxWidth(0.45f).height(1.dp).background(palette.line))
                     Spacer(Modifier.height(14.dp))
-
                     if (quote != null) {
-                        BasicText("“${quote.words.uppercase()}”", style = headline(20.sp, fg))
+                        BasicText(
+                            "“${quote.words.uppercase()}”",
+                            style = headline(17.sp, palette.fg).copy(textAlign = TextAlign.Center),
+                        )
                         if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
-                            BasicText(quote.translation, style = pixel(13.sp, fg.copy(alpha = 0.85f)), modifier = Modifier.padding(top = 8.dp))
-                        } else if (quote.roman.isNotBlank() && !quote.roman.equals(quote.words, ignoreCase = true)) {
-                            BasicText(quote.roman.lowercase(), style = pixel(12.sp, dim), modifier = Modifier.padding(top = 8.dp))
+                            BasicText(
+                                quote.translation,
+                                style = pixel(12.sp, palette.fg.copy(alpha = 0.82f)).copy(textAlign = TextAlign.Center),
+                                modifier = Modifier.padding(top = 8.dp),
+                            )
                         }
                     } else {
                         BasicText(
-                            if (song.album.isNotBlank()) song.album.uppercase() else "INK RECORDS ARCHIVE EDITION",
-                            style = headline(18.sp, dim),
+                            (song.album.ifBlank { "INK ARCHIVE EDITION" }).uppercase(),
+                            style = headline(15.sp, palette.dim).copy(textAlign = TextAlign.Center),
                         )
                     }
-                    Spacer(Modifier.height(16.dp))
-                    // Deterministic pixel barcode
-                    Canvas(Modifier.fillMaxWidth().height(20.dp)) {
-                        val bars = 46
-                        val step = size.width / bars
-                        val seed = song.id.hashCode()
-                        for (i in 0 until bars) {
-                            val v = ((seed xor (i * 2654435761L).toInt()) ushr (i % 13)) and 0x7
-                            val w = (step * (0.28f + (v % 3) * 0.24f)).coerceAtLeast(1.5f)
-                            drawRect(fg.copy(alpha = if (v > 1) 0.85f else 0.35f), Offset(i * step, 0f), Size(w, size.height))
-                        }
-                    }
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(14.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        BasicText("INK RECORDS · DAILY BROADSIDE", style = pixel(9.sp, dim))
-                        BasicText(song.id.take(8).uppercase(), style = pixel(9.sp, dim))
+                        BasicText("INK EXHIBITION ARCHIVE", style = pixel(8.sp, palette.dim))
+                        BasicText(activePick.sourceTag, style = pixel(8.sp, palette.accent))
                     }
                 }
-            }
-
-            // Control strip below the poster
-            Spacer(Modifier.height(10.dp))
-            FlowRow(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (song != null) {
-                    Box(
-                        Modifier.background(Ink.ink)
-                            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
-                                if (saving) return@felt
-                                saving = true
-                                saveNote = "RENDERING..."
-                                scope.launch {
-                                    val bmp = renderBroadsidePoster(
-                                        bg = bg,
-                                        fg = fg,
-                                        dim = dim,
-                                        line = line,
-                                        accent = accent,
-                                        song = song,
-                                        coverImg = ditheredArt ?: art?.image,
-                                        quote = quote,
-                                        sourceTag = activePick.sourceTag,
-                                        plays = activePick.plays,
-                                        bpm = rawSig?.bpm?.takeIf { it > 0 },
-                                        camelot = rawSig?.camelot,
-                                        dateHeader = dateHeader,
-                                        issueTag = issueTag,
-                                        textMeasurer = textMeasurer,
-                                    )
-                                    val res = savePosterToPhotos(bmp)
-                                    saveNote = if (res.isSuccess) "SAVED TO PHOTOS" else (res.exceptionOrNull()?.message?.uppercase() ?: "SAVE FAILED")
-                                    saving = false
-                                }
-                            })
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
-                    ) {
-                        BasicText(if (saving) "SAVING..." else "SAVE TO PHOTOS", style = pixel(11.sp, Ink.black))
-                    }
-                    if (quotes.size > 1) {
-                        Word("NEXT QUOTE", pixel(11.sp, Ink.ink), touch = 6.dp) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            quoteIdx = (quoteIdx + 1) % quotes.size
-                            saveNote = null
-                        }
-                    }
-                    Word(if (invert) "INK BLACK" else "PAPER", pixel(11.sp, Ink.mid), touch = 6.dp) { invert = !invert; saveNote = null }
-                    Word(if (dither) "CLEAR ART" else "DITHER", pixel(11.sp, Ink.mid), touch = 6.dp) { dither = !dither; saveNote = null }
-                    val altSong = initialSong ?: now?.song
-                    if (altSong != null && picked?.song != null && altSong.id != picked?.song?.id) {
-                        Word(if (useNow) "YESTERDAY" else "NOW", pixel(11.sp, Ink.mid), touch = 6.dp) { useNow = !useNow; saveNote = null }
-                    }
-                }
-                Word("CLOSE", pixel(11.sp, Ink.ink), touch = 6.dp, onClick = onClose)
-            }
-            saveNote?.let {
-                BasicText(it, style = pixel(10.sp, Ink.ink), modifier = Modifier.padding(top = 6.dp))
             }
         }
+
+        "obi" -> {
+            // Vinyl Sleeve + Vertical Obi Strip Layout
+            val obiFg = contrastingOn(palette.accent)
+            Row(
+                Modifier.fillMaxWidth()
+                    .height(IntrinsicSize.Min)
+                    .border(1.dp, palette.line)
+                    .background(palette.bg),
+            ) {
+                Column(Modifier.weight(1f).padding(16.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        BasicText("SIDE A · STEREO", style = pixel(9.sp, palette.accent), modifier = Modifier.weight(1f))
+                        BasicText(dateHeader, style = pixel(9.sp, palette.dim))
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Box(Modifier.fillMaxWidth()) {
+                        // Subtle vinyl disc arc peeking out on the right behind the cover
+                        Canvas(Modifier.fillMaxWidth(0.92f).aspectRatio(1f).align(Alignment.CenterEnd)) {
+                            val r = size.minDimension * 0.48f
+                            val cx = size.width - r * 0.85f
+                            val cy = size.height / 2f
+                            drawCircle(Color(0xFF141414), radius = r, center = Offset(cx, cy))
+                            drawCircle(palette.fg.copy(alpha = 0.25f), radius = r, center = Offset(cx, cy), style = Stroke(1.5f))
+                            drawCircle(palette.fg.copy(alpha = 0.14f), radius = r * 0.72f, center = Offset(cx, cy), style = Stroke(1f))
+                            drawCircle(palette.accent, radius = r * 0.24f, center = Offset(cx, cy))
+                        }
+                        Box(
+                            Modifier.fillMaxWidth(0.84f).aspectRatio(1f).border(1.dp, palette.line).background(palette.bg),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (coverImg != null) {
+                                Image(coverImg, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = crispFilter)
+                            } else {
+                                BasicText(song.title.take(1).uppercase(), style = headline(48.sp, palette.dim))
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    BasicText(song.title.uppercase(), style = headline(23.sp, palette.fg), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    BasicText(song.artist.lowercase(), style = pixel(11.sp, palette.dim), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
+                    Spacer(Modifier.height(12.dp))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(palette.line))
+                    Spacer(Modifier.height(12.dp))
+                    if (quote != null) {
+                        BasicText("“${quote.words.uppercase()}”", style = headline(17.sp, palette.fg))
+                        if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                            BasicText(quote.translation, style = pixel(12.sp, palette.fg.copy(alpha = 0.84f)), modifier = Modifier.padding(top = 7.dp))
+                        }
+                    } else {
+                        BasicText(song.album.ifBlank { "INK PRESSINGS" }.uppercase(), style = headline(15.sp, palette.dim))
+                    }
+                }
+
+                // Right Obi Strip
+                Column(
+                    Modifier.width(64.dp).fillMaxHeight()
+                        .background(palette.accent)
+                        .padding(horizontal = 6.dp, vertical = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        BasicText("INK", style = headline(13.sp, obiFg), maxLines = 1)
+                        BasicText(issueTag.removePrefix("ISSUE "), style = pixel(9.sp, obiFg.copy(alpha = 0.85f)), maxLines = 1)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        bpm?.let {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                BasicText("BPM", style = pixel(7.sp, obiFg.copy(alpha = 0.72f)), maxLines = 1)
+                                BasicText("$it", style = headline(12.sp, obiFg), maxLines = 1)
+                            }
+                        }
+                        camelot?.let {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                BasicText("KEY", style = pixel(7.sp, obiFg.copy(alpha = 0.72f)), maxLines = 1)
+                                BasicText(it, style = headline(12.sp, obiFg), maxLines = 1)
+                            }
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            BasicText("ART", style = pixel(7.sp, obiFg.copy(alpha = 0.72f)), maxLines = 1)
+                            BasicText(printTag.take(4), style = pixel(9.sp, obiFg), maxLines = 1)
+                        }
+                    }
+                    // Vertical barcode inside Obi
+                    Canvas(Modifier.fillMaxWidth().height(42.dp)) {
+                        val bars = 14
+                        val step = size.height / bars
+                        val seed = song.id.hashCode()
+                        for (i in 0 until bars) {
+                            val v = ((seed xor (i * 2654435761L).toInt()) ushr (i % 11)) and 0x7
+                            val bh = (step * (0.30f + (v % 3) * 0.24f)).coerceAtLeast(1.5f)
+                            drawRect(obiFg.copy(alpha = if (v > 1) 0.88f else 0.35f), Offset(0f, i * step), Size(size.width, bh))
+                        }
+                    }
+                }
+            }
+        }
+
+        "ticket" -> {
+            // Archival Press Ticket Layout with perforated notches & dotted rules
+            Column(
+                Modifier.fillMaxWidth()
+                    .border(1.dp, palette.line)
+                    .background(palette.bg)
+                    .padding(18.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    BasicText("** INK PRESS TICKET **", style = pixel(10.sp, palette.accent))
+                    BasicText(issueTag, style = pixel(10.sp, palette.fg))
+                }
+                Spacer(Modifier.height(8.dp))
+                TicketDottedLine(palette.line)
+                Spacer(Modifier.height(10.dp))
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+                    Box(Modifier.size(104.dp).border(1.dp, palette.line), contentAlignment = Alignment.Center) {
+                        if (coverImg != null) {
+                            Image(coverImg, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = crispFilter)
+                        } else {
+                            BasicText(song.title.take(1).uppercase(), style = headline(36.sp, palette.dim))
+                        }
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        TicketSpecRow("TRACK", song.title.uppercase(), palette.fg, palette.dim)
+                        TicketSpecRow("ARTIST", song.artist.lowercase(), palette.fg, palette.dim)
+                        if (bpm != null || camelot != null) {
+                            TicketSpecRow(
+                                "SPEC",
+                                listOfNotNull(bpm?.let { "${it}BPM" }, camelot, printTag).joinToString(" / "),
+                                palette.accent,
+                                palette.dim,
+                            )
+                        }
+                        TicketSpecRow("DATE", dateHeader, palette.fg, palette.dim)
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                TicketDottedLine(palette.line)
+                Spacer(Modifier.height(12.dp))
+
+                if (quote != null) {
+                    BasicText("“${quote.words.uppercase()}”", style = headline(19.sp, palette.fg))
+                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                        BasicText(quote.translation, style = pixel(12.sp, palette.fg.copy(alpha = 0.85f)), modifier = Modifier.padding(top = 7.dp))
+                    }
+                } else {
+                    BasicText(song.album.ifBlank { "ARCHIVE PRESSING" }.uppercase(), style = headline(17.sp, palette.dim))
+                }
+
+                Spacer(Modifier.height(14.dp))
+                TicketDottedLine(palette.line)
+                Spacer(Modifier.height(12.dp))
+
+                PosterBarcode(song.id, palette.fg, Modifier.fillMaxWidth().height(22.dp))
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    BasicText(activePick.sourceTag, style = pixel(9.sp, palette.dim))
+                    BasicText(if (activePick.plays > 0) "${activePick.plays} PLAYS" else song.id.take(8).uppercase(), style = pixel(9.sp, palette.dim))
+                }
+            }
+        }
+
+        else -> {
+            // Classic Swiss Internationalist Broadside
+            Column(
+                Modifier.fillMaxWidth()
+                    .border(1.dp, palette.line)
+                    .background(palette.bg)
+                    .padding(18.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    BasicText(issueTag, style = pixel(11.sp, palette.fg), modifier = Modifier.weight(1f))
+                    BasicText(dateHeader, style = pixel(11.sp, palette.dim))
+                }
+                Spacer(Modifier.height(6.dp))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(palette.line))
+                Spacer(Modifier.height(10.dp))
+
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    BasicText(activePick.sourceTag, style = pixel(10.sp, palette.accent), modifier = Modifier.weight(1f))
+                    if (activePick.plays > 0) {
+                        BasicText("${activePick.plays} PLAYS", style = pixel(10.sp, palette.dim))
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+                    Box(
+                        Modifier.weight(1f).aspectRatio(1f).border(1.dp, palette.line),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (coverImg != null) {
+                            Image(coverImg, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = crispFilter)
+                        } else {
+                            BasicText(song.title.take(1).uppercase(), style = headline(56.sp, palette.dim))
+                        }
+                    }
+                    Column(Modifier.width(74.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        bpm?.let { BroadsideMetaCell("TEMPO", "$it", palette.fg, palette.dim, palette.line) }
+                        camelot?.let { BroadsideMetaCell("KEY", it, palette.fg, palette.dim, palette.line) }
+                        BroadsideMetaCell("PRINT", printTag, palette.fg, palette.dim, palette.line)
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                BasicText(song.title.uppercase(), style = headline(26.sp, palette.fg), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                BasicText(song.artist.lowercase(), style = pixel(12.sp, palette.dim), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
+                Spacer(Modifier.height(14.dp))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(palette.line))
+                Spacer(Modifier.height(14.dp))
+
+                if (quote != null) {
+                    BasicText("“${quote.words.uppercase()}”", style = headline(20.sp, palette.fg))
+                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                        BasicText(quote.translation, style = pixel(13.sp, palette.fg.copy(alpha = 0.85f)), modifier = Modifier.padding(top = 8.dp))
+                    } else if (quote.roman.isNotBlank() && !quote.roman.equals(quote.words, ignoreCase = true)) {
+                        BasicText(quote.roman.lowercase(), style = pixel(12.sp, palette.dim), modifier = Modifier.padding(top = 8.dp))
+                    }
+                } else {
+                    BasicText(
+                        if (song.album.isNotBlank()) song.album.uppercase() else "INK RECORDS ARCHIVE EDITION",
+                        style = headline(18.sp, palette.dim),
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+                PosterBarcode(song.id, palette.fg, Modifier.fillMaxWidth().height(20.dp))
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    BasicText("INK RECORDS · DAILY BROADSIDE", style = pixel(9.sp, palette.dim))
+                    BasicText(song.id.take(8).uppercase(), style = pixel(9.sp, palette.dim))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PosterBarcode(seedId: String, fg: Color, modifier: Modifier) {
+    Canvas(modifier) {
+        val bars = 46
+        val step = size.width / bars
+        val seed = seedId.hashCode()
+        for (i in 0 until bars) {
+            val v = ((seed xor (i * 2654435761L).toInt()) ushr (i % 13)) and 0x7
+            val w = (step * (0.28f + (v % 3) * 0.24f)).coerceAtLeast(1.5f)
+            drawRect(fg.copy(alpha = if (v > 1) 0.85f else 0.35f), Offset(i * step, 0f), Size(w, size.height))
+        }
+    }
+}
+
+@Composable
+private fun TicketDottedLine(line: Color) {
+    Canvas(Modifier.fillMaxWidth().height(2.dp)) {
+        drawLine(
+            color = line,
+            start = Offset(0f, size.height / 2f),
+            end = Offset(size.width, size.height / 2f),
+            strokeWidth = 1.5.dp.toPx(),
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 8f), 0f),
+        )
+    }
+}
+
+@Composable
+private fun TicketSpecRow(label: String, value: String, fg: Color, dim: Color) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        BasicText(label, style = pixel(8.sp, dim), modifier = Modifier.width(52.dp))
+        BasicText(value, style = pixel(10.sp, fg), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
     }
 }
 
@@ -1243,11 +2322,9 @@ private fun curateBroadsideQuotes(lines: List<Line>): List<Line> {
 }
 
 private fun renderBroadsidePoster(
-    bg: Color,
-    fg: Color,
-    dim: Color,
-    line: Color,
-    accent: Color,
+    layoutStyle: String,
+    artLook: String,
+    palette: PosterPalette,
     song: Song,
     coverImg: ImageBitmap?,
     quote: Line?,
@@ -1261,137 +2338,417 @@ private fun renderBroadsidePoster(
 ): ImageBitmap {
     val w = 1080
     val h = 1920
-    val pad = 84f
-    val innerW = w - pad * 2f
     val out = ImageBitmap(w, h)
+    val bg = palette.bg
+    val fg = palette.fg
+    val dim = palette.dim
+    val line = palette.line
+    val accent = palette.accent
+    val printTag = artLook.uppercase()
+    val crispFilter = if (artLook == "dither" || artLook == "pixels") FilterQuality.None else FilterQuality.Low
+
     CanvasDrawScope().draw(Density(1f), LayoutDirection.Ltr, androidx.compose.ui.graphics.Canvas(out), Size(w.toFloat(), h.toFloat())) {
         drawRect(bg, Offset.Zero, Size(w.toFloat(), h.toFloat()))
-        var y = 110f
 
-        // Header bar
-        val issueM = textMeasurer.measure(issueTag, pixel(26.sp, fg))
-        val dateM = textMeasurer.measure(dateHeader, pixel(26.sp, dim))
-        drawText(issueM, topLeft = Offset(pad, y))
-        drawText(dateM, topLeft = Offset(w - pad - dateM.size.width, y))
-        y += maxOf(issueM.size.height, dateM.size.height) + 24f
-        drawRect(line, Offset(pad, y), Size(innerW, 2f))
-        y += 28f
-
-        val tagM = textMeasurer.measure(if (plays > 0) "$sourceTag · $plays PLAYS" else sourceTag, pixel(22.sp, accent))
-        drawText(tagM, topLeft = Offset(pad, y))
-        y += tagM.size.height + 28f
-
-        // Artwork + side catalog rail
-        val artSide = 700
-        val artX = pad.toInt()
-        val artY = y.toInt()
-        if (coverImg != null) {
-            drawImage(
-                image = coverImg,
-                srcOffset = IntOffset.Zero,
-                srcSize = IntSize(coverImg.width, coverImg.height),
-                dstOffset = IntOffset(artX, artY),
-                dstSize = IntSize(artSide, artSide),
-                filterQuality = FilterQuality.None,
-            )
-        } else {
-            drawRect(fg.copy(alpha = 0.08f), Offset(artX.toFloat(), artY.toFloat()), Size(artSide.toFloat(), artSide.toFloat()))
+        fun drawBoxBorder(x: Float, y: Float, bw: Float, bh: Float, col: Color, stroke: Float = 2f) {
+            drawLine(col, Offset(x, y), Offset(x + bw, y), stroke)
+            drawLine(col, Offset(x, y + bh), Offset(x + bw, y + bh), stroke)
+            drawLine(col, Offset(x, y), Offset(x, y + bh), stroke)
+            drawLine(col, Offset(x + bw, y), Offset(x + bw, y + bh), stroke)
         }
-        // Border around art
-        drawLine(line, Offset(artX.toFloat(), artY.toFloat()), Offset(artX + artSide.toFloat(), artY.toFloat()), 2f)
-        drawLine(line, Offset(artX.toFloat(), artY + artSide.toFloat()), Offset(artX + artSide.toFloat(), artY + artSide.toFloat()), 2f)
-        drawLine(line, Offset(artX.toFloat(), artY.toFloat()), Offset(artX.toFloat(), artY + artSide.toFloat()), 2f)
-        drawLine(line, Offset(artX + artSide.toFloat(), artY.toFloat()), Offset(artX + artSide.toFloat(), artY + artSide.toFloat()), 2f)
 
-        val metaX = pad + artSide + 28f
-        val metaW = (w - pad - metaX).toInt().coerceAtLeast(120)
-        var metaY = y
-        listOfNotNull(
-            bpm?.let { "TEMPO" to "$it" },
-            camelot?.let { "KEY" to it },
-            "FORMAT" to "ARCHIVE",
-        ).forEach { (lbl, v) ->
-            val lM = textMeasurer.measure(lbl, pixel(20.sp, dim), constraints = Constraints(maxWidth = metaW - 24))
-            val vM = textMeasurer.measure(v, headline(36.sp, fg), maxLines = 1, constraints = Constraints(maxWidth = metaW - 24))
-            val cellH = lM.size.height + vM.size.height + 34f
-            drawLine(line, Offset(metaX, metaY), Offset(metaX + metaW, metaY), 2f)
-            drawLine(line, Offset(metaX, metaY + cellH), Offset(metaX + metaW, metaY + cellH), 2f)
-            drawLine(line, Offset(metaX, metaY), Offset(metaX, metaY + cellH), 2f)
-            drawLine(line, Offset(metaX + metaW, metaY), Offset(metaX + metaW, metaY + cellH), 2f)
-            drawText(lM, topLeft = Offset(metaX + 14f, metaY + 14f))
-            drawText(vM, topLeft = Offset(metaX + 14f, metaY + 18f + lM.size.height))
-            metaY += cellH + 20f
-        }
-        y += artSide + 46f
-
-        // Title & artist
-        val titleM = textMeasurer.measure(
-            song.title.uppercase(),
-            headline(62.sp, fg),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            constraints = Constraints(maxWidth = innerW.toInt()),
-        )
-        drawText(titleM, topLeft = Offset(pad, y))
-        y += titleM.size.height + 12f
-        val artistM = textMeasurer.measure(
-            song.artist.lowercase(),
-            pixel(28.sp, dim),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            constraints = Constraints(maxWidth = innerW.toInt()),
-        )
-        drawText(artistM, topLeft = Offset(pad, y))
-        y += artistM.size.height + 36f
-        drawRect(line, Offset(pad, y), Size(innerW, 2f))
-        y += 42f
-
-        // Featured bilingual lyric quote
-        if (quote != null) {
-            val qM = textMeasurer.measure(
-                "“${quote.words.uppercase()}”",
-                headline(46.sp, fg),
-                maxLines = 4,
-                overflow = TextOverflow.Ellipsis,
-                constraints = Constraints(maxWidth = innerW.toInt()),
-            )
-            drawText(qM, topLeft = Offset(pad, y))
-            y += qM.size.height + 24f
-            if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
-                val tM = textMeasurer.measure(
-                    quote.translation,
-                    pixel(32.sp, fg.copy(alpha = 0.86f)),
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                    constraints = Constraints(maxWidth = innerW.toInt()),
+        fun drawArtworkAt(ax: Int, ay: Int, side: Int) {
+            if (coverImg != null) {
+                drawImage(
+                    image = coverImg,
+                    srcOffset = IntOffset.Zero,
+                    srcSize = IntSize(coverImg.width, coverImg.height),
+                    dstOffset = IntOffset(ax, ay),
+                    dstSize = IntSize(side, side),
+                    filterQuality = crispFilter,
                 )
-                drawText(tM, topLeft = Offset(pad, y))
-            } else if (quote.roman.isNotBlank() && !quote.roman.equals(quote.words, ignoreCase = true)) {
-                val rM = textMeasurer.measure(
-                    quote.roman.lowercase(),
-                    pixel(26.sp, dim),
+            } else {
+                drawRect(fg.copy(alpha = 0.08f), Offset(ax.toFloat(), ay.toFloat()), Size(side.toFloat(), side.toFloat()))
+            }
+            drawBoxBorder(ax.toFloat(), ay.toFloat(), side.toFloat(), side.toFloat(), line, 2f)
+        }
+
+        when (layoutStyle) {
+            "gallery" -> {
+                val mat = 72f
+                val innerPad = 56f
+                drawBoxBorder(mat, mat, w - mat * 2f, h - mat * 2f, line, 2f)
+                val contentX = mat + innerPad
+                val contentW = w - contentX * 2f
+                var y = mat + innerPad
+
+                val plateM = textMeasurer.measure("PLATE · ${issueTag.removePrefix("ISSUE ")}", pixel(22.sp, dim))
+                val dateM = textMeasurer.measure(dateHeader, pixel(22.sp, dim))
+                drawText(plateM, topLeft = Offset(contentX, y))
+                drawText(dateM, topLeft = Offset(w - contentX - dateM.size.width, y))
+                y += maxOf(plateM.size.height, dateM.size.height) + 46f
+
+                val artSide = 740
+                val artX = ((w - artSide) / 2f).toInt()
+                drawArtworkAt(artX, y.toInt(), artSide)
+                y += artSide + 52f
+
+                val titleM = textMeasurer.measure(
+                    song.title.uppercase(),
+                    headline(56.sp, fg).copy(textAlign = TextAlign.Center),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    constraints = Constraints(minWidth = contentW.toInt(), maxWidth = contentW.toInt()),
+                )
+                drawText(titleM, topLeft = Offset(contentX, y))
+                y += titleM.size.height + 16f
+
+                val artistM = textMeasurer.measure(
+                    song.artist.lowercase(),
+                    pixel(28.sp, accent).copy(textAlign = TextAlign.Center),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    constraints = Constraints(minWidth = contentW.toInt(), maxWidth = contentW.toInt()),
+                )
+                drawText(artistM, topLeft = Offset(contentX, y))
+                y += artistM.size.height + 18f
+
+                val specText = listOfNotNull(bpm?.let { "$it BPM" }, camelot, printTag).joinToString(" · ")
+                val specM = textMeasurer.measure(
+                    specText,
+                    pixel(22.sp, dim).copy(textAlign = TextAlign.Center),
+                    constraints = Constraints(minWidth = contentW.toInt(), maxWidth = contentW.toInt()),
+                )
+                drawText(specM, topLeft = Offset(contentX, y))
+                y += specM.size.height + 38f
+
+                drawRect(line, Offset((w - 340f) / 2f, y), Size(340f, 2f))
+                y += 42f
+
+                if (quote != null) {
+                    val qM = textMeasurer.measure(
+                        "“${quote.words.uppercase()}”",
+                        headline(40.sp, fg).copy(textAlign = TextAlign.Center),
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                        constraints = Constraints(minWidth = contentW.toInt(), maxWidth = contentW.toInt()),
+                    )
+                    drawText(qM, topLeft = Offset(contentX, y))
+                    y += qM.size.height + 20f
+                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                        val tM = textMeasurer.measure(
+                            quote.translation,
+                            pixel(28.sp, fg.copy(alpha = 0.84f)).copy(textAlign = TextAlign.Center),
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            constraints = Constraints(minWidth = contentW.toInt(), maxWidth = contentW.toInt()),
+                        )
+                        drawText(tM, topLeft = Offset(contentX, y))
+                    }
+                }
+
+                val footY = h - mat - innerPad - 26f
+                val footL = textMeasurer.measure("INK EXHIBITION ARCHIVE", pixel(20.sp, dim))
+                val footR = textMeasurer.measure(sourceTag, pixel(20.sp, accent))
+                drawText(footL, topLeft = Offset(contentX, footY))
+                drawText(footR, topLeft = Offset(w - contentX - footR.size.width, footY))
+            }
+
+            "obi" -> {
+                val obiW = 190f
+                val obiX = w - obiW
+                val obiFg = contrastingOn(accent)
+                val pad = 70f
+                val mainW = obiX - pad * 2f
+                var y = 100f
+
+                val sideM = textMeasurer.measure("SIDE A · STEREO", pixel(22.sp, accent))
+                val dateM = textMeasurer.measure(dateHeader, pixel(22.sp, dim))
+                drawText(sideM, topLeft = Offset(pad, y))
+                drawText(dateM, topLeft = Offset(obiX - pad - dateM.size.width, y))
+                y += maxOf(sideM.size.height, dateM.size.height) + 34f
+
+                val artSide = 620
+                // Vinyl disc arc peeking out to the right
+                val r = artSide * 0.48f
+                val cx = pad + artSide * 0.96f
+                val cy = y + artSide / 2f
+                drawCircle(Color(0xFF141414), radius = r, center = Offset(cx, cy))
+                drawCircle(fg.copy(alpha = 0.25f), radius = r, center = Offset(cx, cy), style = Stroke(3f))
+                drawCircle(fg.copy(alpha = 0.14f), radius = r * 0.72f, center = Offset(cx, cy), style = Stroke(2f))
+                drawCircle(accent, radius = r * 0.24f, center = Offset(cx, cy))
+
+                drawRect(bg, Offset(pad, y), Size(artSide.toFloat(), artSide.toFloat()))
+                drawArtworkAt(pad.toInt(), y.toInt(), artSide)
+                y += artSide + 54f
+
+                val titleM = textMeasurer.measure(
+                    song.title.uppercase(),
+                    headline(58.sp, fg),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    constraints = Constraints(maxWidth = mainW.toInt()),
+                )
+                drawText(titleM, topLeft = Offset(pad, y))
+                y += titleM.size.height + 14f
+
+                val artistM = textMeasurer.measure(
+                    song.artist.lowercase(),
+                    pixel(28.sp, dim),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    constraints = Constraints(maxWidth = mainW.toInt()),
+                )
+                drawText(artistM, topLeft = Offset(pad, y))
+                y += artistM.size.height + 36f
+
+                drawRect(line, Offset(pad, y), Size(mainW, 2f))
+                y += 40f
+
+                if (quote != null) {
+                    val qM = textMeasurer.measure(
+                        "“${quote.words.uppercase()}”",
+                        headline(44.sp, fg),
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                        constraints = Constraints(maxWidth = mainW.toInt()),
+                    )
+                    drawText(qM, topLeft = Offset(pad, y))
+                    y += qM.size.height + 22f
+                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                        val tM = textMeasurer.measure(
+                            quote.translation,
+                            pixel(30.sp, fg.copy(alpha = 0.85f)),
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            constraints = Constraints(maxWidth = mainW.toInt()),
+                        )
+                        drawText(tM, topLeft = Offset(pad, y))
+                    }
+                }
+
+                // Right Obi Strip
+                drawRect(accent, Offset(obiX, 0f), Size(obiW, h.toFloat()))
+                val inkTitle = textMeasurer.measure("INK", headline(36.sp, obiFg))
+                drawText(inkTitle, topLeft = Offset(obiX + (obiW - inkTitle.size.width) / 2f, 100f))
+                val issueM = textMeasurer.measure(issueTag.removePrefix("ISSUE "), pixel(22.sp, obiFg.copy(alpha = 0.85f)))
+                drawText(issueM, topLeft = Offset(obiX + (obiW - issueM.size.width) / 2f, 152f))
+
+                var obiY = 640f
+                listOfNotNull(
+                    bpm?.let { "BPM" to "$it" },
+                    camelot?.let { "KEY" to it },
+                    "ART" to printTag.take(5),
+                ).forEach { (lbl, valStr) ->
+                    val lm = textMeasurer.measure(lbl, pixel(18.sp, obiFg.copy(alpha = 0.72f)))
+                    val vm = textMeasurer.measure(valStr, headline(32.sp, obiFg))
+                    drawText(lm, topLeft = Offset(obiX + (obiW - lm.size.width) / 2f, obiY))
+                    drawText(vm, topLeft = Offset(obiX + (obiW - vm.size.width) / 2f, obiY + lm.size.height + 6f))
+                    obiY += lm.size.height + vm.size.height + 56f
+                }
+
+                // Vertical Obi Barcode
+                val barTop = h - 280f
+                val bars = 18
+                val step = 180f / bars
+                val seed = song.id.hashCode()
+                for (i in 0 until bars) {
+                    val v = ((seed xor (i * 2654435761L).toInt()) ushr (i % 11)) and 0x7
+                    val bh = (step * (0.30f + (v % 3) * 0.24f)).coerceAtLeast(3f)
+                    drawRect(obiFg.copy(alpha = if (v > 1) 0.88f else 0.35f), Offset(obiX + 26f, barTop + i * step), Size(obiW - 52f, bh))
+                }
+            }
+
+            "ticket" -> {
+                val pad = 84f
+                val innerW = w - pad * 2f
+                var y = 110f
+
+                val hL = textMeasurer.measure("** INK PRESS TICKET **", pixel(24.sp, accent))
+                val hR = textMeasurer.measure(issueTag, pixel(24.sp, fg))
+                drawText(hL, topLeft = Offset(pad, y))
+                drawText(hR, topLeft = Offset(w - pad - hR.size.width, y))
+                y += maxOf(hL.size.height, hR.size.height) + 28f
+
+                val dash = PathEffect.dashPathEffect(floatArrayOf(12f, 16f), 0f)
+                drawLine(line, Offset(pad, y), Offset(w - pad, y), 3f, pathEffect = dash)
+                y += 38f
+
+                val artSide = 360
+                drawArtworkAt(pad.toInt(), y.toInt(), artSide)
+
+                val specX = pad + artSide + 36f
+                val specW = (w - pad - specX).toInt().coerceAtLeast(180)
+                var sy = y
+                listOfNotNull(
+                    "TRACK" to song.title.uppercase(),
+                    "ARTIST" to song.artist.lowercase(),
+                    "SPEC" to listOfNotNull(bpm?.let { "${it}BPM" }, camelot, printTag).joinToString(" / "),
+                    "DATE" to dateHeader,
+                ).forEach { (k, v) ->
+                    val km = textMeasurer.measure(k, pixel(20.sp, dim))
+                    val vm = textMeasurer.measure(
+                        v,
+                        pixel(24.sp, if (k == "SPEC") accent else fg),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        constraints = Constraints(maxWidth = specW - 120),
+                    )
+                    drawText(km, topLeft = Offset(specX, sy))
+                    drawText(vm, topLeft = Offset(specX + 120f, sy))
+                    sy += maxOf(km.size.height, vm.size.height) + 24f
+                }
+
+                y += artSide + 44f
+                drawLine(line, Offset(pad, y), Offset(w - pad, y), 3f, pathEffect = dash)
+                y += 46f
+
+                if (quote != null) {
+                    val qM = textMeasurer.measure(
+                        "“${quote.words.uppercase()}”",
+                        headline(48.sp, fg),
+                        maxLines = 5,
+                        overflow = TextOverflow.Ellipsis,
+                        constraints = Constraints(maxWidth = innerW.toInt()),
+                    )
+                    drawText(qM, topLeft = Offset(pad, y))
+                    y += qM.size.height + 24f
+                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                        val tM = textMeasurer.measure(
+                            quote.translation,
+                            pixel(32.sp, fg.copy(alpha = 0.86f)),
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                            constraints = Constraints(maxWidth = innerW.toInt()),
+                        )
+                        drawText(tM, topLeft = Offset(pad, y))
+                    }
+                }
+
+                val footDashY = h - 250f
+                drawLine(line, Offset(pad, footDashY), Offset(w - pad, footDashY), 3f, pathEffect = dash)
+
+                val barY = h - 200f
+                val bars = 56
+                val step = innerW / bars
+                val seed = song.id.hashCode()
+                for (i in 0 until bars) {
+                    val v = ((seed xor (i * 2654435761L).toInt()) ushr (i % 13)) and 0x7
+                    val bw = (step * (0.28f + (v % 3) * 0.24f)).coerceAtLeast(3f)
+                    drawRect(fg.copy(alpha = if (v > 1) 0.88f else 0.35f), Offset(pad + i * step, barY), Size(bw, 64f))
+                }
+                val footL = textMeasurer.measure(sourceTag, pixel(20.sp, dim))
+                val footR = textMeasurer.measure(if (plays > 0) "$plays PLAYS" else song.id.take(10).uppercase(), pixel(20.sp, dim))
+                drawText(footL, topLeft = Offset(pad, barY + 82f))
+                drawText(footR, topLeft = Offset(w - pad - footR.size.width, barY + 82f))
+            }
+
+            else -> {
+                // Classic Swiss Broadside
+                val pad = 84f
+                val innerW = w - pad * 2f
+                var y = 110f
+
+                val issueM = textMeasurer.measure(issueTag, pixel(26.sp, fg))
+                val dateM = textMeasurer.measure(dateHeader, pixel(26.sp, dim))
+                drawText(issueM, topLeft = Offset(pad, y))
+                drawText(dateM, topLeft = Offset(w - pad - dateM.size.width, y))
+                y += maxOf(issueM.size.height, dateM.size.height) + 24f
+                drawRect(line, Offset(pad, y), Size(innerW, 2f))
+                y += 28f
+
+                val tagM = textMeasurer.measure(if (plays > 0) "$sourceTag · $plays PLAYS" else sourceTag, pixel(22.sp, accent))
+                drawText(tagM, topLeft = Offset(pad, y))
+                y += tagM.size.height + 28f
+
+                val artSide = 700
+                drawArtworkAt(pad.toInt(), y.toInt(), artSide)
+
+                val metaX = pad + artSide + 28f
+                val metaW = (w - pad - metaX).toInt().coerceAtLeast(120)
+                var metaY = y
+                listOfNotNull(
+                    bpm?.let { "TEMPO" to "$it" },
+                    camelot?.let { "KEY" to it },
+                    "PRINT" to printTag,
+                ).forEach { (lbl, v) ->
+                    val lM = textMeasurer.measure(lbl, pixel(20.sp, dim), constraints = Constraints(maxWidth = metaW - 24))
+                    val vM = textMeasurer.measure(v, headline(32.sp, fg), maxLines = 1, constraints = Constraints(maxWidth = metaW - 24))
+                    val cellH = lM.size.height + vM.size.height + 34f
+                    drawBoxBorder(metaX, metaY, metaW.toFloat(), cellH, line, 2f)
+                    drawText(lM, topLeft = Offset(metaX + 14f, metaY + 14f))
+                    drawText(vM, topLeft = Offset(metaX + 14f, metaY + 18f + lM.size.height))
+                    metaY += cellH + 20f
+                }
+                y += artSide + 46f
+
+                val titleM = textMeasurer.measure(
+                    song.title.uppercase(),
+                    headline(62.sp, fg),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     constraints = Constraints(maxWidth = innerW.toInt()),
                 )
-                drawText(rM, topLeft = Offset(pad, y))
+                drawText(titleM, topLeft = Offset(pad, y))
+                y += titleM.size.height + 12f
+                val artistM = textMeasurer.measure(
+                    song.artist.lowercase(),
+                    pixel(28.sp, dim),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    constraints = Constraints(maxWidth = innerW.toInt()),
+                )
+                drawText(artistM, topLeft = Offset(pad, y))
+                y += artistM.size.height + 36f
+                drawRect(line, Offset(pad, y), Size(innerW, 2f))
+                y += 42f
+
+                if (quote != null) {
+                    val qM = textMeasurer.measure(
+                        "“${quote.words.uppercase()}”",
+                        headline(46.sp, fg),
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                        constraints = Constraints(maxWidth = innerW.toInt()),
+                    )
+                    drawText(qM, topLeft = Offset(pad, y))
+                    y += qM.size.height + 24f
+                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                        val tM = textMeasurer.measure(
+                            quote.translation,
+                            pixel(32.sp, fg.copy(alpha = 0.86f)),
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            constraints = Constraints(maxWidth = innerW.toInt()),
+                        )
+                        drawText(tM, topLeft = Offset(pad, y))
+                    } else if (quote.roman.isNotBlank() && !quote.roman.equals(quote.words, ignoreCase = true)) {
+                        val rM = textMeasurer.measure(
+                            quote.roman.lowercase(),
+                            pixel(26.sp, dim),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            constraints = Constraints(maxWidth = innerW.toInt()),
+                        )
+                        drawText(rM, topLeft = Offset(pad, y))
+                    }
+                }
+
+                val barY = h - 180f
+                val bars = 56
+                val step = innerW / bars
+                val seed = song.id.hashCode()
+                for (i in 0 until bars) {
+                    val v = ((seed xor (i * 2654435761L).toInt()) ushr (i % 13)) and 0x7
+                    val bw = (step * (0.28f + (v % 3) * 0.24f)).coerceAtLeast(3f)
+                    drawRect(fg.copy(alpha = if (v > 1) 0.88f else 0.35f), Offset(pad + i * step, barY), Size(bw, 56f))
+                }
+                val footL = textMeasurer.measure("INK RECORDS · DAILY BROADSIDE", pixel(20.sp, dim))
+                val footR = textMeasurer.measure(song.id.take(10).uppercase(), pixel(20.sp, dim))
+                drawText(footL, topLeft = Offset(pad, barY + 72f))
+                drawText(footR, topLeft = Offset(w - pad - footR.size.width, barY + 72f))
             }
         }
-
-        // Footer barcode
-        val barY = h - 180f
-        val bars = 56
-        val step = innerW / bars
-        val seed = song.id.hashCode()
-        for (i in 0 until bars) {
-            val v = ((seed xor (i * 2654435761L).toInt()) ushr (i % 13)) and 0x7
-            val bw = (step * (0.28f + (v % 3) * 0.24f)).coerceAtLeast(3f)
-            drawRect(fg.copy(alpha = if (v > 1) 0.88f else 0.35f), Offset(pad + i * step, barY), Size(bw, 56f))
-        }
-        val footL = textMeasurer.measure("INK RECORDS · DAILY BROADSIDE", pixel(20.sp, dim))
-        val footR = textMeasurer.measure(song.id.take(10).uppercase(), pixel(20.sp, dim))
-        drawText(footL, topLeft = Offset(pad, barY + 72f))
-        drawText(footR, topLeft = Offset(w - pad - footR.size.width, barY + 72f))
     }
     return out
 }

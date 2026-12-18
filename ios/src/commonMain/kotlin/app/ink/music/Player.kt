@@ -108,6 +108,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -131,6 +133,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 
 /*
  * The player, as the phone's PlayerPage (2026-11-07: the iPhone the same as the phone): over the cover in its look,
@@ -1723,7 +1727,7 @@ private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing?
             }
             else if (c != null) Image(c.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = FilterQuality.Low)
             else if (late || t.song.cover == null) NameCover(t.song.album.ifEmpty { t.song.title }, side)
-            if (t.song.kind != "station") MovingCover(t.song.artist, t.song.album, t.song.title, t.playing, Modifier.fillMaxSize())
+            if (t.song.kind != "station" && smooth == null) MovingCover(t.song.artist, t.song.album, t.song.title, t.playing, Modifier.fillMaxSize())
         }
     }
 }
@@ -2780,6 +2784,10 @@ private fun LyricsBlock(l: Lyric, modifier: Modifier, fill: Boolean = false, onT
  * Full-screen StandBy Desk Vinyl Clock: pure OLED black, giant pixel clock, gently spinning vinyl record sleeve
  * (freezes on pause), live lyric + BPM/Camelot readout, and minimal monochrome transport controls.
  */
+/**
+ * Full-screen StandBy Desk Instrument: selectable faces (DECK turntable + tonearm, Swiss GRID, cinematic LYRIC),
+ * optional fluted/blurred/dithered album atmosphere, live seconds & date, audio-reactive VU meter, and tap-to-clean dock mode.
+ */
 @Composable
 private fun StandByClockOverlay(
     n: Now,
@@ -2789,9 +2797,14 @@ private fun StandByClockOverlay(
     onClose: () -> Unit,
 ) {
     val less by Moves.less.collectAsState()
+    val deskFace by PlayPrefs.deskFace.collectAsState()
+    val deskBackdrop by PlayPrefs.deskBackdrop.collectAsState()
+    val haptic = LocalHapticFeedback.current
+    var chromeVisible by remember { mutableStateOf(true) }
+
     var angle by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(n.playing, n.moving, less) {
-        if (!n.playing || !n.moving || less) return@LaunchedEffect
+    LaunchedEffect(n.playing, n.moving, less, deskFace) {
+        if (!n.playing || !n.moving || less || deskFace != "deck") return@LaunchedEffect
         var lastNs = 0L
         while (true) {
             withFrameNanos { ns ->
@@ -2803,119 +2816,374 @@ private fun StandByClockOverlay(
             }
         }
     }
-    val clockStr by produceState("--:--") {
+
+    val clockState by produceState(Triple("--:--", ":00", "")) {
         while (true) {
             val now = localNow()
-            value = "${now.hour.toString().padStart(2, '0')}:${now.minute.toString().padStart(2, '0')}"
-            delay(1_000)
+            val hhmm = "${now.hour.toString().padStart(2, '0')}:${now.minute.toString().padStart(2, '0')}"
+            val ss = ":${now.second.toString().padStart(2, '0')}"
+            val d = now.date
+            val dateStr = "${now.dayOfWeek.name.take(3)} · ${d.day.toString().padStart(2, '0')} ${d.month.name.take(3)} · ${d.year}"
+            value = Triple(hhmm, ss, dateStr)
+            delay(500)
         }
     }
+    val (clockStr, secStr, dateStr) = clockState
+
+    val backdropImg by produceState<ImageBitmap?>(null, cover, deskBackdrop) {
+        val a = cover ?: run { value = null; return@produceState }
+        val look = when (deskBackdrop) {
+            "fluted" -> Look.FLUTED
+            "blur" -> Look.BLUR
+            "dither" -> Look.DITHER
+            else -> null
+        }
+        value = if (look == null) null else Here.off { Looks.draw(a.image, look, a.accent, 720f, 1f) }
+    }
+
     val endsVer by Automix.endsVersion.collectAsState()
     val ends = remember(n.song.id, endsVer) { Automix.endsOf(n.song.id) }
     val bpm = ends?.tail?.takeIf { it.sure >= Beat.SURE }?.bpm ?: ends?.head?.takeIf { it.sure >= Beat.SURE }?.bpm
     val key = ends?.tailKey?.camelot ?: ends?.headKey?.camelot
-    val currentLine = lyric?.lines?.getOrNull(lyric.index)?.words?.takeIf { it.isNotBlank() }
+    val lineObj = lyric?.lines?.getOrNull(lyric.index)
+    val currentLine = lineObj?.words?.takeIf { it.isNotBlank() }
+    val currentSub = lineObj?.let { l ->
+        l.translation.takeIf { it.isNotBlank() && !it.equals(l.words, ignoreCase = true) }
+            ?: l.roman.takeIf { it.isNotBlank() && !it.equals(l.words, ignoreCase = true) }
+    }
+    val progress = if (n.duration > 0L) (n.position.toFloat() / n.duration.toFloat()).coerceIn(0f, 1f) else 0f
 
     Box(
         Modifier.fillMaxSize()
             .background(Ink.black)
-            .clickable(remember { MutableInteractionSource() }, indication = null) {}
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(24.dp),
+            .clickable(remember { MutableInteractionSource() }, indication = null) { chromeVisible = !chromeVisible },
     ) {
-        Box(
-            Modifier.fillMaxSize().background(
-                Brush.radialGradient(listOf(accent.copy(alpha = 0.16f), Color.Transparent)),
-            ),
-        )
-        Row(
-            Modifier.align(Alignment.TopEnd),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Word("EXIT STANDBY", pixel(12.sp, Ink.mid), touch = 10.dp, onClick = onClose)
+        // Atmospheric art backdrop
+        if (backdropImg != null) {
+            Image(
+                backdropImg!!,
+                null,
+                Modifier.fillMaxSize().graphicsLayer { alpha = if (deskBackdrop == "dither") 0.22f else 0.30f },
+                contentScale = ContentScale.Crop,
+                filterQuality = if (deskBackdrop == "dither") FilterQuality.None else FilterQuality.Low,
+            )
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.verticalGradient(
+                        0f to Ink.black.copy(alpha = 0.65f),
+                        0.45f to Ink.black.copy(alpha = 0.52f),
+                        1f to Ink.black.copy(alpha = 0.88f),
+                    ),
+                ),
+            )
+        } else {
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.radialGradient(listOf(accent.copy(alpha = 0.16f), Color.Transparent)),
+                ),
+            )
         }
-        BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            val wide = maxWidth > maxHeight
-            val discSize = minOf(maxWidth * if (wide) 0.36f else 0.54f, maxHeight * 0.44f, 260.dp).coerceAtLeast(130.dp)
-            if (wide) {
+
+        Column(
+            Modifier.fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 22.dp, vertical = 18.dp),
+        ) {
+            // Top Instrument Bar (tap backdrop to hide/show)
+            AnimatedVisibility(
+                visible = chromeVisible,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(180)),
+            ) {
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(40.dp, Alignment.CenterHorizontally),
                 ) {
-                    StandByVinylDisc(cover, n.song, discSize, angle)
-                    Column(Modifier.weight(1f, fill = false).widthIn(max = 460.dp)) {
-                        BasicText(clockStr, style = headline(72.sp, Ink.ink))
-                        Spacer(Modifier.height(10.dp))
-                        BasicText(n.song.title.uppercase(), style = headline(28.sp, Ink.ink), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        BasicText(n.song.artist.lowercase(), style = pixel(14.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
-                        if (bpm != null || !key.isNullOrBlank()) {
-                            BasicText(
-                                listOfNotNull(bpm?.let { "${kotlin.math.round(it).toInt()} BPM" }, key).joinToString(" · "),
-                                style = pixel(12.sp, accent),
-                                modifier = Modifier.padding(top = 8.dp),
-                            )
-                        }
-                        if (currentLine != null) {
-                            BasicText(
-                                currentLine.uppercase(),
-                                style = pixel(13.sp, Ink.ink.copy(alpha = 0.85f)),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(top = 14.dp),
-                            )
-                        }
-                        Spacer(Modifier.height(18.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Pixel(BACK, "back", Ink.mid, cell = 3.dp) { Sound.previous() }
-                            Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
-                            Pixel(NEXT, "next", Ink.mid, cell = 3.dp) { Sound.next() }
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        PlayPrefs.DESK_FACES.forEach { f ->
+                            val active = deskFace == f
+                            Word(f.uppercase(), pixel(11.sp, if (active) accent else Ink.dim), touch = 6.dp) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                PlayPrefs.setDeskFace(f)
+                            }
                         }
                     }
+                    Spacer(Modifier.weight(1f))
+                    Word(
+                        deskBackdrop.uppercase(),
+                        pixel(11.sp, Ink.mid),
+                        Modifier.padding(end = 14.dp),
+                        touch = 6.dp,
+                    ) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val idx = PlayPrefs.DESK_BACKDROPS.indexOf(deskBackdrop)
+                        PlayPrefs.setDeskBackdrop(PlayPrefs.DESK_BACKDROPS[(idx + 1) % PlayPrefs.DESK_BACKDROPS.size])
+                    }
+                    Word("EXIT", pixel(11.sp, Ink.ink), touch = 8.dp, onClick = onClose)
                 }
-            } else {
-                Column(
-                    Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    BasicText(clockStr, style = headline(68.sp, Ink.ink))
-                    Spacer(Modifier.height(22.dp))
-                    StandByVinylDisc(cover, n.song, discSize, angle)
-                    Spacer(Modifier.height(24.dp))
-                    BasicText(
-                        n.song.title.uppercase(),
-                        style = headline(26.sp, Ink.ink).copy(textAlign = TextAlign.Center),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    BasicText(
-                        n.song.artist.lowercase(),
-                        style = pixel(14.sp, Ink.mid).copy(textAlign = TextAlign.Center),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 4.dp),
-                    )
-                    if (bpm != null || !key.isNullOrBlank()) {
-                        BasicText(
-                            listOfNotNull(bpm?.let { "${kotlin.math.round(it).toInt()} BPM" }, key).joinToString(" · "),
-                            style = pixel(12.sp, accent),
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
+            }
+
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                val wide = maxWidth > maxHeight
+                when (deskFace) {
+                    "grid" -> {
+                        // Swiss / Braun Architectural Desk Grid
+                        Column(
+                            Modifier.widthIn(max = if (wide) 740.dp else 440.dp)
+                                .fillMaxWidth()
+                                .border(1.dp, Ink.line)
+                                .background(Ink.black.copy(alpha = 0.62f)),
+                        ) {
+                            // Cell 1: Oversized Clock + Date
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    BasicText(dateStr, style = pixel(11.sp, Ink.mid), modifier = Modifier.weight(1f))
+                                    BasicText(secStr, style = pixel(12.sp, accent))
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                BasicText(clockStr, style = headline(if (wide) 82.sp else 68.sp, Ink.ink))
+                            }
+                            Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+
+                            // Cell 2: Sleeve + Track Metadata
+                            Row(
+                                Modifier.fillMaxWidth().padding(16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                Box(Modifier.size(if (wide) 96.dp else 76.dp).border(1.dp, Ink.line)) {
+                                    if (cover != null) Image(cover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                    else NameCover(n.song.album.ifEmpty { n.song.title }, 76.dp)
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    BasicText(n.song.title.uppercase(), style = headline(if (wide) 24.sp else 20.sp, Ink.ink), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    BasicText(n.song.artist.lowercase(), style = pixel(12.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
+                                    val spec = listOfNotNull(bpm?.let { "${kotlin.math.round(it).toInt()} BPM" }, key).joinToString(" · ")
+                                    if (spec.isNotBlank()) {
+                                        BasicText(spec, style = pixel(10.sp, accent), modifier = Modifier.padding(top = 6.dp))
+                                    }
+                                }
+                            }
+                            Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+
+                            // Cell 3: Live Audio Spectrum + Scrubber Progress
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                                DeskVuMeter(n.playing, accent, Modifier.fillMaxWidth().height(22.dp))
+                                Spacer(Modifier.height(10.dp))
+                                Box(Modifier.fillMaxWidth().height(2.dp).background(Ink.line)) {
+                                    Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(accent))
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    BasicText(clock(n.position), style = pixel(10.sp, Ink.mid))
+                                    BasicText("-${clock((n.duration - n.position).coerceAtLeast(0L))}", style = pixel(10.sp, Ink.dim))
+                                }
+                            }
+
+                            if (currentLine != null) {
+                                Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+                                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                                    BasicText(currentLine.uppercase(), style = pixel(13.sp, Ink.ink), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    currentSub?.let {
+                                        BasicText(it, style = pixel(11.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+                                    }
+                                }
+                            }
+
+                            Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(28.dp, Alignment.CenterHorizontally),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Pixel(BACK, "back", Ink.mid, cell = 3.dp) { Sound.previous() }
+                                Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
+                                Pixel(NEXT, "next", Ink.mid, cell = 3.dp) { Sound.next() }
+                            }
+                        }
                     }
-                    if (currentLine != null) {
-                        BasicText(
-                            currentLine.uppercase(),
-                            style = pixel(13.sp, Ink.ink.copy(alpha = 0.85f)).copy(textAlign = TextAlign.Center),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 14.dp, start = 16.dp, end = 16.dp),
-                        )
+
+                    "lyric" -> {
+                        // Cinematic Ambient Lyric Stage
+                        Column(
+                            Modifier.widthIn(max = 760.dp).fillMaxSize(),
+                            verticalArrangement = Arrangement.SpaceBetween,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Row(verticalAlignment = Alignment.Bottom) {
+                                    BasicText(clockStr, style = headline(32.sp, Ink.ink))
+                                    BasicText(secStr, style = pixel(12.sp, accent), modifier = Modifier.padding(start = 4.dp, bottom = 4.dp))
+                                }
+                                Spacer(Modifier.weight(1f))
+                                BasicText(dateStr, style = pixel(11.sp, Ink.mid))
+                            }
+
+                            Column(
+                                Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                if (currentLine != null) {
+                                    BasicText(
+                                        currentLine.uppercase(),
+                                        style = headline(if (wide) 42.sp else 32.sp, Ink.ink).copy(textAlign = TextAlign.Center),
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    currentSub?.let {
+                                        BasicText(
+                                            it,
+                                            style = pixel(15.sp, Ink.ink.copy(alpha = 0.78f)).copy(textAlign = TextAlign.Center),
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(top = 14.dp),
+                                        )
+                                    }
+                                } else {
+                                    BasicText(
+                                        n.song.title.uppercase(),
+                                        style = headline(if (wide) 46.sp else 34.sp, Ink.ink).copy(textAlign = TextAlign.Center),
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    BasicText(
+                                        n.song.artist.lowercase(),
+                                        style = pixel(14.sp, accent).copy(textAlign = TextAlign.Center),
+                                        modifier = Modifier.padding(top = 10.dp),
+                                    )
+                                }
+                            }
+
+                            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                                DeskVuMeter(n.playing, accent, Modifier.fillMaxWidth().height(18.dp))
+                                Spacer(Modifier.height(10.dp))
+                                Box(Modifier.fillMaxWidth().height(2.dp).background(Ink.line)) {
+                                    Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(accent))
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        BasicText(n.song.title.uppercase(), style = headline(15.sp, Ink.ink), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        BasicText(n.song.artist.lowercase(), style = pixel(11.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Pixel(BACK, "back", Ink.mid, cell = 2.5.dp) { Sound.previous() }
+                                        Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 2.5.dp) { Sound.toggle() }
+                                        Pixel(NEXT, "next", Ink.mid, cell = 2.5.dp) { Sound.next() }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    Spacer(Modifier.height(22.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(26.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Pixel(BACK, "back", Ink.mid, cell = 3.dp) { Sound.previous() }
-                        Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
-                        Pixel(NEXT, "next", Ink.mid, cell = 3.dp) { Sound.next() }
+
+                    else -> {
+                        // DECK: Precision Turntable Platter + Tonearm + Split Clock
+                        val discSize = minOf(maxWidth * if (wide) 0.34f else 0.56f, maxHeight * 0.40f, 256.dp).coerceAtLeast(136.dp)
+                        if (wide) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(38.dp, Alignment.CenterHorizontally),
+                            ) {
+                                StandByTurntable(cover, n.song, discSize, angle, n.playing && n.moving, accent)
+                                Column(Modifier.weight(1f, fill = false).widthIn(max = 460.dp)) {
+                                    BasicText(dateStr, style = pixel(11.sp, Ink.mid))
+                                    Spacer(Modifier.height(4.dp))
+                                    Row(verticalAlignment = Alignment.Bottom) {
+                                        BasicText(clockStr, style = headline(72.sp, Ink.ink))
+                                        BasicText(secStr, style = pixel(16.sp, accent), modifier = Modifier.padding(start = 6.dp, bottom = 10.dp))
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    BasicText(n.song.title.uppercase(), style = headline(26.sp, Ink.ink), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    BasicText(n.song.artist.lowercase(), style = pixel(13.sp, Ink.mid), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
+                                    if (bpm != null || !key.isNullOrBlank()) {
+                                        BasicText(
+                                            listOfNotNull(bpm?.let { "${kotlin.math.round(it).toInt()} BPM" }, key).joinToString(" · "),
+                                            style = pixel(11.sp, accent),
+                                            modifier = Modifier.padding(top = 6.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.height(12.dp))
+                                    DeskVuMeter(n.playing, accent, Modifier.fillMaxWidth().height(18.dp))
+                                    Spacer(Modifier.height(8.dp))
+                                    Box(Modifier.fillMaxWidth().height(2.dp).background(Ink.line)) {
+                                        Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(accent))
+                                    }
+                                    if (currentLine != null) {
+                                        BasicText(
+                                            currentLine.uppercase(),
+                                            style = pixel(12.sp, Ink.ink.copy(alpha = 0.86f)),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(top = 12.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.height(16.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Pixel(BACK, "back", Ink.mid, cell = 3.dp) { Sound.previous() }
+                                        Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
+                                        Pixel(NEXT, "next", Ink.mid, cell = 3.dp) { Sound.next() }
+                                    }
+                                }
+                            }
+                        } else {
+                            Column(
+                                Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                BasicText(dateStr, style = pixel(10.sp, Ink.mid))
+                                Spacer(Modifier.height(2.dp))
+                                Row(verticalAlignment = Alignment.Bottom) {
+                                    BasicText(clockStr, style = headline(62.sp, Ink.ink))
+                                    BasicText(secStr, style = pixel(14.sp, accent), modifier = Modifier.padding(start = 5.dp, bottom = 8.dp))
+                                }
+                                Spacer(Modifier.height(16.dp))
+                                StandByTurntable(cover, n.song, discSize, angle, n.playing && n.moving, accent)
+                                Spacer(Modifier.height(18.dp))
+                                BasicText(
+                                    n.song.title.uppercase(),
+                                    style = headline(24.sp, Ink.ink).copy(textAlign = TextAlign.Center),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                BasicText(
+                                    n.song.artist.lowercase(),
+                                    style = pixel(13.sp, Ink.mid).copy(textAlign = TextAlign.Center),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(top = 3.dp),
+                                )
+                                if (bpm != null || !key.isNullOrBlank()) {
+                                    BasicText(
+                                        listOfNotNull(bpm?.let { "${kotlin.math.round(it).toInt()} BPM" }, key).joinToString(" · "),
+                                        style = pixel(11.sp, accent),
+                                        modifier = Modifier.padding(top = 6.dp),
+                                    )
+                                }
+                                Spacer(Modifier.height(12.dp))
+                                DeskVuMeter(n.playing, accent, Modifier.fillMaxWidth(0.86f).height(16.dp))
+                                Spacer(Modifier.height(8.dp))
+                                Box(Modifier.fillMaxWidth(0.86f).height(2.dp).background(Ink.line)) {
+                                    Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(accent))
+                                }
+                                if (currentLine != null) {
+                                    BasicText(
+                                        currentLine.uppercase(),
+                                        style = pixel(12.sp, Ink.ink.copy(alpha = 0.85f)).copy(textAlign = TextAlign.Center),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 12.dp, start = 16.dp, end = 16.dp),
+                                    )
+                                }
+                                Spacer(Modifier.height(18.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(26.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Pixel(BACK, "back", Ink.mid, cell = 3.dp) { Sound.previous() }
+                                    Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 3.dp) { Sound.toggle() }
+                                    Pixel(NEXT, "next", Ink.mid, cell = 3.dp) { Sound.next() }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2924,25 +3192,136 @@ private fun StandByClockOverlay(
 }
 
 @Composable
-private fun StandByVinylDisc(cover: Art?, song: Song, size: Dp, angle: Float) {
-    Box(
-        Modifier.size(size)
-            .graphicsLayer { rotationZ = angle }
-            .clip(CircleShape)
-            .border(1.5.dp, Ink.line, CircleShape),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (cover != null) {
-            Image(cover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        } else {
-            NameCover(song.album.ifEmpty { song.title }, size)
+private fun StandByTurntable(
+    cover: Art?,
+    song: Song,
+    size: Dp,
+    angle: Float,
+    engaged: Boolean,
+    accent: Color,
+) {
+    val armAngle by animateFloatAsState(
+        targetValue = if (engaged) 22f else 4f,
+        animationSpec = tween(420, easing = Motion.expo),
+        label = "tonearm",
+    )
+    Box(Modifier.size(size + 26.dp), contentAlignment = Alignment.Center) {
+        // Platter base + strobe dot ring
+        Canvas(Modifier.fillMaxSize()) {
+            val r = size.toPx() / 2f
+            val platterR = r + 10.dp.toPx()
+            drawCircle(Color(0xFF0A0A0A), radius = platterR, center = center)
+            drawCircle(Ink.line, radius = platterR, center = center, style = Stroke(1.dp.toPx()))
+            val dots = 40
+            for (i in 0 until dots) {
+                val theta = (i.toFloat() / dots) * 2f * PI.toFloat()
+                val dx = center.x + cos(theta) * (platterR - 4.dp.toPx())
+                val dy = center.y + sin(theta) * (platterR - 4.dp.toPx())
+                drawCircle(
+                    if (engaged && i % 4 == 0) accent.copy(alpha = 0.72f) else Ink.ink.copy(alpha = 0.20f),
+                    radius = 1.1.dp.toPx(),
+                    center = Offset(dx, dy),
+                )
+            }
         }
+
+        // Spinning Vinyl Record
         Box(
-            Modifier.size(size * 0.16f)
+            Modifier.size(size)
+                .graphicsLayer { rotationZ = angle }
                 .clip(CircleShape)
-                .background(Ink.black)
-                .border(1.dp, Ink.line, CircleShape),
-        )
+                .border(1.5.dp, Ink.line, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (cover != null) {
+                Image(cover.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            } else {
+                NameCover(song.album.ifEmpty { song.title }, size)
+            }
+            // Subtle concentric vinyl groove rings
+            Canvas(Modifier.fillMaxSize()) {
+                val r = this.size.minDimension / 2f
+                drawCircle(Ink.black.copy(alpha = 0.25f), radius = r * 0.88f, style = Stroke(1.dp.toPx()))
+                drawCircle(Ink.black.copy(alpha = 0.22f), radius = r * 0.72f, style = Stroke(1.dp.toPx()))
+                drawCircle(Ink.ink.copy(alpha = 0.14f), radius = r * 0.56f, style = Stroke(0.8.dp.toPx()))
+            }
+            // Center label rim & spindle
+            Box(
+                Modifier.size(size * 0.18f)
+                    .clip(CircleShape)
+                    .background(Ink.black)
+                    .border(1.5.dp, accent.copy(alpha = 0.75f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(Modifier.size(5.dp).clip(CircleShape).background(Ink.ink))
+            }
+        }
+
+        // Brushed-ink Mechanical Tonearm (pivots from top-right gimbal)
+        Canvas(Modifier.fillMaxSize()) {
+            val pivot = Offset(this.size.width * 0.89f, this.size.height * 0.12f)
+            val rad = armAngle * PI.toFloat() / 180f
+            val armLen = this.size.minDimension * 0.44f
+            // Arm points down-left onto the record groove
+            val tip = Offset(
+                pivot.x - sin(rad) * armLen,
+                pivot.y + cos(rad) * armLen,
+            )
+            // Counterweight behind pivot
+            val tail = Offset(
+                pivot.x + sin(rad) * 14.dp.toPx(),
+                pivot.y - cos(rad) * 14.dp.toPx(),
+            )
+            drawLine(Ink.mid, tail, tip, strokeWidth = 2.6.dp.toPx(), cap = StrokeCap.Round)
+            // Pivot gimbal
+            drawCircle(Color(0xFF141414), radius = 8.dp.toPx(), center = pivot)
+            drawCircle(Ink.ink.copy(alpha = 0.65f), radius = 8.dp.toPx(), center = pivot, style = Stroke(1.2.dp.toPx()))
+            drawCircle(accent, radius = 2.5.dp.toPx(), center = pivot)
+            // Headshell + stylus cartridge
+            drawCircle(Ink.ink, radius = 3.5.dp.toPx(), center = tip)
+        }
+    }
+}
+
+@Composable
+private fun DeskVuMeter(
+    playing: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    val bars = 36
+    val history = remember { FloatArray(bars) }
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(playing) {
+        if (!playing) {
+            for (i in history.indices) history[i] = history[i] * 0.35f
+            tick++
+            return@LaunchedEffect
+        }
+        while (true) {
+            val raw = Sound.audioLevel().coerceIn(0f, 1f)
+            val shaped = kotlin.math.sqrt(raw).coerceIn(0.05f, 1f)
+            for (i in 0 until bars - 1) history[i] = history[i + 1]
+            history[bars - 1] = shaped
+            tick++
+            delay(46)
+        }
+    }
+    Canvas(modifier) {
+        val t = tick
+        if (t < 0) return@Canvas
+        val step = size.width / bars
+        val barW = 2.dp.toPx().coerceAtMost((step * 0.52f).coerceAtLeast(1.5f))
+        val cy = size.height / 2f
+        for (i in 0 until bars) {
+            val amp = history[i].coerceIn(0.06f, 1f)
+            val h = (amp * size.height * 0.92f).coerceAtLeast(2.dp.toPx())
+            val x = i * step + (step - barW) / 2f
+            val recency = i / (bars - 1f)
+            val col = if (i >= bars - 6 && playing) accent.copy(alpha = 0.95f)
+            else Ink.ink.copy(alpha = (0.18f + 0.56f * recency * amp).coerceIn(0.14f, 0.80f))
+            drawRect(col, Offset(x, cy - h / 2f), Size(barW, h))
+        }
     }
 }
 

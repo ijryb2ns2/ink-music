@@ -156,51 +156,54 @@ fun ArtistPage(name: String, tubeId: String, onClose: () -> Unit) {
                         value = Images.cached(photo, 1080)
                         if (value == null && photo != null) value = Images.load(photo, 1080)
                     }
-                    if (photo != null || waiting) BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomStart) {
-                        val img = photoImg
-                        val ratio = if (img != null && img.height > 0) img.width.toFloat() / img.height.toFloat() else 1f
-                        val isWidePhoto = img != null && ratio > 1.25f && !artistDither
-                        val wideScreen = maxWidth >= 600.dp
-                        val heroWidth = if (isWidePhoto) maxWidth else minOf(maxWidth, 560.dp)
-                        val heroHeight = when {
-                            isWidePhoto -> {
-                                val targetRatio = if (wideScreen) ratio.coerceIn(1.35f, 2.40f) else ratio.coerceIn(1.25f, 1.75f)
-                                (heroWidth / targetRatio).coerceIn(240.dp, 460.dp)
-                            }
-                            img != null && !artistDither && ratio < 0.95f -> minOf(heroWidth / ratio.coerceAtLeast(0.75f), 560.dp)
-                            else -> heroWidth
-                        }
-                        Box(Modifier.width(heroWidth).height(heroHeight).align(Alignment.Center).background(Ink.plate)) {
-                            if (photo != null) {
-                                if (artistDither) {
-                                    Dithered(photo, Modifier.fillMaxSize())
-                                } else if (img != null) {
-                                    Image(
-                                        img,
-                                        null,
-                                        Modifier.fillMaxSize(),
-                                        contentScale = ContentScale.Crop,
-                                        alignment = BiasAlignment(0f, -0.55f),
-                                    )
-                                } else {
-                                    Cover(photo, 1080, artistName, Modifier.fillMaxSize())
+                    if (photo != null || waiting) Column(Modifier.fillMaxWidth()) {
+                        BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            val img = photoImg
+                            val ratio = if (img != null && img.height > 0) img.width.toFloat() / img.height.toFloat() else 1f
+                            val isWidePhoto = img != null && ratio > 1.25f && !artistDither
+                            val wideScreen = maxWidth >= 600.dp
+                            val heroWidth = if (isWidePhoto) maxWidth else minOf(maxWidth, 560.dp)
+                            val heroHeight = when {
+                                isWidePhoto -> {
+                                    val targetRatio = if (wideScreen) ratio.coerceIn(1.35f, 2.40f) else ratio.coerceIn(1.25f, 1.75f)
+                                    (heroWidth / targetRatio).coerceIn(240.dp, 460.dp)
                                 }
-                            } else {
-                                SkeletonBlock(Modifier.fillMaxSize())
+                                img != null && !artistDither && ratio < 0.95f -> minOf(heroWidth / ratio.coerceAtLeast(0.75f), 560.dp)
+                                else -> heroWidth
                             }
-                            ArtistVideo(artistName, Modifier.fillMaxSize())
-                            Box(
-                                Modifier.fillMaxSize().background(
-                                    Brush.verticalGradient(
-                                        0f to Color.Transparent,
-                                        0.58f to Color.Transparent,
-                                        1f to Ink.black.copy(alpha = 0.84f),
+                            Box(Modifier.width(heroWidth).height(heroHeight).background(Ink.plate)) {
+                                if (photo != null) {
+                                    if (artistDither) {
+                                        Dithered(photo, Modifier.fillMaxSize())
+                                    } else if (img != null) {
+                                        Image(
+                                            img,
+                                            null,
+                                            Modifier.fillMaxSize(),
+                                            contentScale = ContentScale.Crop,
+                                            alignment = BiasAlignment(0f, -0.55f),
+                                        )
+                                    } else {
+                                        Cover(photo, 1080, artistName, Modifier.fillMaxSize())
+                                    }
+                                } else {
+                                    SkeletonBlock(Modifier.fillMaxSize())
+                                }
+                                ArtistVideo(artistName, Modifier.fillMaxSize())
+                                Box(
+                                    Modifier.fillMaxSize().background(
+                                        Brush.verticalGradient(
+                                            0f to Color.Transparent,
+                                            0.80f to Color.Transparent,
+                                            1f to Ink.black.copy(alpha = 0.24f),
+                                        ),
                                     ),
-                                ),
-                            )
-                            Box(Modifier.fillMaxSize().border(1.dp, Ink.line))
+                                )
+                                Box(Modifier.fillMaxSize().border(1.dp, Ink.line))
+                            }
                         }
-                        NameOn(artistName, Modifier.fillMaxWidth().padding(bottom = 6.dp))
+                        Spacer(Modifier.height(14.dp))
+                        NameOn(artistName, Modifier.fillMaxWidth())
                     } else Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
                         BasicText(artistName.uppercase(), style = headline(52.sp), maxLines = 3, overflow = TextOverflow.Ellipsis)
                     }
@@ -395,15 +398,18 @@ private fun square(img: ImageBitmap): ImageBitmap {
     return imageOf(out, n)
 }
 
-/** An artist's name on their photo: big and still when it fits the width, else running across it as the player's does. */
+/** An artist's name below their photo/video: crisp and uncluttered so faces and editorial framing stay clear on iPhone & iPad. */
 @Composable
 private fun NameOn(name: String, modifier: Modifier) {
     val measurer = rememberTextMeasurer()
-    val style = headline(64.sp)
     BoxWithConstraints(modifier) {
+        val wideScreen = maxWidth >= 600.dp
+        val style = headline(if (wideScreen) 64.sp else 46.sp)
         val room = with(LocalDensity.current) { (maxWidth - 40.dp).toPx() }
-        val wide = remember(name, room) { measurer.measure(name.uppercase(), style, maxLines = 1, softWrap = false).size.width > room }
-        if (wide) Marquee(name, true, Modifier.fillMaxWidth(), size = 96.sp)
+        val wide = remember(name, room, wideScreen) {
+            measurer.measure(name.uppercase(), style, maxLines = 1, softWrap = false).size.width > room
+        }
+        if (wide) Marquee(name, true, Modifier.fillMaxWidth(), size = if (wideScreen) 88.sp else 64.sp)
         else BasicText(name.uppercase(), style = style, maxLines = 1, modifier = Modifier.padding(horizontal = 20.dp))
     }
 }

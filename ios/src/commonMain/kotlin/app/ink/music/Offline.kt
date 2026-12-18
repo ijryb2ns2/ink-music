@@ -164,6 +164,16 @@ object Offline {
         if (coverId.isNullOrBlank()) return null
         val f = coverFile(coverId)
         if (f.isFile() && f.length() > 0L) return runCatching { f.readBytes() }.getOrNull()
+        if (coverId.startsWith("http") && '=' in coverId) {
+            val base = coverId.substringBefore('=')
+            val altCover = _songs.value.firstNotNullOfOrNull { s ->
+                s.cover?.takeIf { it != coverId && it.substringBefore('=') == base }
+            }
+            if (altCover != null) {
+                val af = coverFile(altCover)
+                if (af.isFile() && af.length() > 0L) return runCatching { af.readBytes() }.getOrNull()
+            }
+        }
         return null
     }
 
@@ -452,6 +462,16 @@ object Offline {
         // Cache lyrics in background if lyrics are enabled
         if (Lyrics.on.value && s.kind != "episode" && s.kind != "station") {
             Here.work.launch { runCatching { Lyrics.of(s) } }
+        }
+        // On Wi-Fi, prefetch moving cover .mp4 if enabled so kept songs keep moving art offline
+        if (Moving.on.value && OfflineNetworkBridge.unmeteredWifi.value && s.kind != "episode" && s.kind != "station") {
+            Here.work.launch {
+                runCatching {
+                    val firstArtist = s.artist.substringBefore(", ").substringBefore(" & ").substringBefore(" feat. ").substringBefore(" ft. ").trim()
+                    val url = if (s.album.isNotBlank()) MotionCover.of(firstArtist, s.album) else MotionCover.ofSong(firstArtist, s.title)
+                    if (url != null) prefetchMotionCover(url)
+                }
+            }
         }
         refresh()
     }

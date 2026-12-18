@@ -195,7 +195,8 @@ fun Record(a: Album, onClose: () -> Unit) {
     val canSaveAlbum = a.youtube && a.id.startsWith("MPREb") && who != null
     val savedAlbum = remember(tubeLib, a.id) { Tube.isAlbumSaved(a.id) }
     var savingAlbum by remember { mutableStateOf(false) }
-    val art = rememberCover(a.cover, 400)
+    val coverId = remember(a.cover, whole) { a.cover ?: whole.firstNotNullOfOrNull { it.cover } }
+    val art = rememberCover(coverId, 400)
     val accent = art?.accent
     val listState = rememberLazyListState()
     val scrollFraction by remember {
@@ -238,9 +239,7 @@ fun Record(a: Album, onClose: () -> Unit) {
                     val side = minOf(maxWidth, 560.dp)
                     val rim = lerp(Ink.line, accent ?: Ink.ink, 0.25f)
                     val coverMod = Modifier.graphicsLayer {
-                        val f = scrollFraction
-                        translationY = f * 18f
-                        alpha = 1f - f * 0.25f
+                        translationY = scrollFraction * 18f
                     }
                     val meta = @Composable {
                         Column {
@@ -328,7 +327,7 @@ fun Record(a: Album, onClose: () -> Unit) {
                     Column(Modifier.fillMaxWidth()) {
                         if (wide) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                             Box(Modifier.size(260.dp).then(coverMod)) {
-                                Cover(a.cover, 1200, a.title, Modifier.fillMaxSize())
+                                Cover(coverId, 1200, a.title, Modifier.fillMaxSize())
                                 MovingCover(a.artist, a.title, a.title, true, Modifier.fillMaxSize())
                                 Box(Modifier.fillMaxSize().border(1.dp, rim))
                             }
@@ -337,7 +336,7 @@ fun Record(a: Album, onClose: () -> Unit) {
                         } else {
                             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                                 Box(Modifier.size(side).then(coverMod)) {
-                                    Cover(a.cover, 1200, a.title, Modifier.fillMaxSize())
+                                    Cover(coverId, 1200, a.title, Modifier.fillMaxSize())
                                     MovingCover(a.artist, a.title, a.title, true, Modifier.fillMaxSize())
                                     Box(Modifier.fillMaxSize().border(1.dp, rim))
                                 }

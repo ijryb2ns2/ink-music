@@ -35,6 +35,8 @@ expect fun copyText(text: String)
 expect suspend fun downloadToFile(url: String, baseDestPath: String, maxBytes: Long = 256L * 1024L * 1024L): String?
 /** Save a rendered poster ImageBitmap as lossless PNG into the system Photo Library. */
 expect suspend fun savePosterToPhotos(img: ImageBitmap): Result<Unit>
+/** Prefetch a motion cover video into the local cache if supported on this platform. */
+expect fun prefetchMotionCover(url: String)
 
 interface PhotoSaveDriver {
     fun saveImageAtPath(path: String, done: (String?) -> Unit)

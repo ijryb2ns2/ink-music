@@ -259,12 +259,18 @@ actual fun VideoLoop(
     val readyCallback by rememberUpdatedState(onReadyChange)
     val isPlaying by rememberUpdatedState(playing)
     val mixing by Automix.mixing.collectAsState()
-    // Off-main check for local .mp4 cache; start fast with HLS if uncached (outside AutoMix), and promote cleanly
-    // to local .mp4 once downloaded so long sessions never hit HLS segment lease expiry.
-    val resolvedSource by produceState<String?>(null, url, mixing != null) {
+    val online by OfflineNetworkBridge.online.collectAsState()
+    // Off-main check for local .mp4 cache; start fast with HLS if uncached (outside AutoMix) when online, and promote
+    // cleanly to local .mp4 once downloaded. Never mount UIKitView with an uncached network URL while offline so the
+    // UIKit punch-hole never obscures the offline static album cover.
+    val resolvedSource by produceState<String?>(null, url, mixing != null, online) {
         val local = Here.off { MotionFileCache.cachedPath(url) }
         if (local != null) {
             value = local
+            return@produceState
+        }
+        if (!online) {
+            value = null
             return@produceState
         }
         if (mixing != null) {
@@ -276,10 +282,15 @@ actual fun VideoLoop(
         val downloaded = withContext(Dispatchers.IO) { MotionFileCache.videoPath(url) }
         if (downloaded != null) value = downloaded
     }
-    val playSource = resolvedSource ?: return
+    val playSource = resolvedSource ?: run {
+        LaunchedEffect(url, online) { readyCallback(false) }
+        return
+    }
     val isLocalFile = !playSource.startsWith("http")
     key(url, isLocalFile) {
         var wakeGen by remember(url, isLocalFile) { mutableIntStateOf(0) }
+        var loadFailed by remember(url, isLocalFile) { mutableStateOf(false) }
+        if (loadFailed) return@key
         val holder = remember(url, isLocalFile) {
             val u = if (isLocalFile) NSURL.fileURLWithPath(playSource) else NSURL.URLWithString(playSource)
             u ?: return@remember null
@@ -345,6 +356,12 @@ actual fun VideoLoop(
                 holder.view.surfaceReady = false
                 holder.view.applyVisibility()
                 readyCallback(false)
+                // If an uncached network stream couldn't render within timeout (e.g. captive portal / flaky 4G),
+                // unmount UIKitView so its punch-hole never turns the album art underneath black.
+                if (!isLocalFile && !OfflineNetworkBridge.online.value) {
+                    loadFailed = true
+                    return@LaunchedEffect
+                }
             }
 
             // Watchdog: keep looping reliably if iOS pauses/stalls HLS or misses an end-of-item notification

@@ -477,6 +477,25 @@ object PlayPrefs {
         Store.set("poster.sat", s.toString())
         Store.set("poster.light", l.toString())
     }
+
+    val DESK_FACES = listOf("deck", "grid", "lyric")
+    val DESK_BACKDROPS = listOf("fluted", "blur", "dither", "oled")
+
+    private val _deskFace = MutableStateFlow(Store.get("desk.face")?.takeIf { it in DESK_FACES } ?: "deck")
+    val deskFace: StateFlow<String> = _deskFace
+    fun setDeskFace(face: String) {
+        val clean = face.takeIf { it in DESK_FACES } ?: "deck"
+        _deskFace.value = clean
+        Store.set("desk.face", clean)
+    }
+
+    private val _deskBackdrop = MutableStateFlow(Store.get("desk.backdrop")?.takeIf { it in DESK_BACKDROPS } ?: "fluted")
+    val deskBackdrop: StateFlow<String> = _deskBackdrop
+    fun setDeskBackdrop(backdrop: String) {
+        val clean = backdrop.takeIf { it in DESK_BACKDROPS } ?: "fluted"
+        _deskBackdrop.value = clean
+        Store.set("desk.backdrop", clean)
+    }
 }
 
 /**

@@ -374,3 +374,7 @@ actual suspend fun savePosterToPhotos(img: ImageBitmap): Result<Unit> {
     }
 }
 
+actual fun prefetchMotionCover(url: String) {
+    MotionFileCache.prefetch(url)
+}
+

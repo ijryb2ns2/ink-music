@@ -256,7 +256,7 @@ fun Places() {
         AnimatedVisibility(Pages.queue && !Pages.player,
             enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { (it * .06f).toInt() } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
             exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { (it * .04f).toInt() } + fadeOut(tween(Motion.EXIT, easing = Motion.expo))) {
-            QueuePage(onClose = { Pages.queue = false }, startComposing = Sound.songs.value.isEmpty())
+            QueuePage(startComposing = Sound.songs.value.isEmpty()) { Pages.queue = false }
         }
         AnimatedVisibility(Pages.player && now != null,
             enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { it } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),

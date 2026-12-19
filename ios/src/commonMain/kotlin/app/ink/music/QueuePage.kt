@@ -88,7 +88,7 @@ private enum class ComposerTab(val label: String) {
  * current or selected lineup as a reusable set (`HereLists`).
  */
 @Composable
-fun QueuePage(onClose: () -> Unit, startComposing: Boolean = false) {
+fun QueuePage(startComposing: Boolean = false, onClose: () -> Unit) {
     val queue by Sound.songs.collectAsState()
     val now by Sound.now.collectAsState()
     val radio by Sound.radio.collectAsState()

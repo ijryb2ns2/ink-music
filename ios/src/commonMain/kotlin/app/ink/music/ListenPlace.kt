@@ -293,32 +293,31 @@ fun ListenPlace(top: Dp, foot: Dp) {
                 }
             }
         }
-        if (quickSeeds.size > 1 || cratePool.isNotEmpty() || tube?.liked?.isNotEmpty() == true || keptSongs.isNotEmpty() || receiptEnabled || broadsideEnabled) {
-            item(key = "quick-crate") {
-                Box(Modifier.cascade(2, opened)) {
-                    QuickCrateBar(
-                        canShuffle = quickSeeds.size > 1,
-                        canPick = cratePool.isNotEmpty(),
-                        likedCount = tube?.liked?.size ?: 0,
-                        keptCount = keptSongs.size,
-                        showReceipt = receiptEnabled,
-                        showBroadside = broadsideEnabled,
-                        onShuffle = { Sound.play(quickSeeds.shuffled(), 0) },
-                        onPick = {
-                            val pick = cratePool.shuffled()
-                            if (pick.isNotEmpty()) Sound.play(pick, 0)
-                        },
-                        onLiked = {
-                            val liked = tube?.liked.orEmpty()
-                            if (liked.isNotEmpty()) Sound.play(liked.shuffled(), 0) else Pages.open(Page.Loved)
-                        },
-                        onKept = {
-                            if (keptSongs.isNotEmpty()) Sound.play(keptSongs.shuffled(), 0) else Pages.open(Page.Kept)
-                        },
-                        onReceipt = { showReceipt = true },
-                        onBroadside = { showBroadside = true },
-                    )
-                }
+        item(key = "quick-crate") {
+            Box(Modifier.cascade(2, opened)) {
+                QuickCrateBar(
+                    canShuffle = quickSeeds.size > 1,
+                    canPick = cratePool.isNotEmpty(),
+                    likedCount = tube?.liked?.size ?: 0,
+                    keptCount = keptSongs.size,
+                    showReceipt = receiptEnabled,
+                    showBroadside = broadsideEnabled,
+                    onShuffle = { Sound.play(quickSeeds.shuffled(), 0) },
+                    onPick = {
+                        val pick = cratePool.shuffled()
+                        if (pick.isNotEmpty()) Sound.play(pick, 0)
+                    },
+                    onLiked = {
+                        val liked = tube?.liked.orEmpty()
+                        if (liked.isNotEmpty()) Sound.play(liked.shuffled(), 0) else Pages.open(Page.Loved)
+                    },
+                    onKept = {
+                        if (keptSongs.isNotEmpty()) Sound.play(keptSongs.shuffled(), 0) else Pages.open(Page.Kept)
+                    },
+                    onUpNext = { Pages.queue = true },
+                    onReceipt = { showReceipt = true },
+                    onBroadside = { showBroadside = true },
+                )
             }
         }
         heard?.takeIf { it.monthPlays > 0 || it.topArtist != null }?.let { h ->
@@ -572,6 +571,7 @@ private fun QuickCrateBar(
     onPick: () -> Unit,
     onLiked: () -> Unit,
     onKept: () -> Unit,
+    onUpNext: () -> Unit,
     onReceipt: () -> Unit,
     onBroadside: () -> Unit,
 ) {
@@ -585,6 +585,7 @@ private fun QuickCrateBar(
             horizontalArrangement = Arrangement.spacedBy(18.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            CrateChip(PX_NOTE, "up next", onUpNext)
             if (canShuffle) {
                 CrateChip(SHUFFLE, "shuffle all", onShuffle)
             }
@@ -876,7 +877,7 @@ private val PX_SMILE = listOf(
     ".#...#.",
     "..###..",
 )
-private val PX_NOTE = listOf(
+internal val PX_NOTE = listOf(
     "...##..",
     "...###.",
     "...#.#.",

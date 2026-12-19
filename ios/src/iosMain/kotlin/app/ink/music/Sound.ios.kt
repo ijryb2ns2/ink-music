@@ -204,6 +204,26 @@ actual object Sound {
         tell()
     }
 
+    actual fun addAll(songs: List<Song>, next: Boolean) {
+        val clean = songs.filter { !Blocked.isBlocked(it) }
+        if (clean.isEmpty()) return
+        if (queue.isEmpty()) { play(clean, 0); return }
+        clean.forEach { unmarkAutoQueued(it.id) }
+        queue = if (next) {
+            queue.take(index + 1) + clean + queue.drop(index + 1)
+        } else {
+            queue + clean
+        }
+        ordered = ordered?.let {
+            if (next) it.take(index + 1) + clean + it.drop(index + 1) else it + clean
+        }
+        val nextSong = queue.getOrNull(nextIndex())
+        if (fadeJob == null && preloadedId != null && preloadedId != nextSong?.id) clearPreloaded()
+        invalidatePlan()
+        ahead()
+        tell()
+    }
+
     actual fun move(from: Int, to: Int) {
         if (from !in queue.indices || to !in queue.indices || from == to) return
         val q = queue.toMutableList(); val s = q.removeAt(from); q.add(to, s)
@@ -214,6 +234,50 @@ actual object Sound {
             from > index && to <= index -> index + 1
             else -> index
         }
+        val nextSong = queue.getOrNull(nextIndex())
+        if (fadeJob == null && preloadedId != null && preloadedId != nextSong?.id) clearPreloaded()
+        invalidatePlan()
+        ahead()
+        tell()
+    }
+
+    actual fun moveToNext(i: Int) {
+        if (i !in queue.indices || index !in queue.indices || i == index) return
+        val to = if (i < index) index else (index + 1).coerceAtMost(queue.lastIndex)
+        if (i != to) move(i, to)
+    }
+
+    actual fun moveAllToNext(indices: Set<Int>) {
+        if (queue.isEmpty() || index !in queue.indices) return
+        val cur = queue[index]
+        val picked = indices.filter { it in queue.indices && it != index }.sorted().map { queue[it] }
+        if (picked.isEmpty()) return
+        val before = queue.indices.filter { it < index && it !in indices }.map { queue[it] }
+        val after = queue.indices.filter { it > index && it !in indices }.map { queue[it] }
+        queue = before + listOf(cur) + picked + after
+        index = before.size
+        ordered = null
+        shuffled = false
+        val nextSong = queue.getOrNull(nextIndex())
+        if (fadeJob == null && preloadedId != null && preloadedId != nextSong?.id) clearPreloaded()
+        invalidatePlan()
+        ahead()
+        tell()
+    }
+
+    actual fun clearUpcoming() {
+        if (index !in queue.indices || index >= queue.lastIndex) return
+        removeAll(((index + 1) until queue.size).toSet())
+    }
+
+    actual fun reorderUpcomingByMix() {
+        val cur = queue.getOrNull(index) ?: return
+        val upcoming = queue.drop(index + 1)
+        if (upcoming.size < 2) return
+        val reordered = Automix.orderUpcoming(cur, upcoming)
+        queue = queue.take(index + 1) + reordered
+        ordered = null
+        shuffled = false
         val nextSong = queue.getOrNull(nextIndex())
         if (fadeJob == null && preloadedId != null && preloadedId != nextSong?.id) clearPreloaded()
         invalidatePlan()

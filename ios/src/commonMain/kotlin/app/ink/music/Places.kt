@@ -253,10 +253,10 @@ fun Places() {
             exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { it / 3 } + fadeOut(tween(Motion.EXIT, easing = Motion.expo))) {
             last?.let { n -> CompositionLocalProvider(LocalFrost provides (Pages.frost ?: frost)) { MiniPlayer(n) { Pages.nowOpen = false; Pages.player = true } } }
         }
-        AnimatedVisibility(Pages.queue && !Pages.player && now != null,
+        AnimatedVisibility(Pages.queue && !Pages.player,
             enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { (it * .06f).toInt() } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
             exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { (it * .04f).toInt() } + fadeOut(tween(Motion.EXIT, easing = Motion.expo))) {
-            QueuePage { Pages.queue = false }
+            QueuePage(onClose = { Pages.queue = false }, startComposing = Sound.songs.value.isEmpty())
         }
         AnimatedVisibility(Pages.player && now != null,
             enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { it } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),

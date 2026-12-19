@@ -317,6 +317,80 @@ object Automix {
         return ordered
     }
 
+    /**
+     * Reorders an already-chosen list of [upcoming] songs greedily starting from [seed] for smoothest BPM &
+     * Camelot harmonic transitions, preserving all items (including any duplicate tracks).
+     */
+    fun orderUpcoming(seed: Song, upcoming: List<Song>): List<Song> {
+        if (upcoming.size < 2) return upcoming
+        val sigs = _signatures.value
+        val remaining = upcoming.toMutableList()
+        fun sigFor(s: Song): TrackSig? {
+            val e = endsOf(s.id)
+            if (e != null) {
+                val bpm = (e.tail ?: e.head)?.takeIf { it.sure >= LOOSE }?.bpm?.roundToLong()?.toInt() ?: 0
+                val kf = (e.tailKey ?: e.headKey)?.takeIf { it.sure >= Key.SURE }
+                if (bpm > 0 || kf != null) {
+                    return TrackSig(bpm, kf?.camelot, kf?.pc ?: -1, kf?.minor ?: false, e.tailDb)
+                }
+            }
+            return sigs[s.id]
+        }
+        fun pairScore(a: Song, sa: TrackSig?, b: Song, sb: TrackSig?): Double {
+            var sc = 0.0
+            if (sa != null && sb != null) {
+                if (sa.bpm > 0 && sb.bpm > 0) {
+                    val ratio = listOf(1.0, 2.0, 0.5).map { sa.bpm * it }.minByOrNull { abs(it / sb.bpm - 1.0) }!! / sb.bpm
+                    val gap = abs(ratio - 1.0)
+                    sc += when {
+                        gap <= 0.04 -> 2.2
+                        gap <= 0.08 -> 1.6
+                        gap <= 0.14 -> 0.8
+                        gap <= 0.20 -> 0.1
+                        else -> -1.4
+                    }
+                }
+                if (sa.pc >= 0 && sb.pc >= 0) {
+                    val ka = Key.Found(sa.pc, sa.minor, 1.0f)
+                    val kb = Key.Found(sb.pc, sb.minor, 1.0f)
+                    val dist = Key.distance(ka, kb)
+                    val shift = Key.semitoneShift(ka, kb)
+                    sc += when {
+                        dist == 0 -> 1.5
+                        dist == 1 -> 1.1
+                        shift != 0 -> 0.5
+                        else -> -0.8
+                    }
+                }
+                sc -= (abs(sa.db - sb.db) / 9.0).coerceIn(0.0, 0.6)
+            } else if (sb != null) {
+                sc += 0.35
+            }
+            if (a.artist.isNotBlank() && a.artist.equals(b.artist, ignoreCase = true)) sc -= 0.25
+            return sc
+        }
+        val ordered = ArrayList<Song>(remaining.size)
+        var cur = seed
+        var curSig = sigFor(seed)
+        while (remaining.isNotEmpty()) {
+            var bestIdx = 0
+            var bestScore = Double.NEGATIVE_INFINITY
+            for (i in remaining.indices) {
+                val cand = remaining[i]
+                val sc = pairScore(cur, curSig, cand, sigFor(cand))
+                if (sc > bestScore) {
+                    bestScore = sc
+                    bestIdx = i
+                }
+            }
+            val next = remaining.removeAt(bestIdx)
+            ordered += next
+            cur = next
+            curSig = sigFor(next)
+        }
+        return ordered
+    }
+
     private val _stage = MutableStateFlow(Stage.OFF)
     val stage: StateFlow<Stage> = _stage
 

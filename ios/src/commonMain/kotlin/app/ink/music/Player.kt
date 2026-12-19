@@ -65,9 +65,9 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.verticalScroll
@@ -108,6 +108,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -429,6 +430,7 @@ fun Player(n: Now, onClose: () -> Unit) {
         val lyricMode by PlayPrefs.lyricMode.collectAsState()
         var standbyUp by remember { mutableStateOf(false) }
         var broadsideUp by remember { mutableStateOf(false) }
+        var composerUp by remember { mutableStateOf(false) }
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val wide = maxWidth >= 680.dp && maxWidth > maxHeight
             val maxW = maxWidth
@@ -464,6 +466,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                     lyricMode = lyricMode,
                     onStandby = { standbyUp = true },
                     onBroadside = { broadsideUp = true },
+                    onComposeQueue = { composerUp = true },
                     onClose = onClose,
                 )
             } else {
@@ -768,6 +771,13 @@ fun Player(n: Now, onClose: () -> Unit) {
         ) {
             BroadsideSheet(initialSong = n.song) { broadsideUp = false }
         }
+        AnimatedVisibility(
+            composerUp,
+            enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { (it * .08f).toInt() } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+            exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { (it * .05f).toInt() } + fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
+        ) {
+            UpNextComposerSheet { composerUp = false }
+        }
     }
 }
 
@@ -807,6 +817,7 @@ private fun WidePlayer(
     lyricMode: String,
     onStandby: () -> Unit,
     onBroadside: () -> Unit,
+    onComposeQueue: () -> Unit,
     onClose: () -> Unit,
 ) {
     val artistSp = when (nameSize) { "small" -> 104.sp; "large" -> 164.sp; else -> 140.sp }
@@ -1023,7 +1034,7 @@ private fun WidePlayer(
                     // inline panel content
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         when (panel) {
-                            "up next" -> WideQueuePanel(queue = queue, activeIndex = n.index, radio = radio)
+                            "up next" -> WideQueuePanel(queue = queue, activeIndex = n.index, radio = radio, onCompose = onComposeQueue)
                             "lyrics" -> {
                                 if (!sing) {
                                     Word("turn lyrics on", pixel(13.sp), touch = 6.dp) { Lyrics.toggle() }
@@ -1075,14 +1086,24 @@ internal fun PixelCheck(checked: Boolean, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun WideQueuePanel(queue: List<Song>, activeIndex: Int, radio: Boolean) {
+private fun WideQueuePanel(queue: List<Song>, activeIndex: Int, radio: Boolean, onCompose: () -> Unit) {
     val list = rememberLazyListState()
     val avoidCoverAi by SoundPrefs.avoidCoversAndAi.collectAsState()
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(emptySet<Int>()) }
+    var savingSet by remember { mutableStateOf(false) }
+    var setName by remember { mutableStateOf("") }
+    var flash by remember { mutableStateOf<String?>(null) }
+    val upcomingCount = if (activeIndex in queue.indices) (queue.size - activeIndex - 1).coerceAtLeast(0) else queue.size
     LaunchedEffect(queue.size) {
         if (selected.isNotEmpty()) selected = selected.filterTo(HashSet()) { it in queue.indices }
         if (queue.isEmpty()) selecting = false
+    }
+    LaunchedEffect(flash) {
+        if (flash != null) {
+            delay(2000)
+            flash = null
+        }
     }
     LaunchedEffect(activeIndex, queue.size, selecting) {
         if (!selecting && activeIndex in queue.indices) list.animateScrollToItem(activeIndex)
@@ -1099,6 +1120,7 @@ private fun WideQueuePanel(queue: List<Song>, activeIndex: Int, radio: Boolean) 
                 touch = 4.dp,
             ) { Sound.radio(!radio) }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Word("+ ADD", pixel(11.sp, Ink.ink), touch = 4.dp, onClick = onCompose)
                 Word(
                     if (avoidCoverAi) "NO COVERS/AI: ON" else "NO COVERS/AI: OFF",
                     pixel(11.sp, if (avoidCoverAi) Ink.ink else OFF),
@@ -1116,6 +1138,80 @@ private fun WideQueuePanel(queue: List<Song>, activeIndex: Int, radio: Boolean) 
                 }
             }
         }
+        if (!selecting && queue.isNotEmpty()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (upcomingCount >= 2) {
+                    Word("MIX ORDER", pixel(11.sp, Ink.mid), touch = 4.dp) {
+                        Sound.reorderUpcomingByMix()
+                        flash = "ORDERED BY BPM & KEY"
+                    }
+                    Word("SHUFFLE NEXT", pixel(11.sp, Ink.mid), touch = 4.dp) {
+                        Sound.shuffle()
+                        flash = "SHUFFLED UPCOMING"
+                    }
+                }
+                if (upcomingCount >= 1) {
+                    Word("CLEAR NEXT", pixel(11.sp, Ink.dim), touch = 4.dp) {
+                        Sound.clearUpcoming()
+                        flash = "CLEARED UPCOMING"
+                    }
+                }
+                Word(
+                    if (savingSet) "CANCEL SAVE" else "SAVE SET",
+                    pixel(11.sp, if (savingSet) Ink.ink else Ink.mid),
+                    touch = 4.dp,
+                ) {
+                    if (savingSet) savingSet = false
+                    else {
+                        val base = queue.getOrNull(activeIndex)?.artist?.trim()?.takeIf { it.isNotEmpty() }
+                        setName = if (base != null) "$base mix" else "my up next"
+                        savingSet = true
+                    }
+                }
+                if (flash != null) {
+                    BasicText(flash!!, style = pixel(11.sp, Ink.ink))
+                }
+            }
+        }
+        if (savingSet) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .border(1.dp, Ink.line)
+                    .background(Ink.plate.copy(alpha = 0.4f))
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicTextField(
+                    value = setName,
+                    onValueChange = { setName = it },
+                    singleLine = true,
+                    textStyle = pixel(12.sp, Ink.ink),
+                    cursorBrush = SolidColor(Ink.ink),
+                    modifier = Modifier.weight(1f),
+                    decorationBox = { inner ->
+                        Box {
+                            if (setName.isEmpty()) BasicText("name this set...", style = pixel(12.sp, Ink.dim))
+                            inner()
+                        }
+                    },
+                )
+                Spacer(Modifier.width(10.dp))
+                Word("SAVE (${queue.size})", pixel(11.sp, Ink.ink), touch = 4.dp) {
+                    val saved = HereLists.make(setName, queue)
+                    savingSet = false
+                    flash = "SAVED ${saved.name.uppercase()}"
+                }
+            }
+        }
         if (selecting) {
             Row(
                 Modifier.fillMaxWidth().padding(bottom = 8.dp),
@@ -1129,6 +1225,13 @@ private fun WideQueuePanel(queue: List<Song>, activeIndex: Int, radio: Boolean) 
                 if (selected.isNotEmpty()) {
                     Word("clear", pixel(11.sp, Ink.mid), Modifier.padding(end = 14.dp), touch = 4.dp) {
                         selected = emptySet()
+                    }
+                    if (activeIndex in queue.indices && selected.any { it != activeIndex }) {
+                        Word("next", pixel(11.sp, Ink.ink), Modifier.padding(end = 14.dp), touch = 4.dp) {
+                            Sound.moveAllToNext(selected)
+                            selected = emptySet()
+                            selecting = false
+                        }
                     }
                     Word("remove ${selected.size}", pixel(11.sp, RED), touch = 4.dp) {
                         val drop = selected

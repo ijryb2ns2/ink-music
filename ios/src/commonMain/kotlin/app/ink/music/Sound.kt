@@ -52,8 +52,18 @@ expect object Sound {
     fun playNext(s: Song)
     /** A song put at the queue's end. */
     fun add(s: Song)
+    /** Multiple songs inserted right after the playing song (`next = true`) or appended to the queue's end. */
+    fun addAll(songs: List<Song>, next: Boolean = false)
     /** The queue's song at `from` moved to `to`, the one playing kept playing. */
     fun move(from: Int, to: Int)
+    /** Moves song at `i` directly after the currently playing track. */
+    fun moveToNext(i: Int)
+    /** Moves the selected queue positions directly after the currently playing track, preserving their order. */
+    fun moveAllToNext(indices: Set<Int>)
+    /** Removes all songs queued after the currently playing track. */
+    fun clearUpcoming()
+    /** Reorders upcoming songs for smoothest BPM & Camelot key flow from the current track. */
+    fun reorderUpcomingByMix()
     /** The queue's song at `i` taken out (the one playing: on to the next). */
     fun remove(i: Int)
     /** Multiple queued songs at `indices` taken out together, keeping playback and AutoMix consistent. */

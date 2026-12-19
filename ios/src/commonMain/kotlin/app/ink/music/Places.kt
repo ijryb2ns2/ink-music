@@ -14,6 +14,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +49,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -263,6 +266,7 @@ fun Places() {
             exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { it } + fadeOut(tween(Motion.EXIT, easing = Motion.expo))) {
             last?.let { n -> Player(now ?: n) { Pages.player = false } }
         }
+        SongMenuOverlay()
     }
 }
 
@@ -297,8 +301,24 @@ fun Label(text: String, modifier: Modifier = Modifier) {
 
 /** A name and whose under it, as in a list. */
 @Composable
-fun Named(title: String, by: String, lit: Boolean = false, onClick: () -> Unit) {
-    Column(Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onClick)).padding(vertical = 8.dp)) {
+fun Named(title: String, by: String, lit: Boolean = false, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    val tap = felt(then = onClick)
+    val mod = if (onLongClick != null) {
+        Modifier.fillMaxWidth().combinedClickable(
+            remember { MutableInteractionSource() },
+            indication = null,
+            hapticFeedbackEnabled = false,
+            onLongClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onLongClick()
+            },
+            onClick = tap,
+        )
+    } else {
+        Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null, onClick = tap)
+    }
+    Column(mod.padding(vertical = 8.dp)) {
         BasicText(title.uppercase(), style = headline(18.sp, if (lit) Ink.ink else Ink.ink.copy(alpha = .92f)), maxLines = 2, overflow = TextOverflow.Ellipsis)
         if (by.isNotEmpty()) BasicText(by.lowercase(), style = pixel(12.sp, Ink.mid), maxLines = 2, overflow = TextOverflow.Ellipsis)
     }

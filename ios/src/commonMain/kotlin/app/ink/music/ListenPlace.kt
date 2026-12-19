@@ -5,6 +5,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -40,6 +41,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -288,6 +291,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
                                 Sound.play(quickSeeds.shuffled(), 0)
                             }
                         },
+                        onLongPress = { SongMenu.open(heroSong) },
                         secondaryLabel = if (now?.song?.id == heroSong.id) "next track" else if (heroList.size > 1 || quickSeeds.size > 1) "shuffle" else null,
                     )
                 }
@@ -336,7 +340,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
                     Word("history", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Pages.open(Page.Year("history")) }
                 }
                 ShelfIndexed(r, key = { _, s -> s.id }) { i, s ->
-                    Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id) {
+                    Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id, onLongClick = { SongMenu.open(s) }) {
                         val pos = r.indexOfFirst { it.id == s.id }.takeIf { it >= 0 } ?: i
                         Sound.play(r, pos)
                     }
@@ -350,17 +354,20 @@ fun ListenPlace(top: Dp, foot: Dp) {
             shelves += "repeat" to {
                 ShelfLabel("on repeat", PX_TAPE)
                 if (r.size >= 4) {
-                    CompactRepeatGrid(r.take(6), activeId = now?.song?.id) { i -> Sound.play(r, i) }
+                    CompactRepeatGrid(r.take(6), activeId = now?.song?.id, onLongPress = { s -> SongMenu.open(s) }) { i -> Sound.play(r, i) }
                 } else {
                     ShelfIndexed(r, key = { _, s -> s.id }) { i, s ->
-                        Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id) { Sound.play(r, i) }
+                        Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id, onLongClick = { SongMenu.open(s) }) { Sound.play(r, i) }
                     }
                 }
             }
         }
         if (episodes.isNotEmpty()) shelves += "episodes" to {
             ShelfLabel("new episodes", PX_POD)
-            Shelf(episodes, key = { (_, e) -> e.id }) { (show, e) -> Tile(show.art, e.title, show.title) { Sound.play(listOf(episodeSong(show, e)), 0) } }
+            Shelf(episodes, key = { (_, e) -> e.id }) { (show, e) ->
+                val ep = episodeSong(show, e)
+                Tile(show.art, e.title, show.title, onLongClick = { SongMenu.open(ep) }) { Sound.play(listOf(ep), 0) }
+            }
         }
         if (stations.isNotEmpty()) shelves += "radio" to {
             Row(verticalAlignment = Alignment.Bottom) {
@@ -377,7 +384,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
             shelves += "forgotten" to {
                 ShelfLabel("forgotten favorites", PX_SPARK)
                 ShelfIndexed(f, key = { _, s -> s.id }) { i, s ->
-                    Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id) { Sound.play(f, i) }
+                    Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id, onLongClick = { SongMenu.open(s) }) { Sound.play(f, i) }
                 }
             }
         }
@@ -389,7 +396,7 @@ fun ListenPlace(top: Dp, foot: Dp) {
                     Word("shuffle all ${l.size}", pixel(12.sp, Ink.mid), Modifier.padding(end = 16.dp), touch = 8.dp) { Sound.play(l.shuffled(), 0) }
                 }
                 ShelfIndexed(l.take(30), key = { _, s -> s.id }) { i, s ->
-                    Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id) { Sound.play(l, i) }
+                    Tile(s.cover, s.title, s.artist, playing = now?.song?.id == s.id, onLongClick = { SongMenu.open(s) }) { Sound.play(l, i) }
                 }
             }
         }
@@ -475,8 +482,10 @@ private fun HeroSpotlight(
     moving: Boolean,
     onPrimary: () -> Unit,
     onSecondary: () -> Unit,
+    onLongPress: () -> Unit,
     secondaryLabel: String?,
 ) {
+    val haptic = LocalHapticFeedback.current
     val art = rememberCover(song.cover, 200)
     val accentWash by animateColorAsState(
         art?.accent?.copy(alpha = 0.11f) ?: Color.Transparent,
@@ -484,11 +493,21 @@ private fun HeroSpotlight(
         label = "heroWash",
     )
     val bracketColor = if (isPlayingNow && moving) Ink.ink else Ink.dim
+    val primaryTap = felt(then = onPrimary)
     Column(
         Modifier
             .fillMaxWidth()
             .background(Brush.horizontalGradient(listOf(accentWash, Color.Transparent)))
-            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onPrimary))
+            .combinedClickable(
+                remember { MutableInteractionSource() },
+                indication = null,
+                hapticFeedbackEnabled = false,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongPress()
+                },
+                onClick = primaryTap,
+            )
             .padding(horizontal = 20.dp, vertical = 14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -684,14 +703,25 @@ private fun MonthSnapshotBar(
 }
 
 @Composable
-private fun CompactRepeatGrid(songs: List<Song>, activeId: String?, onPick: (Int) -> Unit) {
+private fun CompactRepeatGrid(songs: List<Song>, activeId: String?, onLongPress: (Song) -> Unit, onPick: (Int) -> Unit) {
+    val haptic = LocalHapticFeedback.current
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 12.dp)) {
         songs.forEachIndexed { idx, s ->
             val isNow = activeId == s.id
+            val tap = felt { onPick(idx) }
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onPick(idx) })
+                    .combinedClickable(
+                        remember { MutableInteractionSource() },
+                        indication = null,
+                        hapticFeedbackEnabled = false,
+                        onLongClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onLongPress(s)
+                        },
+                        onClick = tap,
+                    )
                     .padding(vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -760,8 +790,33 @@ fun <T> ShelfIndexed(items: List<T>, key: ((Int, T) -> Any)? = null, tile: @Comp
 
 /** A tile: a cover, a name big, a word small; numbered on a chart; a mix's or playlist's picture in the dither. */
 @Composable
-fun Tile(cover: String?, name: String, said: String, number: Int? = null, dither: Boolean = false, playing: Boolean = false, onClick: () -> Unit) {
-    Column(Modifier.width(140.dp).clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onClick))) {
+fun Tile(
+    cover: String?,
+    name: String,
+    said: String,
+    number: Int? = null,
+    dither: Boolean = false,
+    playing: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
+    onClick: () -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    val tap = felt(then = onClick)
+    val clickMod = if (onLongClick != null) {
+        Modifier.width(140.dp).combinedClickable(
+            remember { MutableInteractionSource() },
+            indication = null,
+            hapticFeedbackEnabled = false,
+            onLongClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onLongClick()
+            },
+            onClick = tap,
+        )
+    } else {
+        Modifier.width(140.dp).clickable(remember { MutableInteractionSource() }, indication = null, onClick = tap)
+    }
+    Column(clickMod) {
         if (dither && cover != null) Dithered(cover, Modifier.fillMaxWidth().aspectRatio(1f), px = 400)
         else Cover(cover, 400, name, Modifier.fillMaxWidth().aspectRatio(1f))
         Spacer(Modifier.height(8.dp))
@@ -822,7 +877,7 @@ private fun ContinueHere(o: Together.Offer) {
     }
 }
 
-private val PX_CURSOR = listOf("#...", "##..", "###.", "####", "###.", "##..", "#...")
+internal val PX_CURSOR = listOf("#...", "##..", "###.", "####", "###.", "##..", "#...")
 private val PX_VIBE = listOf(
     "..#####..",
     ".#.....#.",
@@ -886,7 +941,7 @@ internal val PX_NOTE = listOf(
     "####...",
     ".##....",
 )
-private val PX_HEART = listOf(
+internal val PX_HEART = listOf(
     ".##.##.",
     "#######",
     "#######",
@@ -894,7 +949,7 @@ private val PX_HEART = listOf(
     "..###..",
     "...#...",
 )
-private val PX_TAPE = listOf(
+internal val PX_TAPE = listOf(
     ".#######.",
     "#.......#",
     "#.##.##.#",
@@ -912,7 +967,7 @@ private val PX_DICE = listOf(
     "#.....#",
     ".#####.",
 )
-private val PX_SPARK = listOf(
+internal val PX_SPARK = listOf(
     "...#...",
     "...#...",
     ".#.#.#.",
@@ -921,7 +976,7 @@ private val PX_SPARK = listOf(
     "...#...",
     "...#...",
 )
-private val PX_DISC = listOf(
+internal val PX_DISC = listOf(
     "..###..",
     ".#####.",
     "##...##",

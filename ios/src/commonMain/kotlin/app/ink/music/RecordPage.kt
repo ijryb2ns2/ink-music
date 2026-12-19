@@ -438,7 +438,6 @@ private val SWIPE = 72.dp
 fun SongRow(s: Song, number: String? = null, yours: Boolean = true, onClick: () -> Unit) {
     val now by Sound.now.collectAsState()
     val on = now?.song?.id == s.id
-    var open by remember { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
     val tap = felt(then = onClick)
     val scope = rememberCoroutineScope()
@@ -456,8 +455,11 @@ fun SongRow(s: Song, number: String? = null, yours: Boolean = true, onClick: () 
         Column(
             Modifier.fillMaxWidth().offset { IntOffset(slid.value.roundToInt(), 0) }.background(Ink.black)
                 .combinedClickable(remember { MutableInteractionSource() }, indication = null, hapticFeedbackEnabled = false,
-                    onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); open = !open },
-                    onClick = { if (open) open = false else tap() })
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        SongMenu.open(s)
+                    },
+                    onClick = tap)
                 .pointerInput(s.id) {
                     var pulled = 0f
                     fun letGo(act: Boolean) {
@@ -500,13 +502,6 @@ fun SongRow(s: Song, number: String? = null, yours: Boolean = true, onClick: () 
                             if (s.duration > 0) BasicText(clock(s.duration), style = pixel(12.sp, Ink.mid), modifier = Modifier.padding(start = 10.dp, bottom = 3.dp))
                         }
                     }
-            }
-            if (open) FlowRow(Modifier.padding(start = if (number != null) 30.dp else 0.dp, top = 10.dp), horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                Word("play next", pixel(13.sp), touch = 8.dp) { open = false; Sound.playNext(s) }
-                Word("add to queue", pixel(13.sp), touch = 8.dp) { open = false; Sound.add(s) }
-                val loved by Loved.ids.collectAsState()
-                if (s.kind == "youtube" || s.kind == "server") Word(if (Loved.isLoved(s, loved)) "unlove" else "love", pixel(13.sp), touch = 8.dp) { open = false; Loved.toggle(s) }
-                KeepOfflineWord(listOf(s), size = 13.sp)
             }
         }
     }

@@ -7,6 +7,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,7 +40,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -280,9 +283,17 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
                         }
                     } else {
                         itemsIndexed(likedSongs, key = { i, s -> "lk:${s.id}:$i" }) { i, s ->
+                            val haptic = LocalHapticFeedback.current
+                            val tap = felt { Sound.play(likedSongs, i) }
                             Row(
                                 Modifier.fillMaxWidth()
-                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(likedSongs, i) })
+                                    .combinedClickable(
+                                        remember { MutableInteractionSource() },
+                                        indication = null,
+                                        hapticFeedbackEnabled = false,
+                                        onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); SongMenu.open(s) },
+                                        onClick = tap,
+                                    )
                                     .padding(vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -330,9 +341,17 @@ fun YearPage(initialTab: String = "year", onClose: () -> Unit) {
                     } else {
                         val songs = entries.map { it.song }
                         itemsIndexed(entries, key = { i, e -> "${e.song.id}:${e.at}:$i" }) { i, e ->
+                            val haptic = LocalHapticFeedback.current
+                            val tap = felt { Sound.play(songs, i) }
                             Row(
                                 Modifier.fillMaxWidth()
-                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(songs, i) })
+                                    .combinedClickable(
+                                        remember { MutableInteractionSource() },
+                                        indication = null,
+                                        hapticFeedbackEnabled = false,
+                                        onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); SongMenu.open(e.song) },
+                                        onClick = tap,
+                                    )
                                     .padding(vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -446,8 +465,18 @@ private fun YearSummaryView(y: YearStats, onOpenHistory: () -> Unit) {
                 Label("top songs")
                 val list = y.songs.map { it.first }
                 y.songs.forEachIndexed { i, (s, count) ->
+                    val haptic = LocalHapticFeedback.current
+                    val tap = felt { Sound.play(list, i) }
                     Row(
-                        Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(list, i) }).padding(vertical = 6.dp),
+                        Modifier.fillMaxWidth()
+                            .combinedClickable(
+                                remember { MutableInteractionSource() },
+                                indication = null,
+                                hapticFeedbackEnabled = false,
+                                onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); SongMenu.open(s) },
+                                onClick = tap,
+                            )
+                            .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         BasicText("0${i + 1}", style = pixel(12.sp, Ink.dim), modifier = Modifier.width(34.dp))

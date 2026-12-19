@@ -3,6 +3,7 @@ package app.ink.music
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,6 +45,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -543,9 +546,25 @@ fun ListDetailPage(kind: String, id: String, title: String, onClose: () -> Unit)
                     itemsIndexed(shownSongs, key = { i, s -> s.id + ":" + i }) { i, s ->
                         val playing = now?.song?.id == s.id
                         val sig = sigs[s.id]
+                        val haptic = LocalHapticFeedback.current
+                        val canRemoveFromLocal = kind == "local" && filterText.isBlank() && listSort == 0
+                        val tap = felt { Sound.play(shownSongs, i) }
                         Row(
                             Modifier.fillMaxWidth()
-                                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(shownSongs, i) })
+                                .combinedClickable(
+                                    remember { MutableInteractionSource() },
+                                    indication = null,
+                                    hapticFeedbackEnabled = false,
+                                    onLongClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        SongMenu.open(
+                                            s,
+                                            extraLabel = if (canRemoveFromLocal) "REMOVE FROM LIST" else null,
+                                            onExtra = if (canRemoveFromLocal) ({ HereLists.remove(id, i) }) else null,
+                                        )
+                                    },
+                                    onClick = tap,
+                                )
                                 .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -993,9 +1012,20 @@ private fun DownloadBody(top: Dp, foot: Dp, showHeadline: Boolean) {
                 } else {
                     itemsIndexed(shownSongs, key = { i, s -> "s:${s.id}:$i" }) { i, s ->
                         val playing = now?.song?.id == s.id
+                        val haptic = LocalHapticFeedback.current
+                        val tap = felt { Sound.play(shownSongs, i) }
                         Row(
                             Modifier.fillMaxWidth()
-                                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { Sound.play(shownSongs, i) })
+                                .combinedClickable(
+                                    remember { MutableInteractionSource() },
+                                    indication = null,
+                                    hapticFeedbackEnabled = false,
+                                    onLongClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        SongMenu.open(s)
+                                    },
+                                    onClick = tap,
+                                )
                                 .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {

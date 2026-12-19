@@ -142,7 +142,7 @@ fun FindPlace(top: Dp, foot: Dp) {
                 item(key = "$source songs") { Label("$source: songs", Modifier.widthIn(max = 840.dp).fillMaxWidth()) }
                 items(songs.take(16), key = { source + it.id }) { s ->
                     Box(Modifier.widthIn(max = 840.dp).fillMaxWidth()) {
-                        Named(s.title, "${s.artist}   ${clock(s.duration)}", lit = now?.song?.id == s.id) { Sound.play(listOf(s), 0) }
+                        Named(s.title, "${s.artist}   ${clock(s.duration)}", lit = now?.song?.id == s.id, onLongClick = { SongMenu.open(s) }) { Sound.play(listOf(s), 0) }
                     }
                 }
             }

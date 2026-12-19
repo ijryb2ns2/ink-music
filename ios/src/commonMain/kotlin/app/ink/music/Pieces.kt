@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -57,6 +58,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -84,6 +86,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -114,6 +117,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -2751,5 +2755,412 @@ private fun renderBroadsidePoster(
         }
     }
     return out
+}
+
+/**
+ * Global pixel-styled context menu for songs long-pressed from Home, Playlists, Albums, Search, or History.
+ * Gives instant access to `PLAY NEXT (UP NEXT)`, `ADD TO UP NEXT`, `PLAY NOW`, `MIX RADIO`, `ADD TO LIST`,
+ * `LOVE`, `KEEP OFFLINE`, `OPEN ALBUM`, and `OPEN ARTIST`.
+ */
+object SongMenu {
+    data class Entry(
+        val song: Song,
+        val extraLabel: String? = null,
+        val onExtra: (() -> Unit)? = null,
+    )
+
+    val current = MutableStateFlow<Entry?>(null)
+    val toast = MutableStateFlow<String?>(null)
+
+    fun open(song: Song, extraLabel: String? = null, onExtra: (() -> Unit)? = null) {
+        current.value = Entry(song, extraLabel, onExtra)
+    }
+
+    fun close() {
+        current.value = null
+    }
+
+    fun flash(message: String) {
+        toast.value = message
+    }
+}
+
+@Composable
+fun SongMenuOverlay() {
+    val entry by SongMenu.current.collectAsState()
+    val toastMsg by SongMenu.toast.collectAsState()
+    val lovedIds by Loved.ids.collectAsState()
+    val keptSet by Offline.kept.collectAsState()
+    val keepingSet by Offline.keeping.collectAsState()
+    val sets by HereLists.all.collectAsState()
+    val sigs by Automix.signatures.collectAsState()
+    val haptic = LocalHapticFeedback.current
+
+    var listPickerOpen by remember(entry?.song?.id) { mutableStateOf(false) }
+    var newListName by remember(entry?.song?.id) { mutableStateOf("") }
+
+    LaunchedEffect(toastMsg) {
+        if (toastMsg != null) {
+            delay(1800)
+            SongMenu.toast.value = null
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        AnimatedVisibility(
+            visible = entry != null,
+            enter = fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+            exit = fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
+        ) {
+            val e = entry ?: return@AnimatedVisibility
+            val s = e.song
+            val sig = sigs[s.id]
+            val isLoved = Loved.isLoved(s, lovedIds)
+            val isKept = Offline.isKept(s, keptSet)
+            val isKeeping = Offline.isKeeping(s, keepingSet)
+            val canMix = s.kind != "station" && s.kind != "episode"
+
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Ink.black.copy(alpha = 0.76f))
+                    .clickable(remember { MutableInteractionSource() }, indication = null) { SongMenu.close() }
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(horizontal = 24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .widthIn(min = 276.dp, max = 356.dp)
+                        .fillMaxWidth()
+                        .clickable(remember { MutableInteractionSource() }, indication = null) {}
+                        .background(Ink.black)
+                        .border(1.dp, Ink.line),
+                ) {
+                    // 4-corner pixel aiming brackets [ ]
+                    Canvas(Modifier.matchParentSize()) {
+                        val arm = 8.dp.toPx()
+                        val st = 1.5.dp.toPx()
+                        val w = size.width
+                        val h = size.height
+                        val col = Ink.ink
+                        drawRect(col, Offset(0f, 0f), Size(arm, st))
+                        drawRect(col, Offset(0f, 0f), Size(st, arm))
+                        drawRect(col, Offset(w - arm, 0f), Size(arm, st))
+                        drawRect(col, Offset(w - st, 0f), Size(st, arm))
+                        drawRect(col, Offset(0f, h - st), Size(arm, st))
+                        drawRect(col, Offset(0f, h - arm), Size(st, arm))
+                        drawRect(col, Offset(w - arm, h - st), Size(arm, st))
+                        drawRect(col, Offset(w - st, h - arm), Size(st, arm))
+                    }
+
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        // Song pixel header card
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(Ink.plate.copy(alpha = 0.48f))
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.size(40.dp).border(1.dp, Ink.line)) {
+                                Cover(s.cover, 160, s.title, Modifier.fillMaxSize())
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                BasicText(
+                                    s.title.uppercase(),
+                                    style = headline(15.sp, Ink.ink),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val meta = buildString {
+                                    append(s.artist.ifBlank { "unknown artist" }.lowercase())
+                                    if (s.duration > 0L) append(" · ${clock(s.duration)}")
+                                    if (sig != null && (sig.bpm > 0 || sig.camelot != null)) {
+                                        val b = listOfNotNull(sig.bpm.takeIf { it > 0 }?.toString(), sig.camelot).joinToString(" ")
+                                        if (b.isNotEmpty()) append(" · $b")
+                                    }
+                                }
+                                BasicText(
+                                    meta,
+                                    style = pixel(11.sp, Ink.mid),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Pixel(CLOSE, "close", Ink.mid, cell = 2.dp) { SongMenu.close() }
+                        }
+
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.line))
+
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)) {
+                            PixelMenuAction(
+                                icon = NEXT,
+                                label = "PLAY NEXT (UP NEXT)",
+                                hint = "FIRST",
+                                highlight = true,
+                            ) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                Sound.playNext(s)
+                                SongMenu.flash("QUEUED UP NEXT · ${s.title.uppercase()}")
+                                SongMenu.close()
+                            }
+
+                            PixelMenuAction(
+                                icon = PX_NOTE,
+                                label = "ADD TO UP NEXT",
+                                hint = "END",
+                            ) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                Sound.add(s)
+                                SongMenu.flash("ADDED TO UP NEXT · ${s.title.uppercase()}")
+                                SongMenu.close()
+                            }
+
+                            PixelMenuAction(
+                                icon = PLAY,
+                                label = "PLAY NOW",
+                            ) {
+                                Sound.play(listOf(s), 0)
+                                SongMenu.close()
+                            }
+
+                            if (canMix) {
+                                PixelMenuAction(
+                                    icon = SHUFFLE,
+                                    label = "START MIX RADIO",
+                                    hint = "BPM+KEY",
+                                ) {
+                                    Sound.playMixRadio(s)
+                                    SongMenu.flash("MIX RADIO · ${s.title.uppercase()}")
+                                    SongMenu.close()
+                                }
+
+                                Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(Ink.line))
+
+                                PixelMenuAction(
+                                    icon = PX_TAPE,
+                                    label = if (listPickerOpen) "ADD TO LIST  [-]" else "ADD TO LIST  [+]",
+                                    hint = if (sets.isNotEmpty()) "${sets.size}" else null,
+                                ) {
+                                    listPickerOpen = !listPickerOpen
+                                }
+
+                                AnimatedVisibility(visible = listPickerOpen) {
+                                    Column(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 18.dp, bottom = 8.dp, top = 2.dp)
+                                            .border(1.dp, Ink.line)
+                                            .background(Ink.plate.copy(alpha = 0.25f))
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    ) {
+                                        if (sets.isEmpty()) {
+                                            BasicText("no local lists yet", style = pixel(11.sp, Ink.dim))
+                                            Spacer(Modifier.height(6.dp))
+                                        } else {
+                                            sets.forEach { list ->
+                                                val already = list.songs.any { it.id == s.id }
+                                                Row(
+                                                    Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                                                            HereLists.add(list.id, listOf(s))
+                                                            SongMenu.flash("SAVED TO ${list.name.uppercase()}")
+                                                            SongMenu.close()
+                                                        })
+                                                        .padding(vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Sprite(PX_CURSOR, if (already) Ink.dim else Ink.ink, 1.dp)
+                                                    Spacer(Modifier.width(8.dp))
+                                                    BasicText(
+                                                        list.name.uppercase(),
+                                                        style = pixel(11.sp, if (already) Ink.mid else Ink.ink),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                    BasicText(
+                                                        if (already) "IN LIST" else "${list.songs.size}",
+                                                        style = pixel(10.sp, Ink.dim),
+                                                    )
+                                                }
+                                            }
+                                            Spacer(Modifier.height(4.dp))
+                                        }
+                                        Row(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .border(1.dp, Ink.line)
+                                                .background(Ink.black)
+                                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            BasicTextField(
+                                                value = newListName,
+                                                onValueChange = { newListName = it },
+                                                singleLine = true,
+                                                textStyle = pixel(11.sp, Ink.ink),
+                                                cursorBrush = SolidColor(Ink.ink),
+                                                modifier = Modifier.weight(1f),
+                                                decorationBox = { inner ->
+                                                    Box {
+                                                        if (newListName.isEmpty()) BasicText("+ new list name...", style = pixel(11.sp, Ink.dim))
+                                                        inner()
+                                                    }
+                                                },
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Word("CREATE", pixel(10.sp, Ink.ink), touch = 4.dp) {
+                                                val made = HereLists.make(newListName.ifBlank { s.title }, listOf(s))
+                                                SongMenu.flash("CREATED ${made.name.uppercase()}")
+                                                SongMenu.close()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (s.kind == "youtube" || s.kind == "server") {
+                                PixelMenuAction(
+                                    icon = PX_HEART,
+                                    label = if (isLoved) "UNLOVE" else "LOVE",
+                                    tint = if (isLoved) RED else Ink.ink,
+                                ) {
+                                    Loved.toggle(s)
+                                    SongMenu.flash(if (isLoved) "REMOVED FROM LOVED" else "LOVED · ${s.title.uppercase()}")
+                                    SongMenu.close()
+                                }
+                            }
+
+                            if (Offline.keepable(s)) {
+                                val offLabel = when {
+                                    isKept -> "REMOVE OFFLINE"
+                                    isKeeping -> "CANCEL OFFLINE"
+                                    else -> "KEEP OFFLINE"
+                                }
+                                PixelMenuAction(
+                                    icon = PX_DISC,
+                                    label = offLabel,
+                                ) {
+                                    if (isKept || isKeeping) {
+                                        Offline.remove(listOf(s.id))
+                                        SongMenu.flash("REMOVED OFFLINE")
+                                    } else {
+                                        Offline.keep(listOf(s))
+                                        SongMenu.flash("KEEPING OFFLINE")
+                                    }
+                                    SongMenu.close()
+                                }
+                            }
+
+                            if ((s.albumId.isNotBlank() && s.kind != "episode") || s.artist.isNotBlank()) {
+                                Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(Ink.line))
+                            }
+
+                            if (s.albumId.isNotBlank() && s.kind != "episode") {
+                                PixelMenuAction(
+                                    icon = PX_DISC,
+                                    label = "OPEN ALBUM",
+                                    tint = Ink.mid,
+                                ) {
+                                    SongMenu.close()
+                                    Pages.open(Page.Record(Album(s.albumId, s.album, s.artist, s.cover, 0, youtube = s.kind == "youtube")))
+                                }
+                            }
+
+                            if (s.artist.isNotBlank() && s.kind != "station") {
+                                PixelMenuAction(
+                                    icon = PX_SPARK,
+                                    label = "OPEN ARTIST",
+                                    tint = Ink.mid,
+                                ) {
+                                    SongMenu.close()
+                                    Pages.open(Page.Artist(s.artist.substringBefore(", ")))
+                                }
+                            }
+
+                            if (e.extraLabel != null && e.onExtra != null) {
+                                Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(Ink.line))
+                                PixelMenuAction(
+                                    icon = CLOSE,
+                                    label = e.extraLabel.uppercase(),
+                                    tint = RED,
+                                ) {
+                                    e.onExtra.invoke()
+                                    SongMenu.close()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom pixel feedback toast
+        AnimatedVisibility(
+            visible = toastMsg != null,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(horizontal = 24.dp, vertical = 92.dp),
+            enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { it / 2 } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+            exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { it / 2 } + fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
+        ) {
+            val msg = toastMsg ?: return@AnimatedVisibility
+            Row(
+                Modifier
+                    .background(Ink.black)
+                    .border(1.dp, Ink.ink)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Sprite(PX_NOTE, Ink.ink, 1.5.dp)
+                Spacer(Modifier.width(8.dp))
+                BasicText(msg, style = pixel(11.sp, Ink.ink), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PixelMenuAction(
+    icon: List<String>,
+    label: String,
+    hint: String? = null,
+    tint: Color = Ink.ink,
+    highlight: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(if (highlight) Modifier.background(Ink.plate.copy(alpha = 0.22f)) else Modifier)
+            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt(then = onClick))
+            .padding(horizontal = 6.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(20.dp), contentAlignment = Alignment.CenterStart) {
+            Sprite(icon, tint, 1.5.dp)
+        }
+        Spacer(Modifier.width(8.dp))
+        BasicText(
+            label,
+            style = pixel(12.sp, tint),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (hint != null) {
+            Spacer(Modifier.width(8.dp))
+            BasicText(hint, style = pixel(10.sp, Ink.dim))
+        }
+    }
 }
 

@@ -475,10 +475,8 @@ fun Player(n: Now, onClose: () -> Unit) {
                 val sidePad = if (tabletPortrait) 36.dp else 16.dp
                 val colMax = if (tabletPortrait) 680.dp else 560.dp
                 var folded by remember { mutableStateOf(false) }
-                var sleepUp by remember { mutableStateOf(false) }
-                var pitchUp by remember { mutableStateOf(false) }
-                var toneUp by remember { mutableStateOf(false) }
-                var fxUp by remember { mutableStateOf(false) }
+                var moreOpen by remember { mutableStateOf(false) }
+                var soundTab by remember { mutableStateOf<String?>(null) } // null | "tone" | "fx" | "pitch"
                 val sleepAt by Sleep.at.collectAsState()
                 val fold = allowFold && folded && lyric != null
                 LaunchedEffect(sing, lyric == null, allowFold) { if (!allowFold || !sing || lyric == null) folded = false }
@@ -487,17 +485,9 @@ fun Player(n: Now, onClose: () -> Unit) {
                     Fit(least = 12f / 13) {
                         Centred(
                             start = {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    if (n.song.kind != "station" && n.song.kind != "episode") {
-                                        val fadesLabel = when (mixMode) { Automix.AUTOMIX -> "automix"; Automix.CROSSFADE -> "xfade"; else -> "no fades" }
-                                        Word(fadesLabel, pixel(TOP, if (mixMode != Automix.OFF) Ink.ink else SAID), touch = 10.dp) { Automix.cycleMode() }
-                                    }
-                                    if (standbyEnabled) {
-                                        Word("desk", pixel(TOP, SAID), touch = 10.dp) { standbyUp = true }
-                                    }
-                                    if (broadsideEnabled && n.song.kind != "station" && n.song.kind != "episode") {
-                                        Word("poster", pixel(TOP, SAID), touch = 10.dp) { broadsideUp = true }
-                                    }
+                                if (n.song.kind != "station" && n.song.kind != "episode") {
+                                    val fadesLabel = when (mixMode) { Automix.AUTOMIX -> "automix"; Automix.CROSSFADE -> "xfade"; else -> "no fades" }
+                                    Word(fadesLabel, pixel(TOP, if (mixMode != Automix.OFF) Ink.ink else SAID), touch = 10.dp) { Automix.cycleMode() }
                                 }
                             },
                             middle = { Pixel(CLOSE, "close", SAID, cell = 3.dp, onClick = onClose) },
@@ -506,15 +496,29 @@ fun Player(n: Now, onClose: () -> Unit) {
                                     while (sleepAt > 0L) { value = sleepAt - nowMs(); delay(15_000) }
                                     value = 0L
                                 }
-                                val said = when {
-                                    sleepAt == Sleep.END_OF_SONG -> "sleep: song end"
+                                val rightLabel = when {
+                                    sleepAt == Sleep.END_OF_SONG -> "sleep: end"
                                     sleepAt > 0L -> "sleep ${((left + 59_999L) / 60_000L).coerceAtLeast(1)}m"
-                                    else -> "sleep"
+                                    else -> "more"
                                 }
-                                Word(said, pixel(TOP, if (sleepAt != 0L || sleepUp) Ink.ink else SAID), touch = 10.dp) {
-                                    if (sleepAt != 0L) Sleep.set(null) else {
-                                        sleepUp = !sleepUp
-                                        if (sleepUp) { pitchUp = false; toneUp = false; fxUp = false }
+                                Box {
+                                    Word(
+                                        rightLabel,
+                                        pixel(TOP, if (sleepAt != 0L || moreOpen) Ink.ink else SAID),
+                                        touch = 10.dp,
+                                    ) { moreOpen = !moreOpen }
+                                    if (moreOpen) {
+                                        PlayerMorePopup(
+                                            song = n.song,
+                                            sleepAt = sleepAt,
+                                            standbyEnabled = standbyEnabled,
+                                            broadsideEnabled = broadsideEnabled,
+                                            onClose = { moreOpen = false },
+                                            onStandby = { standbyUp = true },
+                                            onBroadside = { broadsideUp = true },
+                                            onQueue = { queueUp = true },
+                                            onStop = { Sound.stop(); onClose() },
+                                        )
                                     }
                                 }
                             },
@@ -638,94 +642,97 @@ fun Player(n: Now, onClose: () -> Unit) {
                                 }
                                 Spacer(Modifier.height(if (tabletPortrait) 10.dp else 6.dp))
                                 Box(Modifier.widthIn(max = colMax).fillMaxWidth()) {
-                                    if (fxUp && fxEnabled) {
-                                        val fxPos by produceState(n.position, n) {
-                                            val since = nowMs()
-                                            while (true) {
-                                                value = n.positionNow(0, since)
-                                                if (!n.playing || !n.moving) break
-                                                delay(150)
-                                            }
-                                        }
+                                    val tonePreset by TonePrefs.preset.collectAsState()
+                                    val toneOn = tonePreset != "flat" || TonePrefs.isActive()
+                                    LiveFx.vibe.collectAsState().value
+                                    LiveFx.keyShift.collectAsState().value
+                                    LiveFx.abStartMs.collectAsState().value
+                                    val fxOn = fxEnabled && LiveFx.isActive()
+                                    val spdOn = n.song.kind != "station" && kotlin.math.abs(n.speed - 1f) > 0.005f
+                                    if (soundTab != null) {
+                                        val tab = soundTab!!
                                         Column(Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 24.dp else 16.dp)) {
                                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                                BasicText("LIVE FX", style = pixel(12.sp, Ink.mid), modifier = Modifier.weight(1f))
-                                                Word("done", pixel(13.sp, Ink.ink), touch = 6.dp) { fxUp = false }
-                                            }
-                                            Spacer(Modifier.height(6.dp))
-                                            LiveFxConsole(positionMs = fxPos, accent = accent, compact = true)
-                                        }
-                                    } else if (toneUp) {
-                                        Column(Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 24.dp else 16.dp)) {
-                                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                                BasicText("TONE / EQ", style = pixel(12.sp, Ink.mid), modifier = Modifier.weight(1f))
-                                                Word("done", pixel(13.sp, Ink.ink), touch = 6.dp) { toneUp = false }
-                                            }
-                                            Spacer(Modifier.height(6.dp))
-                                            ToneConsole(accent = accent, compact = true)
-                                        }
-                                    } else if (pitchUp && n.song.kind != "station") {
-                                        PitchSpeedBar(
-                                            speed = n.speed,
-                                            accent = accent,
-                                            onChange = Sound::setSpeed,
-                                            onReset = { Sound.setSpeed(1f); pitchUp = false },
-                                            modifier = Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 24.dp else 16.dp),
-                                        )
-                                    } else if (sleepUp) {
-                                        Fit(least = 12f / 16) {
-                                            Row(Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 24.dp else 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                                                listOf(15 to "15m", 30 to "30m", 45 to "45m", 60 to "60m", 0 to "end of song").forEach { (mins, word) ->
-                                                    Word(word, pixel(14.sp, SAID), touch = 10.dp) { Sleep.set(mins); sleepUp = false }
+                                                Row(
+                                                    Modifier.weight(1f),
+                                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Word(
+                                                        "TONE",
+                                                        pixel(12.sp, if (tab == "tone") Ink.ink else if (toneOn) Ink.mid else Ink.dim),
+                                                        touch = 6.dp,
+                                                    ) { soundTab = "tone" }
+                                                    if (fxEnabled) {
+                                                        Word(
+                                                            "FX",
+                                                            pixel(12.sp, if (tab == "fx") Ink.ink else if (fxOn) Ink.mid else Ink.dim),
+                                                            touch = 6.dp,
+                                                        ) { soundTab = "fx" }
+                                                    }
+                                                    if (n.song.kind != "station") {
+                                                        Word(
+                                                            if (spdOn) fmtSpeed(n.speed) else "PITCH",
+                                                            pixel(12.sp, if (tab == "pitch") Ink.ink else if (spdOn) Ink.mid else Ink.dim),
+                                                            touch = 6.dp,
+                                                        ) { soundTab = "pitch" }
+                                                    }
                                                 }
+                                                Word("done", pixel(13.sp, Ink.ink), touch = 6.dp) { soundTab = null }
+                                            }
+                                            Spacer(Modifier.height(6.dp))
+                                            when (tab) {
+                                                "fx" -> if (fxEnabled) {
+                                                    val fxPos by produceState(n.position, n) {
+                                                        val since = nowMs()
+                                                        while (true) {
+                                                            value = n.positionNow(0, since)
+                                                            if (!n.playing || !n.moving) break
+                                                            delay(150)
+                                                        }
+                                                    }
+                                                    LiveFxConsole(positionMs = fxPos, accent = accent, compact = true)
+                                                }
+                                                "pitch" -> if (n.song.kind != "station") {
+                                                    PitchSpeedBar(
+                                                        speed = n.speed,
+                                                        accent = accent,
+                                                        onChange = Sound::setSpeed,
+                                                        onReset = { Sound.setSpeed(1f); soundTab = null },
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                    )
+                                                }
+                                                else -> ToneConsole(accent = accent, compact = true)
                                             }
                                         }
                                     } else {
-                                        val tonePreset by TonePrefs.preset.collectAsState()
-                                        val toneOn = tonePreset != "flat" || TonePrefs.isActive()
-                                        LiveFx.vibe.collectAsState().value
-                                        LiveFx.keyShift.collectAsState().value
-                                        LiveFx.abStartMs.collectAsState().value
-                                        val fxOn = fxEnabled && LiveFx.isActive()
-                                        Fit(least = 12f / 14) {
-                                            Row(Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 24.dp else 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                                                Word("up next", pixel(16.sp, SAID), touch = 10.dp) { queueUp = true }
-                                                val none = sing && lines?.isEmpty() == true
-                                                Word(if (none) "no lyrics" else "lyrics", pixel(16.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
-                                                if (sing && !none) Word("roman", pixel(16.sp, if (romanOn) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggleRoman() }
-                                                Word(
-                                                    if (toneOn) TonePrefs.summary() else "tone",
-                                                    pixel(16.sp, if (toneOn) Ink.ink else OFF),
-                                                    touch = 10.dp,
-                                                ) {
-                                                    toneUp = true
-                                                    fxUp = false
-                                                    pitchUp = false
-                                                    sleepUp = false
+                                        val soundActive = toneOn || fxOn || spdOn
+                                        val soundLabel = when {
+                                            fxOn -> LiveFx.summary()
+                                            toneOn -> TonePrefs.summary()
+                                            spdOn -> fmtSpeed(n.speed)
+                                            else -> "sound"
+                                        }
+                                        Row(
+                                            Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 28.dp else 20.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Word("up next", pixel(15.sp, SAID), touch = 10.dp) { queueUp = true }
+                                            val none = sing && lines?.isEmpty() == true
+                                            Word(if (none) "no lyrics" else "lyrics", pixel(15.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
+                                            Word(
+                                                soundLabel,
+                                                pixel(15.sp, if (soundActive) Ink.ink else OFF),
+                                                touch = 10.dp,
+                                            ) {
+                                                soundTab = when {
+                                                    fxOn && fxEnabled -> "fx"
+                                                    spdOn && n.song.kind != "station" -> "pitch"
+                                                    else -> "tone"
                                                 }
-                                                if (fxEnabled) {
-                                                    Word(
-                                                        if (fxOn) LiveFx.summary() else "fx",
-                                                        pixel(16.sp, if (fxOn) Ink.ink else OFF),
-                                                        touch = 10.dp,
-                                                    ) {
-                                                        fxUp = true
-                                                        toneUp = false
-                                                        pitchUp = false
-                                                        sleepUp = false
-                                                    }
-                                                }
-                                                if (n.song.kind != "station") {
-                                                    val spdOn = kotlin.math.abs(n.speed - 1f) > 0.005f
-                                                    Word(if (spdOn) fmtSpeed(n.speed) else "pitch", pixel(16.sp, if (spdOn) Ink.ink else OFF), touch = 10.dp) {
-                                                        pitchUp = true
-                                                        toneUp = false
-                                                        fxUp = false
-                                                        sleepUp = false
-                                                    }
-                                                }
-                                                Word("stop", pixel(16.sp, if (n.playing) SAID else OFF), touch = 10.dp) { Sound.stop(); onClose() }
                                             }
+                                            Word("stop", pixel(15.sp, if (n.playing) SAID else OFF), touch = 10.dp) { Sound.stop(); onClose() }
                                         }
                                     }
                                 }
@@ -1732,26 +1739,140 @@ private fun SongWords(
             Modifier.fillMaxWidth().graphicsLayer { alpha = titleAlpha },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(Modifier.weight(1f)) {
-                FadeText(t.song.artist.lowercase(), pixel(subSize, SAID), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false)
-                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(t.song) }))
-                if (t.song.album.isNotBlank() && t.song.kind != "episode") {
-                    Spacer(Modifier.width(14.dp))
-                    FadeText(
-                        t.song.album.lowercase(),
-                        pixel(subSize, SAID),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false).then(
-                            if (t.song.albumId.isNotBlank()) Modifier.clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
-                                Pages.player = false
-                                Pages.open(Page.Record(Album(t.song.albumId, t.song.album, t.song.artist, t.song.cover, 0, youtube = t.song.kind == "youtube")))
-                            }) else Modifier,
-                        ),
-                    )
+            FadeText(t.song.artist.lowercase(), pixel(subSize, SAID), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false)
+                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { openArtist(t.song) }))
+            if (t.song.album.isNotBlank() && t.song.kind != "episode") {
+                Spacer(Modifier.width(14.dp))
+                FadeText(
+                    t.song.album.lowercase(),
+                    pixel(subSize, SAID),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false).then(
+                        if (t.song.albumId.isNotBlank()) Modifier.clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                            Pages.player = false
+                            Pages.open(Page.Record(Album(t.song.albumId, t.song.album, t.song.artist, t.song.cover, 0, youtube = t.song.kind == "youtube")))
+                        }) else Modifier,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerMorePopup(
+    song: Song,
+    sleepAt: Long,
+    standbyEnabled: Boolean,
+    broadsideEnabled: Boolean,
+    onClose: () -> Unit,
+    onStandby: () -> Unit,
+    onBroadside: () -> Unit,
+    onQueue: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val keptSet by Offline.kept.collectAsState()
+    val keepingSet by Offline.keeping.collectAsState()
+    val songKept = Offline.isKept(song, keptSet)
+    val songKeeping = Offline.isKeeping(song, keepingSet)
+    val density = LocalDensity.current
+    val gap = with(density) { 8.dp.roundToPx() }
+
+    Popup(
+        popupPositionProvider = object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize,
+            ): IntOffset {
+                val x = (anchorBounds.right - popupContentSize.width).coerceIn(gap, (windowSize.width - popupContentSize.width - gap).coerceAtLeast(gap))
+                val y = (anchorBounds.bottom + gap).coerceAtMost((windowSize.height - popupContentSize.height - gap).coerceAtLeast(gap))
+                return IntOffset(x, y)
+            }
+        },
+        onDismissRequest = onClose,
+        properties = PopupProperties(focusable = true),
+    ) {
+        Column(
+            Modifier
+                .width(IntrinsicSize.Max)
+                .widthIn(min = 216.dp)
+                .background(Ink.black)
+                .border(1.dp, Ink.line)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            if (standbyEnabled) {
+                BasicText(
+                    "DESK MODE",
+                    style = pixel(12.sp, Ink.ink),
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onClose(); onStandby() })
+                        .padding(vertical = 7.dp),
+                )
+            }
+            if (broadsideEnabled && song.kind != "station" && song.kind != "episode") {
+                BasicText(
+                    "LYRIC POSTER",
+                    style = pixel(12.sp, Ink.ink),
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onClose(); onBroadside() })
+                        .padding(vertical = 7.dp),
+                )
+            }
+            if (Offline.keepable(song)) {
+                val offLabel = when {
+                    songKept -> "REMOVE OFFLINE"
+                    songKeeping -> "CANCEL OFFLINE"
+                    else -> "KEEP OFFLINE"
+                }
+                BasicText(
+                    offLabel,
+                    style = pixel(12.sp, if (songKept) Ink.mid else Ink.ink),
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                            onClose()
+                            if (songKept || songKeeping) Offline.remove(listOf(song.id)) else Offline.keep(listOf(song))
+                        })
+                        .padding(vertical = 7.dp),
+                )
+            }
+            BasicText(
+                "OPEN UP NEXT",
+                style = pixel(12.sp, Ink.mid),
+                modifier = Modifier.fillMaxWidth()
+                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onClose(); onQueue() })
+                    .padding(vertical = 7.dp),
+            )
+            Box(Modifier.padding(vertical = 6.dp).fillMaxWidth().height(1.dp).background(Ink.line))
+            if (sleepAt != 0L) {
+                BasicText(
+                    "${Sleep.said().uppercase()} · OFF",
+                    style = pixel(12.sp, Ink.ink),
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onClose(); Sleep.set(null) })
+                        .padding(vertical = 6.dp),
+                )
+            } else {
+                BasicText("SLEEP TIMER", style = pixel(10.sp, Ink.dim), modifier = Modifier.padding(bottom = 4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    listOf(15 to "15M", 30 to "30M", 60 to "60M", 0 to "END").forEach { (m, w) ->
+                        Word(w, pixel(12.sp, Ink.ink), touch = 4.dp) {
+                            onClose()
+                            Sleep.set(m)
+                        }
+                    }
                 }
             }
-            KeepOfflineWord(listOf(t.song), size = subSize, compact = true, modifier = Modifier.padding(start = 10.dp))
+            Box(Modifier.padding(vertical = 6.dp).fillMaxWidth().height(1.dp).background(Ink.line))
+            BasicText(
+                "STOP PLAYBACK",
+                style = pixel(12.sp, RED),
+                modifier = Modifier.fillMaxWidth()
+                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onClose(); onStop() })
+                    .padding(vertical = 6.dp),
+            )
         }
     }
 }

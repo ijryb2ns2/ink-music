@@ -23,19 +23,30 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         private var a1: Double = 0
         private var a2: Double = 0
         private var a3: Double = 0
-        private var z0a = [Double](repeating: 0, count: 8)
-        private var z1a = [Double](repeating: 0, count: 8)
-        private var z0b = [Double](repeating: 0, count: 8)
-        private var z1b = [Double](repeating: 0, count: 8)
+        private let z0a = UnsafeMutablePointer<Double>.allocate(capacity: 8)
+        private let z1a = UnsafeMutablePointer<Double>.allocate(capacity: 8)
+        private let z0b = UnsafeMutablePointer<Double>.allocate(capacity: 8)
+        private let z1b = UnsafeMutablePointer<Double>.allocate(capacity: 8)
         private var isHighPass = false
         private var dryBlend: Float = 0
         var active = false
 
+        init() {
+            reset()
+        }
+
+        deinit {
+            z0a.deallocate()
+            z1a.deallocate()
+            z0b.deallocate()
+            z1b.deallocate()
+        }
+
         func reset() {
-            for i in 0..<8 {
-                z0a[i] = 0; z1a[i] = 0
-                z0b[i] = 0; z1b[i] = 0
-            }
+            memset(z0a, 0, 8 * MemoryLayout<Double>.stride)
+            memset(z1a, 0, 8 * MemoryLayout<Double>.stride)
+            memset(z0b, 0, 8 * MemoryLayout<Double>.stride)
+            memset(z1b, 0, 8 * MemoryLayout<Double>.stride)
         }
 
         private func updateCoeffs(fc: Double, sampleRate: Double) {
@@ -130,15 +141,16 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var b2: Float = 0
         var a1: Float = 0
         var a2: Float = 0
-        var z1 = [Float](repeating: 0, count: 8)
-        var z2 = [Float](repeating: 0, count: 8)
+        private let z1 = UnsafeMutablePointer<Float>.allocate(capacity: 8)
+        private let z2 = UnsafeMutablePointer<Float>.allocate(capacity: 8)
         var active = false
 
+        init() { reset() }
+        deinit { z1.deallocate(); z2.deallocate() }
+
         func reset() {
-            for i in 0..<8 {
-                z1[i] = 0
-                z2[i] = 0
-            }
+            memset(z1, 0, 8 * MemoryLayout<Float>.stride)
+            memset(z2, 0, 8 * MemoryLayout<Float>.stride)
         }
 
         func configurePeaking(freq: Double, q: Double, gainDb: Double, sampleRate: Double) {
@@ -164,6 +176,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
 
         @inline(__always)
         func processSample(_ x: Float, ch: Int) -> Float {
+            guard ch >= 0 && ch < 8 else { return x.isFinite ? x : 0 }
             if !x.isFinite {
                 reset()
                 return 0
@@ -186,15 +199,16 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var b2: Float = 0
         var a1: Float = 0
         var a2: Float = 0
-        var z1 = [Float](repeating: 0, count: 8)
-        var z2 = [Float](repeating: 0, count: 8)
+        private let z1 = UnsafeMutablePointer<Float>.allocate(capacity: 8)
+        private let z2 = UnsafeMutablePointer<Float>.allocate(capacity: 8)
         var active = false
 
+        init() { reset() }
+        deinit { z1.deallocate(); z2.deallocate() }
+
         func reset() {
-            for i in 0..<8 {
-                z1[i] = 0
-                z2[i] = 0
-            }
+            memset(z1, 0, 8 * MemoryLayout<Float>.stride)
+            memset(z2, 0, 8 * MemoryLayout<Float>.stride)
         }
 
         func configureShelf(highShelf: Bool, freq: Double, gainDb: Double, sampleRate: Double) {
@@ -252,11 +266,11 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
     private final class StereoEchoState {
         static let maxDelay = 65536 // power of 2 (~1.36 s at 48 kHz)
         static let mask = maxDelay - 1
-        var buffers = (0..<2).map { _ in [Float](repeating: 0, count: maxDelay) }
-        var lpA = [Float](repeating: 0, count: 2)
-        var lpB = [Float](repeating: 0, count: 2)
-        var hpA = [Float](repeating: 0, count: 2)
-        var hpB = [Float](repeating: 0, count: 2)
+        private let buffers = UnsafeMutablePointer<Float>.allocate(capacity: 2 * maxDelay)
+        private let lpA = UnsafeMutablePointer<Float>.allocate(capacity: 2)
+        private let lpB = UnsafeMutablePointer<Float>.allocate(capacity: 2)
+        private let hpA = UnsafeMutablePointer<Float>.allocate(capacity: 2)
+        private let hpB = UnsafeMutablePointer<Float>.allocate(capacity: 2)
         var lpCoeff: Float = 0.45
         var hpCoeff: Float = 0.02
         var configuredSr: Double = 0
@@ -264,12 +278,22 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var seamSamples: Int = 0
         var active = false
 
+        init() {
+            reset()
+        }
+
+        deinit {
+            buffers.deallocate()
+            lpA.deallocate(); lpB.deallocate()
+            hpA.deallocate(); hpB.deallocate()
+        }
+
         func reset() {
-            for c in 0..<2 {
-                for i in 0..<StereoEchoState.maxDelay { buffers[c][i] = 0 }
-                lpA[c] = 0; lpB[c] = 0
-                hpA[c] = 0; hpB[c] = 0
-            }
+            memset(buffers, 0, 2 * StereoEchoState.maxDelay * MemoryLayout<Float>.stride)
+            memset(lpA, 0, 2 * MemoryLayout<Float>.stride)
+            memset(lpB, 0, 2 * MemoryLayout<Float>.stride)
+            memset(hpA, 0, 2 * MemoryLayout<Float>.stride)
+            memset(hpB, 0, 2 * MemoryLayout<Float>.stride)
             writeIdx = 0
             seamSamples = 0
             active = false
@@ -287,8 +311,8 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             guard ch >= 0 && ch < 2 else { return dry.isFinite ? dry : 0 }
             let safeDry = dry.isFinite ? dry : 0
             let readIdx = (writeIdx - delaySamples) & StereoEchoState.mask
-            let d = buffers[ch][readIdx]
-            let dCross = buffers[1 - ch][readIdx]
+            let d = buffers[ch * StereoEchoState.maxDelay + readIdx]
+            let dCross = buffers[(1 - ch) * StereoEchoState.maxDelay + readIdx]
             let echoSample = d * 0.84 + dCross * 0.16
             let ramp = seamSamples < 441 ? Float(seamSamples) / 441.0 : 1.0
             let inputSend = safeDry * dryGain * ramp + echoSample * feedback
@@ -298,7 +322,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             hpB[ch] += hpCoeff * (hpA[ch] - hpB[ch])
             let damped = lpB[ch] - hpB[ch]
             let clamped = damped.isFinite ? max(-1.5, min(1.5, damped)) : 0
-            buffers[ch][writeIdx] = clamped
+            buffers[ch * StereoEchoState.maxDelay + writeIdx] = clamped
             let out = safeDry * dryGain + echoSample * wet
             return out.isFinite ? out : safeDry
         }
@@ -318,30 +342,35 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         private static let maxCombCap = 4096
         private static let maxApCap = 2048
 
-        private var combBuf = (0..<2).map { _ in (0..<4).map { _ in [Float](repeating: 0, count: maxCombCap) } }
-        private var combIdx = (0..<2).map { _ in [Int](repeating: 0, count: 4) }
-        private var combLen = (0..<2).map { _ in [Int](repeating: 1200, count: 4) }
-        private var combFilter = (0..<2).map { _ in [Float](repeating: 0, count: 4) }
+        private let combBuf = UnsafeMutablePointer<Float>.allocate(capacity: 2 * 4 * maxCombCap)
+        private let combIdx = UnsafeMutablePointer<Int>.allocate(capacity: 2 * 4)
+        private let combLen = UnsafeMutablePointer<Int>.allocate(capacity: 2 * 4)
+        private let combFilter = UnsafeMutablePointer<Float>.allocate(capacity: 2 * 4)
 
-        private var apBuf = (0..<2).map { _ in (0..<2).map { _ in [Float](repeating: 0, count: maxApCap) } }
-        private var apIdx = (0..<2).map { _ in [Int](repeating: 0, count: 2) }
-        private var apLen = (0..<2).map { _ in [Int](repeating: 300, count: 2) }
+        private let apBuf = UnsafeMutablePointer<Float>.allocate(capacity: 2 * 2 * maxApCap)
+        private let apIdx = UnsafeMutablePointer<Int>.allocate(capacity: 2 * 2)
+        private let apLen = UnsafeMutablePointer<Int>.allocate(capacity: 2 * 2)
 
         private var configuredSr: Double = 0
         var active = false
 
+        init() {
+            for i in 0..<(2 * 4) { combLen[i] = 1200 }
+            for i in 0..<(2 * 2) { apLen[i] = 300 }
+            reset()
+        }
+
+        deinit {
+            combBuf.deallocate(); combIdx.deallocate(); combLen.deallocate(); combFilter.deallocate()
+            apBuf.deallocate(); apIdx.deallocate(); apLen.deallocate()
+        }
+
         func reset() {
-            for c in 0..<2 {
-                for k in 0..<4 {
-                    for i in 0..<Self.maxCombCap { combBuf[c][k][i] = 0 }
-                    combIdx[c][k] = 0
-                    combFilter[c][k] = 0
-                }
-                for k in 0..<2 {
-                    for i in 0..<Self.maxApCap { apBuf[c][k][i] = 0 }
-                    apIdx[c][k] = 0
-                }
-            }
+            memset(combBuf, 0, 2 * 4 * Self.maxCombCap * MemoryLayout<Float>.stride)
+            memset(combIdx, 0, 2 * 4 * MemoryLayout<Int>.stride)
+            memset(combFilter, 0, 2 * 4 * MemoryLayout<Float>.stride)
+            memset(apBuf, 0, 2 * 2 * Self.maxApCap * MemoryLayout<Float>.stride)
+            memset(apIdx, 0, 2 * 2 * MemoryLayout<Int>.stride)
             active = false
         }
 
@@ -352,12 +381,12 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             for c in 0..<2 {
                 let spread = c == 1 ? Self.stereoSpread : 0
                 for k in 0..<4 {
-                    combLen[c][k] = max(64, min(Self.maxCombCap - 1, Int((Double(Self.combBase[k] + spread) * ratio).rounded())))
-                    combIdx[c][k] = 0
+                    combLen[c * 4 + k] = max(64, min(Self.maxCombCap - 1, Int((Double(Self.combBase[k] + spread) * ratio).rounded())))
+                    combIdx[c * 4 + k] = 0
                 }
                 for k in 0..<2 {
-                    apLen[c][k] = max(32, min(Self.maxApCap - 1, Int((Double(Self.apBase[k] + spread) * ratio).rounded())))
-                    apIdx[c][k] = 0
+                    apLen[c * 2 + k] = max(32, min(Self.maxApCap - 1, Int((Double(Self.apBase[k] + spread) * ratio).rounded())))
+                    apIdx[c * 2 + k] = 0
                 }
             }
         }
@@ -371,28 +400,34 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             let damp: Float = 0.28
             let dampInv: Float = 1.0 - damp
             var sum: Float = 0
+            let combMetaBase = ch * 4
 
             for k in 0..<4 {
-                let len = combLen[ch][k]
-                let idx = combIdx[ch][k]
-                let bufOut = combBuf[ch][k][idx]
-                let lp = bufOut * dampInv + combFilter[ch][k] * damp
-                combFilter[ch][k] = abs(lp) < 1e-18 ? 0 : lp
-                let nextVal = input + combFilter[ch][k] * fb
-                combBuf[ch][k][idx] = nextVal.isFinite ? max(-2.0, min(2.0, nextVal)) : 0
-                combIdx[ch][k] = (idx + 1) >= len ? 0 : idx + 1
+                let meta = combMetaBase + k
+                let len = combLen[meta]
+                let idx = combIdx[meta]
+                let slotBase = meta * Self.maxCombCap
+                let bufOut = combBuf[slotBase + idx]
+                let lp = bufOut * dampInv + combFilter[meta] * damp
+                combFilter[meta] = abs(lp) < 1e-18 ? 0 : lp
+                let nextVal = input + combFilter[meta] * fb
+                combBuf[slotBase + idx] = nextVal.isFinite ? max(-2.0, min(2.0, nextVal)) : 0
+                combIdx[meta] = (idx + 1) >= len ? 0 : idx + 1
                 sum += bufOut
             }
 
             var out = sum
+            let apMetaBase = ch * 2
             for k in 0..<2 {
-                let len = apLen[ch][k]
-                let idx = apIdx[ch][k]
-                let bufOut = apBuf[ch][k][idx]
+                let meta = apMetaBase + k
+                let len = apLen[meta]
+                let idx = apIdx[meta]
+                let slotBase = meta * Self.maxApCap
+                let bufOut = apBuf[slotBase + idx]
                 let y = -out + bufOut
                 let nextVal = out + bufOut * 0.5
-                apBuf[ch][k][idx] = nextVal.isFinite ? max(-2.0, min(2.0, nextVal)) : 0
-                apIdx[ch][k] = (idx + 1) >= len ? 0 : idx + 1
+                apBuf[slotBase + idx] = nextVal.isFinite ? max(-2.0, min(2.0, nextVal)) : 0
+                apIdx[meta] = (idx + 1) >= len ? 0 : idx + 1
                 out = y
             }
 
@@ -405,12 +440,20 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
     /// Zero-allocation beat-synced stutter repeater (captures one clean live slice on engagement & loops click-free).
     private final class BeatRepeaterState {
         static let maxCap = 65536
-        private var ring = (0..<2).map { _ in [Float](repeating: 0, count: maxCap) }
+        private let ring = UnsafeMutablePointer<Float>.allocate(capacity: 2 * maxCap)
         private var loopLen: Int = 11025
         private var capturePos: Int = 0
         private var captured: Bool = false
         private var loopPos: Int = 0
         private var engaged: Bool = false
+
+        init() {
+            memset(ring, 0, 2 * Self.maxCap * MemoryLayout<Float>.stride)
+        }
+
+        deinit {
+            ring.deallocate()
+        }
 
         func reset() {
             loopLen = 11025
@@ -441,9 +484,10 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
                 loopPos = 0
                 loopLen = clampedSlice
             }
+            let chBase = ch * Self.maxCap
             if !captured {
                 let idx = min(Self.maxCap - 1, capturePos)
-                ring[ch][idx] = safeDry
+                ring[chBase + idx] = safeDry
                 return safeDry
             }
             if ch == 0 && clampedSlice < loopLen && loopPos >= clampedSlice {
@@ -454,12 +498,12 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             }
 
             let idx = min(Self.maxCap - 1, loopPos)
-            var looped = ring[ch][idx]
+            var looped = ring[chBase + idx]
             // 64-sample linear seam crossfade at loop wraparound for click-free repeats
             if loopPos < 64 && loopLen > 64 {
                 let tailIdx = loopLen - 64 + loopPos
                 let a = Float(loopPos) / 64.0
-                looped = ring[ch][tailIdx] * (1.0 - a) + looped * a
+                looped = ring[chBase + tailIdx] * (1.0 - a) + looped * a
             }
             let m = mix.clamped01
             let out = safeDry * (1.0 - m) + looped * m
@@ -507,6 +551,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         var preparedPitchNode: SignalsmithPitchNode?
         var preparedPitchSr: Double = 0
         var preparedPitchCh: Int = 0
+        var pitchBuildInFlight: Bool = false
     }
 
     private final class ToneControls {
@@ -594,6 +639,35 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
     private let slots = [SlotControls(), SlotControls()]
     private let toneControls = ToneControls()
     private let liveFxControls = LiveFxControls()
+    private let pitchPrepQueue = DispatchQueue(label: "app.ink.music.pitchprep", qos: .userInitiated)
+
+    private func ensurePitchNodeAsync(_ c: SlotControls) {
+        var sr: Double = 44100
+        var ch: Int = 2
+        var shouldLaunch = false
+        os_unfair_lock_lock(&c.lock)
+        sr = c.measuredSampleRate > 0 ? c.measuredSampleRate : 44100
+        ch = c.measuredChannels > 0 ? c.measuredChannels : 2
+        if !c.pitchBuildInFlight && (c.preparedPitchNode == nil || c.preparedPitchSr != sr || c.preparedPitchCh != ch) {
+            c.pitchBuildInFlight = true
+            shouldLaunch = true
+        }
+        os_unfair_lock_unlock(&c.lock)
+        guard shouldLaunch else { return }
+        pitchPrepQueue.async {
+            let built = SignalsmithPitchNode(sampleRate: sr, channels: Int32(ch))
+            let lat = built.latencyMs()
+            os_unfair_lock_lock(&c.lock)
+            if c.preparedPitchNode == nil || c.preparedPitchSr != sr || c.preparedPitchCh != ch {
+                c.preparedPitchNode = built
+                c.preparedPitchSr = sr
+                c.preparedPitchCh = ch
+                c.measuredPitchLatencyMs = lat
+            }
+            c.pitchBuildInFlight = false
+            os_unfair_lock_unlock(&c.lock)
+        }
+    }
 
     func setToneEq(bassDb: Float, midDb: Float, trebleDb: Float, spaceWet: Float) {
         os_unfair_lock_lock(&toneControls.lock)
@@ -623,28 +697,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         os_unfair_lock_unlock(&liveFxControls.lock)
         if abs(clampedPitch) > 0.05 {
             for c in slots {
-                var needBuild = false
-                var sr: Double = 44100
-                var ch: Int = 2
-                os_unfair_lock_lock(&c.lock)
-                sr = c.measuredSampleRate > 0 ? c.measuredSampleRate : 44100
-                ch = c.measuredChannels > 0 ? c.measuredChannels : 2
-                if c.preparedPitchNode == nil || c.preparedPitchSr != sr || c.preparedPitchCh != ch {
-                    needBuild = true
-                }
-                os_unfair_lock_unlock(&c.lock)
-                if needBuild {
-                    let built = SignalsmithPitchNode(sampleRate: sr, channels: Int32(ch))
-                    let lat = built.latencyMs()
-                    os_unfair_lock_lock(&c.lock)
-                    if c.preparedPitchNode == nil || c.preparedPitchSr != sr || c.preparedPitchCh != ch {
-                        c.preparedPitchNode = built
-                        c.preparedPitchSr = sr
-                        c.preparedPitchCh = ch
-                        c.measuredPitchLatencyMs = lat
-                    }
-                    os_unfair_lock_unlock(&c.lock)
-                }
+                ensurePitchNodeAsync(c)
             }
         }
     }
@@ -679,9 +732,6 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
     ) {
         let idx = slot == 0 ? 0 : 1
         let c = slots[idx]
-        var needBuild = false
-        var sr: Double = 44100
-        var ch: Int = 2
         os_unfair_lock_lock(&c.lock)
         c.targetVocalCutDb = vocalCutDb
         c.targetDryGain = dryGain
@@ -690,25 +740,9 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         c.targetEchoFeedback = echoFeedback
         c.targetPitchSemitones = pitchSemitones
         c.targetPitchEngaged = pitchEngaged
-        if pitchEngaged {
-            sr = c.measuredSampleRate > 0 ? c.measuredSampleRate : 44100
-            ch = c.measuredChannels > 0 ? c.measuredChannels : 2
-            if c.preparedPitchNode == nil || c.preparedPitchSr != sr || c.preparedPitchCh != ch {
-                needBuild = true
-            }
-        }
         os_unfair_lock_unlock(&c.lock)
-        if needBuild {
-            let built = SignalsmithPitchNode(sampleRate: sr, channels: Int32(ch))
-            let lat = built.latencyMs()
-            os_unfair_lock_lock(&c.lock)
-            if c.preparedPitchNode == nil || c.preparedPitchSr != sr || c.preparedPitchCh != ch {
-                c.preparedPitchNode = built
-                c.preparedPitchSr = sr
-                c.preparedPitchCh = ch
-                c.measuredPitchLatencyMs = lat
-            }
-            os_unfair_lock_unlock(&c.lock)
+        if pitchEngaged {
+            ensurePitchNodeAsync(c)
         }
     }
 
@@ -774,6 +808,11 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
         return ready
     }
 
+    func startPrepared(player: AVPlayer, rate: Float) {
+        let clampedRate = max(0.5, min(2.0, rate))
+        player.playImmediately(atRate: clampedRate)
+    }
+
     private func readSlotGen(_ c: SlotControls) -> (gen: UInt64, tapGen: UInt64) {
         os_unfair_lock_lock(&c.lock)
         let res = (c.generation, c.tapResolvedGen)
@@ -796,10 +835,15 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
     func prepareSpare(player: AVPlayer, item: AVPlayerItem, slot: Int32, seekSeconds: Double, rate: Float) {
         let idx = slot == 0 ? 0 : 1
         let controls = slots[idx]
+        var wantPitch = false
         os_unfair_lock_lock(&controls.lock)
         let gen = controls.generation
         controls.spareReadyGen = 0
+        wantPitch = controls.targetPitchEngaged
         os_unfair_lock_unlock(&controls.lock)
+        if wantPitch {
+            ensurePitchNodeAsync(controls)
+        }
 
         let clampedRate = max(0.5, min(2.0, rate))
         Task { @MainActor in
@@ -831,7 +875,7 @@ final class SwiftAudioCrossover: NSObject, AudioCrossoverDriver {
             }
             guard readSlotGen(controls).gen == gen, player.status == .readyToPlay, player.currentItem === item, item.status == .readyToPlay else { return }
 
-            // 4. Preroll CoreAudio decoder & tap buffers while paused so play() starts on frame 0 with zero stutter
+            // 4. Preroll CoreAudio decoder & tap buffers while paused so playImmediately starts on frame 0 with zero stutter
             if player.rate == 0 {
                 _ = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
                     player.preroll(atRate: clampedRate) { ok in

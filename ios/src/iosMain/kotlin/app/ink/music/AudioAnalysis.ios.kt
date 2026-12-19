@@ -81,6 +81,7 @@ interface AudioCrossoverDriver {
     fun isTapReady(slot: Int): Boolean
     fun isSpareReady(slot: Int): Boolean
     fun prepareSpare(player: AVPlayer, item: AVPlayerItem, slot: Int, seekSeconds: Double, rate: Float)
+    fun startPrepared(player: AVPlayer, rate: Float)
 }
 
 object AudioFilterBridge {

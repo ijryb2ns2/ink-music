@@ -123,6 +123,11 @@ actual object Sound {
     private var lastNowPlayingPushAt = 0L
     private var lastNowPlayingMoving: Boolean? = null
     private var lastNowPlayingSongKey: String? = null
+    private var lastNowEmitAt = 0L
+    private var lastNowStateKey = ""
+    private var lastCheckMixAt = 0L
+    private var cachedNextLocalId: String? = null
+    private var cachedNextLocalUrl: NSURL? = null
     private var resumed = 0L
     actual val resumedAt: Long get() = resumed
     // the listen being counted: which, when it began, how long it's been heard so far
@@ -362,20 +367,29 @@ actual object Sound {
     private fun applyPitchAlgorithm(
         item: AVPlayerItem,
         rate: Float = _speed.value,
-        dynamicTempo: Boolean = Automix.mode.value == Automix.AUTOMIX,
+        useVarispeed: Boolean = false,
     ) {
         item.audioTimePitchAlgorithm = when {
-            kotlin.math.abs(rate - 1f) > 0.005f -> AVAudioTimePitchAlgorithmVarispeed
-            dynamicTempo -> AVAudioTimePitchAlgorithmTimeDomain
+            kotlin.math.abs(rate - 1f) > 0.005f || useVarispeed -> AVAudioTimePitchAlgorithmVarispeed
             else -> AVAudioTimePitchAlgorithmSpectral
         }
     }
 
-    private fun playAtSpeed(p: AVPlayer = player, mult: Float = 1f) {
+    private fun playAtSpeed(p: AVPlayer = player, mult: Float = 1f, prepared: Boolean = false) {
         ensureAudioSession()
-        p.play()
         val r = (_speed.value * mult).coerceIn(0.5f, 2.0f)
-        if (kotlin.math.abs(r - 1f) > 0.005f) p.rate = r
+        if (prepared) {
+            val driver = AudioFilterBridge.driver
+            if (driver != null) {
+                driver.startPrepared(p, r)
+                return
+            }
+        }
+        if (kotlin.math.abs(r - 1f) > 0.005f) {
+            p.rate = r
+        } else {
+            p.play()
+        }
     }
 
     actual fun setSpeed(rate: Float) {
@@ -726,7 +740,17 @@ actual object Sound {
                             p.seekToTime(CMTimeMakeWithSeconds(a / 1000.0, 600))
                         }
                     }
-                    count(); tell(pushNowPlaying = false); checkMix()
+                    count()
+                    tell(pushNowPlaying = false)
+                    if (fadeJob == null) {
+                        val tNow = nowMs()
+                        val plan = currentPlan
+                        val nearCut = plan != null && position() >= plan.cutMs - 20_000L
+                        if (nearCut || tNow - lastCheckMixAt >= 450L) {
+                            lastCheckMixAt = tNow
+                            checkMix()
+                        }
+                    }
                 }
             }
         }
@@ -876,6 +900,9 @@ actual object Sound {
         planNextId = null
         currentPlan = null
         lastPrepareCheckAt = 0L
+        lastCheckMixAt = 0L
+        cachedNextLocalId = null
+        cachedNextLocalUrl = null
         Automix.setPoint(null)
     }
 
@@ -1332,6 +1359,14 @@ actual object Sound {
             planRepeat != repeating || (len > 0 && planDuration != len)
         if (planInputsDirty || now - lastPrepareCheckAt >= 1_500L) {
             lastPrepareCheckAt = now
+            if (nextSong != null) {
+                val localPath = Offline.filePath(nextSong) ?: AudioAnalysis.cachedPath(nextSong.id)
+                cachedNextLocalId = nextSong.id
+                cachedNextLocalUrl = localPath?.let { NSURL.fileURLWithPath(it) }
+            } else {
+                cachedNextLocalId = null
+                cachedNextLocalUrl = null
+            }
             if (mode == Automix.AUTOMIX) {
                 ensureVocals(s)
                 if (nextSong != null) ensureVocals(nextSong)
@@ -1399,7 +1434,8 @@ actual object Sound {
         if (preloadedId != null && preloadedId != nextSong.id) {
             clearPreloaded()
         }
-        if (pos > plan.cutMs + 1_500L) {
+        val lateAbortMs = if (preloadedId == nextSong.id) 5_000L else 1_500L
+        if (pos > plan.cutMs + lateAbortMs || (preloadedId == nextSong.id && pos >= len - 800L)) {
             Automix.setPoint(null)
             Automix.setStage(Automix.Stage.OFF)
             return
@@ -1432,7 +1468,7 @@ actual object Sound {
         // and keep it upgraded/re-seeked if AudioAnalysis finishes well before cutMs arrives.
         val wantPreloadWindow = pos >= plan.cutMs - 18_000L
         if (wantPreloadWindow) {
-            val cachedFile = (Offline.filePath(nextSong) ?: AudioAnalysis.cachedPath(nextSong.id))?.let { NSURL.fileURLWithPath(it) }
+            val cachedFile = if (cachedNextLocalId == nextSong.id) cachedNextLocalUrl else null
             val nextSlot = 1 - active
             val incoming = players[nextSlot]
             val shouldUpgradeToLocal = preloadedId == nextSong.id && cachedFile != null &&
@@ -1498,7 +1534,8 @@ actual object Sound {
             crossfadeTo(s, nextIdx, nextSong, preloadedUrl!!, plan, alreadyLoaded = true)
             return
         }
-        val cached = (Offline.filePath(nextSong) ?: AudioAnalysis.cachedPath(nextSong.id))?.let { NSURL.fileURLWithPath(it) }
+        val cached = (if (cachedNextLocalId == nextSong.id) cachedNextLocalUrl else null)
+            ?: (Offline.filePath(nextSong) ?: AudioAnalysis.cachedPath(nextSong.id))?.let { NSURL.fileURLWithPath(it) }
         val link = if (cached != null) null else if (nextSong.kind == "youtube") Tube.cachedStream(nextSong.id) else Server.stream(nextSong)
         val nextUrl = cached ?: link?.let { NSURL.URLWithString(it) }
         if (nextUrl == null) {
@@ -1556,9 +1593,9 @@ actual object Sound {
         val incoming = players[nextSlot]
         incoming.automaticallyWaitsToMinimizeStalling = true
         val tempoMatched = plan.matched && kotlin.math.abs(plan.speed - 1.0) >= 0.012
-        val dynamicTempo = Automix.mode.value == Automix.AUTOMIX || tempoMatched
+        val useVarispeed = tempoMatched && kotlin.math.abs(plan.speed - 1.0) <= 0.045
         val item = AVPlayerItem(uRL = nextUrl).apply {
-            applyPitchAlgorithm(this, dynamicTempo = dynamicTempo)
+            applyPitchAlgorithm(this, useVarispeed = useVarispeed)
         }
         val driver = AudioFilterBridge.driver
         driver?.attach(item, nextSlot)
@@ -1601,7 +1638,7 @@ actual object Sound {
         val incoming = players[nextSlot]
         val usePitch = plan.pitchShift != 0
         val tempoMatched = plan.matched && kotlin.math.abs(plan.speed - 1.0) >= 0.012
-        val dynamicTempo = Automix.mode.value == Automix.AUTOMIX || tempoMatched
+        val useVarispeed = tempoMatched && kotlin.math.abs(plan.speed - 1.0) <= 0.045
         val pitchLatMs = if (usePitch) (AudioFilterBridge.driver?.pitchLatencyMs(nextSlot)?.toLong() ?: 58L) else 0L
         val nextDur = nextSong.duration.takeIf { it > 0L }
             ?: (if (nextSong.kind == "youtube") Tube.streamDuration(nextSong.id) else null)
@@ -1610,7 +1647,7 @@ actual object Sound {
         val effectiveStartMs = if (nextDur > 8_000L) rawStartMs.coerceIn(0L, nextDur - 8_000L) else rawStartMs.coerceAtLeast(0L)
         if (!alreadyLoaded) {
             val item = AVPlayerItem(uRL = nextUrl).apply {
-                applyPitchAlgorithm(this, dynamicTempo = dynamicTempo)
+                applyPitchAlgorithm(this, useVarispeed = useVarispeed)
             }
             AudioFilterBridge.driver?.attach(item, nextSlot)
             preloadedSettingsKey = null
@@ -1667,7 +1704,8 @@ actual object Sound {
         )
 
         val inStartMult = if (tempoMatched) (1.0 / plan.speed).toFloat() else 1f
-        playAtSpeed(incoming, mult = inStartMult)
+        val preparedStart = alreadyLoaded && (AudioFilterBridge.driver?.isSpareReady(nextSlot) ?: false)
+        playAtSpeed(incoming, mult = inStartMult, prepared = preparedStart)
 
         active = nextSlot
         index = nextIdx
@@ -1685,7 +1723,6 @@ actual object Sound {
         }
         fetchSkipTalking(nextSong)
         cover(nextSong)
-        ahead()
         topUp()
         fadeJob = scope.launch {
             var elapsed = 0L
@@ -1754,15 +1791,15 @@ actual object Sound {
                 }
                 val k = (elapsed.toDouble() / fadeMs).coerceIn(0.0, 1.0)
 
-                // Apple Music-style dual-deck tempo glide: lock beats from k=0, glide smoothly at >=180ms cadence to avoid CoreAudio phase jitter
-                if (tempoMatched && player.rate > 0f && (now - lastRateAt >= 180L || elapsed + 30L >= fadeMs)) {
+                // Apple Music-style dual-deck tempo glide: lock beats from k=0, glide smoothly at >=320ms cadence to avoid CoreAudio phase jitter
+                if (tempoMatched && player.rate > 0f && (now - lastRateAt >= 320L || elapsed + 30L >= fadeMs)) {
                     lastRateAt = now
                     val glideT = ((k - 0.15) / 0.70).coerceIn(0.0, 1.0)
                     val glide = 0.5 - 0.5 * kotlin.math.cos(kotlin.math.PI * glideT)
                     val curRatio = plan.speed.pow(glide)
                     val outRate = (speedAtStart * curRatio).toFloat().coerceIn(0.5f, 2.0f)
                     val inRate = (speedAtStart * (curRatio / plan.speed)).toFloat().coerceIn(0.5f, 2.0f)
-                    val stepThresh = if (elapsed + 30L >= fadeMs) 0.004f else 0.015f
+                    val stepThresh = if (elapsed + 30L >= fadeMs) 0.004f else 0.018f
                     if (outgoing.rate > 0f && kotlin.math.abs(outgoing.rate - outRate) >= stepThresh) outgoing.rate = outRate
                     if (kotlin.math.abs(player.rate - inRate) >= stepThresh) player.rate = inRate
                 }
@@ -1888,6 +1925,7 @@ actual object Sound {
             AudioFilterBridge.driver?.setRemixFx(nextSlot, 0f, 0.72f, 0f, 375f)
             Automix.clearFade()
             fadeJob = null
+            ahead()
             if ((rideDb < -0.5 && !muted) || usePitch) {
                 val tailDuration = if (usePitch) 6_000L else 4_000L
                 rideJob = scope.launch {
@@ -1942,6 +1980,9 @@ actual object Sound {
         val epoch = queueEpoch
         aheadJob = Here.work.launch {
             if (!immediate) delay(350)
+            while (fadeJob != null && queueEpoch == epoch && queue.getOrNull(index)?.id == activeId) {
+                delay(200)
+            }
             if (queueEpoch != epoch || queue.getOrNull(index)?.id != activeId) return@launch
             // Let a remote active track start playing before spending bandwidth/connections on look-ahead downloads
             if (activeSong.kind == "youtube" && Offline.filePath(activeSong) == null && AudioAnalysis.cachedPath(activeSong.id) == null) {
@@ -2160,11 +2201,13 @@ actual object Sound {
         if (position() > 3_000 || index == 0) seek(0) else { userSelectedTrack = true; pendingResumeMs = 0L; index--; load() }
     }
     actual fun seek(ms: Long) {
+        val wasFading = fadeJob != null
         if (fadeJob != null || rideJob != null) cancelFade()
         invalidatePlan()
         player.seekToTime(CMTimeMakeWithSeconds(ms / 1000.0, 600))
         tell()
         checkMix()
+        if (wasFading) ahead()
         val s = queue.getOrNull(index)
         if (s != null && player.rate > 0f && player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) {
             watchBuffering(s, player.currentItem)
@@ -2232,8 +2275,13 @@ actual object Sound {
         val pos = position()
         val len = length(s)
         val spd = _speed.value
-        _now.value = Now(s, playing, pos, len, index, queue.size, shuffled, repeating, moving = moving, speed = spd)
         val nowTime = nowMs()
+        val stateKey = "${s.id}|$index|${queue.size}|$playing|$moving|$shuffled|$repeating|$spd|$len"
+        if (pushNowPlaying || stateKey != lastNowStateKey || (nowTime - lastNowEmitAt) >= 1_000L) {
+            lastNowEmitAt = nowTime
+            lastNowStateKey = stateKey
+            _now.value = Now(s, playing, pos, len, index, queue.size, shuffled, repeating, moving = moving, speed = spd)
+        }
         val curKey = songKey(s)
         val shouldPush = pushNowPlaying ||
             lastNowPlayingMoving != moving ||

@@ -71,8 +71,6 @@ import kotlin.math.cos
 import kotlin.math.round
 import kotlin.math.sin
 
-private val FACE_LABELS = listOf("FRONT", "OBI", "BACK", "DISC")
-
 private fun wrapSignedDeg(d: Float): Float {
     var v = ((d % 360f) + 360f) % 360f
     if (v >= 180f) v -= 360f
@@ -101,7 +99,7 @@ fun AlbumCase3D(
     val density = LocalDensity.current.density
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val stripReserve = 22.dp
+    val stripReserve = 18.dp
     val boxSide = (side - stripReserve).coerceAtLeast(120.dp)
     val boxPx = boxSide.value * density
     val accent = cover?.accent ?: Ink.ink
@@ -312,31 +310,31 @@ fun AlbumCase3D(
             }
         }
 
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(6.dp))
 
-        // 4-face tactile selector pills
+        // 4-face tactile selector dots
         Row(
-            Modifier.height(18.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            Modifier.height(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            FACE_LABELS.forEachIndexed { idx, label ->
+            repeat(4) { idx ->
                 val selected = activeFace == idx
                 Box(
                     Modifier
-                        .border(1.dp, if (selected) accent else Ink.line)
-                        .background(if (selected) accent.copy(alpha = 0.16f) else Color.Transparent)
+                        .size(width = 16.dp, height = 12.dp)
                         .clickable(
                             remember { MutableInteractionSource() },
                             indication = null,
                             onClick = { snapToFace(idx) },
-                        )
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    BasicText(
-                        label,
-                        style = pixel(9.sp, if (selected) Ink.ink else Ink.dim),
+                    Box(
+                        Modifier
+                            .size(if (selected) 7.dp else 5.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) Ink.ink else Ink.ink.copy(alpha = 0.28f)),
                     )
                 }
             }

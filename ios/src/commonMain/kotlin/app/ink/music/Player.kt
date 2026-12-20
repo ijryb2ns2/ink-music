@@ -615,7 +615,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                         }
                         // active crossfade / automix progress banner overlaid at stage bottom so clearing mixing never resizes the cover stage
                         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
-                            AnimatedVisibility(
+                            androidx.compose.animation.AnimatedVisibility(
                                 visible = !fold && mixing != null,
                                 enter = fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
                                 exit = fadeOut(tween(Motion.EXIT, easing = Motion.expo)),

@@ -260,27 +260,31 @@ actual fun VideoLoop(
     val isPlaying by rememberUpdatedState(playing)
     val mixing by Automix.mixing.collectAsState()
     val online by OfflineNetworkBridge.online.collectAsState()
+    var resolvedSource by remember(url) { mutableStateOf<String?>(null) }
     // Off-main check for local .mp4 cache; start fast with HLS if uncached (outside AutoMix) when online, and promote
     // cleanly to local .mp4 once downloaded. Never mount UIKitView with an uncached network URL while offline so the
     // UIKit punch-hole never obscures the offline static album cover.
-    val resolvedSource by produceState<String?>(null, url, mixing != null, online) {
+    LaunchedEffect(url, mixing != null, online) {
+        if (resolvedSource != null && !resolvedSource!!.startsWith("http")) return@LaunchedEffect
         val local = Here.off { MotionFileCache.cachedPath(url) }
         if (local != null) {
-            value = local
-            return@produceState
+            resolvedSource = local
+            return@LaunchedEffect
         }
         if (!online) {
-            value = null
-            return@produceState
+            resolvedSource = null
+            return@LaunchedEffect
         }
         if (mixing != null) {
             val downloaded = withContext(Dispatchers.IO) { MotionFileCache.videoPath(url) }
-            if (downloaded != null) value = downloaded
-            return@produceState
+            if (downloaded != null) resolvedSource = downloaded
+            return@LaunchedEffect
         }
-        value = url
+        // Stagger uncached HLS AVPlayer cold-start slightly if resolvedSource was previously withheld during AutoMix
+        if (resolvedSource == null) delay(240)
+        resolvedSource = url
         val downloaded = withContext(Dispatchers.IO) { MotionFileCache.videoPath(url) }
-        if (downloaded != null) value = downloaded
+        if (downloaded != null) resolvedSource = downloaded
     }
     val playSource = resolvedSource ?: run {
         LaunchedEffect(url, online) { readyCallback(false) }

@@ -1913,18 +1913,27 @@ actual object Sound {
                     }
                 }
             }
-            if (player.rate > 0f && !userPaused) playAtSpeed(player)
+            if (!userPaused && (player.rate <= 0f || kotlin.math.abs(player.rate - _speed.value) > 0.008f)) {
+                playAtSpeed(player)
+            }
+            outgoing.volume = 0f
             outgoing.pause()
-            outgoing.rate = 1f
-            outgoing.replaceCurrentItemWithPlayerItem(null)
-            outgoing.volume = if (muted) 0f else 1f
-            AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
             AudioFilterBridge.driver?.setCutoffs(nextSlot, 10f, 20000f)
-            AudioFilterBridge.driver?.setMixEffects(outSlot, 0f, 1f, 0f, 375f, 0f, 0f, false)
-            AudioFilterBridge.driver?.setRemixFx(outSlot, 0f, 0.72f, 0f, 375f)
             AudioFilterBridge.driver?.setRemixFx(nextSlot, 0f, 0.72f, 0f, 375f)
             Automix.clearFade()
             fadeJob = null
+            // Defer AVPlayerItem + MTAudioProcessingTap teardown off the exact transition frame
+            scope.launch {
+                delay(320)
+                if (fadeJob == null && active == nextSlot && preloadedId == null) {
+                    outgoing.rate = 1f
+                    outgoing.replaceCurrentItemWithPlayerItem(null)
+                    outgoing.volume = if (muted) 0f else 1f
+                    AudioFilterBridge.driver?.setCutoffs(outSlot, 10f, 20000f)
+                    AudioFilterBridge.driver?.setMixEffects(outSlot, 0f, 1f, 0f, 375f, 0f, 0f, false)
+                    AudioFilterBridge.driver?.setRemixFx(outSlot, 0f, 0.72f, 0f, 375f)
+                }
+            }
             ahead()
             if ((rideDb < -0.5 && !muted) || usePitch) {
                 val tailDuration = if (usePitch) 6_000L else 4_000L

@@ -361,6 +361,18 @@ private fun FrontCoverFace(
         cv * cv * (3f - 2f * cv)
     }
 
+    var showMotion by remember(t.song.id) { mutableStateOf(activeMix == null) }
+    LaunchedEffect(activeMix == null, t.song.id) {
+        if (activeMix == null) {
+            if (!showMotion) {
+                kotlinx.coroutines.delay(420)
+                showMotion = true
+            }
+        } else {
+            showMotion = false
+        }
+    }
+
     Box(
         Modifier
             .fillMaxSize()
@@ -433,7 +445,7 @@ private fun FrontCoverFace(
             } else if (late || t.song.cover == null) {
                 NameCover(t.song.album.ifEmpty { t.song.title }, boxSide)
             }
-            if (activeMix == null) {
+            if (activeMix == null && showMotion) {
                 MovingCover(t.song.artist, t.song.album, t.song.title, t.playing, Modifier.fillMaxSize())
             }
         }

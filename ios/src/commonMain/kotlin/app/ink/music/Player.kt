@@ -534,9 +534,10 @@ fun Player(n: Now, onClose: () -> Unit) {
                         )
                     }
                     val words = lyric != null
-                    AnimatedContent(words, Modifier.weight(1f),
-                        transitionSpec = { fadeIn(tween(Motion.ENTER, easing = Motion.expo)) togetherWith fadeOut(tween(Motion.EXIT, easing = Motion.expo)) },
-                        label = "lyrics") { withLyrics ->
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        AnimatedContent(words, Modifier.fillMaxSize(),
+                            transitionSpec = { fadeIn(tween(Motion.ENTER, easing = Motion.expo)) togetherWith fadeOut(tween(Motion.EXIT, easing = Motion.expo)) },
+                            label = "lyrics") { withLyrics ->
                         Box(Modifier.fillMaxSize().padding(horizontal = sidePad), contentAlignment = Alignment.Center) {
                             if (withLyrics && lyric != null) {
                                 Column(Modifier.widthIn(max = colMax).fillMaxSize()) {
@@ -611,15 +612,18 @@ fun Player(n: Now, onClose: () -> Unit) {
                                 }
                             }
                         }
-                    }
-                    // active crossfade / automix progress banner above controls
-                    AnimatedVisibility(
-                        visible = !fold && mixing != null,
-                        enter = fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
-                        exit = fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
-                    ) {
-                        val m = mixing
-                        if (m != null) MixBar(m, n.song, mixThrough, accent, colMax)
+                        }
+                        // active crossfade / automix progress banner overlaid at stage bottom so clearing mixing never resizes the cover stage
+                        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+                            AnimatedVisibility(
+                                visible = !fold && mixing != null,
+                                enter = fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+                                exit = fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
+                            ) {
+                                val m = mixing
+                                if (m != null) MixBar(m, n.song, mixThrough, accent, colMax)
+                            }
+                        }
                     }
                     // Android-style controls on Ink black with softEdge feather above; folded away when tapping iPhone lyrics
                     AnimatedVisibility(
@@ -1947,6 +1951,17 @@ private fun Sleeve(
         val cv = v.coerceIn(0f, 1f)
         cv * cv * (3f - 2f * cv)
     }
+    var showMotion by remember(t.song.id) { mutableStateOf(activeMix == null) }
+    LaunchedEffect(activeMix == null, t.song.id) {
+        if (activeMix == null) {
+            if (!showMotion) {
+                delay(420)
+                showMotion = true
+            }
+        } else {
+            showMotion = false
+        }
+    }
     Box(modifier.then(wheelModifier).size(side)) {
         if (activeMix != null) {
             Box(Modifier.fillMaxSize().graphicsLayer {
@@ -2006,7 +2021,7 @@ private fun Sleeve(
             }
             else if (c != null) Image(c.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = FilterQuality.Low)
             else if (late || t.song.cover == null) NameCover(t.song.album.ifEmpty { t.song.title }, side)
-            if (t.song.kind != "station" && activeMix == null) MovingCover(t.song.artist, t.song.album, t.song.title, t.playing, Modifier.fillMaxSize())
+            if (t.song.kind != "station" && activeMix == null && showMotion) MovingCover(t.song.artist, t.song.album, t.song.title, t.playing, Modifier.fillMaxSize())
         }
     }
 }
@@ -2064,7 +2079,7 @@ private fun Backdrop(cover: Art?, n: Now, mixing: Automix.Mixing?, mixThrough: S
         }
     }
 
-    // Clean up outgoing AutoMix slot once AutoMix finishes (or finish fading smoothly if cancelled early by seek)
+    // Clean up outgoing AutoMix slot once AutoMix finishes (staggered slightly when already faded out so UIKitView release never collides with the transition frame)
     LaunchedEffect(activeMix != null, n.song.id) {
         if (wasAutoMix && activeMix == null) {
             val startAt = lastMixProgress.coerceIn(0f, 1f)
@@ -2073,6 +2088,7 @@ private fun Backdrop(cover: Art?, n: Now, mixing: Automix.Mixing?, mixThrough: S
                 manualMix.animateTo(1f, tween(320, easing = Motion.expo))
             } else {
                 manualMix.snapTo(1f)
+                delay(180)
             }
             if (activeSlot == 0) slot1 = null else slot0 = null
             wasAutoMix = false

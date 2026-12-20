@@ -430,6 +430,7 @@ private fun LookPart(opened: Long) {
     val marquee by PlayerLook.marquee.collectAsState()
     val nameSize by PlayerLook.nameSize.collectAsState()
     val fullScreen by PlayerLook.fullScreen.collectAsState()
+    val case3D by PlayerLook.case3D.collectAsState()
     val lyricsSize by PlayerLook.lyricsSize.collectAsState()
     val transMode by Lyrics.transMode.collectAsState()
     val aiProvider by AiLyricist.provider.collectAsState()
@@ -458,6 +459,14 @@ private fun LookPart(opened: Long) {
         val covers = listOf<Look?>(null) + PlayerLook.coverLooks
         SettingRow("THE COVER", coverLook?.word ?: "clear", rowOpen, "the album cover on the player") {
             Pick(covers.map { (it?.word ?: "clear") to (it == coverLook) }) { i -> PlayerLook.setCover(covers[i]) }
+        }
+        SettingRow(
+            "3D ALBUM CASE",
+            if (case3D) "on" else "off",
+            rowOpen,
+            "4-face touch-rotatable physical jewel case / sleeve on the player (front, obi spine, tracklist, spinning disc)",
+        ) {
+            Pick(listOf("on" to case3D, "off" to !case3D)) { PlayerLook.setCase3D(it == 0) }
         }
         SettingRow("MOVING COVERS", if (movingOn) "on" else "off", rowOpen, "animated album sleeves on the player and record pages (apple music motion artwork, silent)") {
             Pick(listOf("on" to movingOn, "off" to !movingOn)) { Moving.set(on = it == 0) }

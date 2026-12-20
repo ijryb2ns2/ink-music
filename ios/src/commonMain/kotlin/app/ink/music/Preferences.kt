@@ -50,6 +50,9 @@ object PlayerLook {
     private val _fullScreen = MutableStateFlow(Store.get("look.fullScreen") == "on")
     val fullScreen: StateFlow<Boolean> = _fullScreen
 
+    private val _case3D = MutableStateFlow(Store.get("look.case3D") != "off")
+    val case3D: StateFlow<Boolean> = _case3D
+
     fun setCover(l: Look?) {
         val clean = l?.takeIf { it in coverLooks }
         _cover.value = clean
@@ -60,6 +63,7 @@ object PlayerLook {
     fun setNameSize(s: String) { if (s in SIZES) { _nameSize.value = s; Store.set("look.nameSize", s) } }
     fun setLyricsSize(s: String) { if (s in SIZES) { _lyricsSize.value = s; Store.set("look.lyricsSize", s) } }
     fun setFullScreen(on: Boolean) { _fullScreen.value = on; Store.set("look.fullScreen", if (on) "on" else "off") }
+    fun setCase3D(on: Boolean) { _case3D.value = on; Store.set("look.case3D", if (on) "on" else "off") }
 }
 
 interface FullScreenDriver {

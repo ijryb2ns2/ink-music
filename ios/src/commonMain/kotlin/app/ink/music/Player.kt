@@ -920,7 +920,7 @@ private fun WidePlayer(
                                     Image(img, null, Modifier.offset(off, off).size(side), contentScale = ContentScale.Crop, filterQuality = FilterQuality.None)
                                 }
                             }
-                            Sleeve(t, side, Modifier.clickwheel({ liveT }, scrub, { onDir(-1) }, { onDir(1) }), mixing, mixThrough)
+                            Sleeve(t, side, Modifier, mixing, mixThrough, allow3D = true, wheelModifier = Modifier.clickwheel({ liveT }, scrub, { onDir(-1) }, { onDir(1) }))
                         }
                     }
                 }
@@ -1680,7 +1680,7 @@ private fun Song(
         val live by rememberUpdatedState(t)
         // lyrics up: the cover small (96 dp, the mini player's read as too small under the lines), the words beside it
         if (small) Row(verticalAlignment = Alignment.CenterVertically) {
-            Sleeve(t, 96.dp, Modifier.clickwheel({ live }, scrub, onBack, onNext), mixing, mixThrough)
+            Sleeve(t, 96.dp, Modifier, mixing, mixThrough, allow3D = false, wheelModifier = Modifier.clickwheel({ live }, scrub, onBack, onNext))
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.Top) {
@@ -1694,7 +1694,7 @@ private fun Song(
         } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
             BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 val side = minOf(maxWidth, cap, room)
-                Sleeve(t, side, Modifier.clickwheel({ live }, scrub, onBack, onNext), mixing, mixThrough)
+                Sleeve(t, side, Modifier, mixing, mixThrough, allow3D = true, wheelModifier = Modifier.clickwheel({ live }, scrub, onBack, onNext))
             }
             Spacer(Modifier.height(if (largeWords) 18.dp else 12.dp))
             SongWords(t, large = largeWords, mixing = mixing, mixThrough = mixThrough)
@@ -1853,6 +1853,19 @@ private fun PlayerMorePopup(
                         .padding(vertical = 7.dp),
                 )
             }
+            val case3DOn by PlayerLook.case3D.collectAsState()
+            if (song.kind != "station") {
+                BasicText(
+                    "3D CASE: ${if (case3DOn) "ON" else "OFF"}",
+                    style = pixel(12.sp, if (case3DOn) Ink.ink else Ink.mid),
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                            onClose()
+                            PlayerLook.setCase3D(!case3DOn)
+                        })
+                        .padding(vertical = 7.dp),
+                )
+            }
             BasicText(
                 "OPEN UP NEXT",
                 style = pixel(12.sp, Ink.mid),
@@ -1893,9 +1906,18 @@ private fun PlayerMorePopup(
 }
 
 @Composable
-private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing? = null, mixThrough: State<Float?> = remember { mutableStateOf(null) }) {
+private fun Sleeve(
+    t: Now,
+    side: Dp,
+    modifier: Modifier,
+    mixing: Automix.Mixing? = null,
+    mixThrough: State<Float?> = remember { mutableStateOf(null) },
+    allow3D: Boolean = true,
+    wheelModifier: Modifier = Modifier,
+) {
     val c = rememberCover(t.song.cover, 1200)
     val coverLook by PlayerLook.cover.collectAsState()
+    val case3D by PlayerLook.case3D.collectAsState()
     val density = LocalDensity.current.density
     val pxSide = side.value * density
     val styledCover by produceState<Pair<androidx.compose.ui.graphics.ImageBitmap, Boolean>?>(null, c, coverLook, pxSide) {
@@ -1907,11 +1929,25 @@ private fun Sleeve(t: Now, side: Dp, modifier: Modifier, mixing: Automix.Mixing?
     val activeMix = mixing?.takeIf { it.intoId == t.song.id }
     val prevCover = activeMix?.fromCover?.let { rememberCover(it, 1200) }
     val style = activeMix?.style ?: Automix.STYLE_BLEND
+    if (allow3D && case3D && t.song.kind != "station") {
+        AlbumCase3D(
+            t = t,
+            side = side,
+            cover = c,
+            styledCover = styledCover,
+            late = late,
+            mixing = mixing,
+            mixThrough = mixThrough,
+            prevCover = prevCover,
+            modifier = modifier,
+        )
+        return
+    }
     fun smoothStep(): Float? = if (activeMix == null) null else mixThrough.value?.let { v ->
         val cv = v.coerceIn(0f, 1f)
         cv * cv * (3f - 2f * cv)
     }
-    Box(modifier.size(side)) {
+    Box(modifier.then(wheelModifier).size(side)) {
         if (activeMix != null) {
             Box(Modifier.fillMaxSize().graphicsLayer {
                 val smooth = smoothStep()

@@ -55,6 +55,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicText
@@ -984,6 +987,7 @@ fun BroadsideSheet(
     val layoutStyle by PlayPrefs.posterLayout.collectAsState()
     val colorMode by PlayPrefs.posterColorMode.collectAsState()
     val albumDark by PlayPrefs.posterAlbumDark.collectAsState()
+    val showTranslation by PlayPrefs.posterShowTranslation.collectAsState()
     val customHue by PlayPrefs.posterCustomHue.collectAsState()
     val customSat by PlayPrefs.posterCustomSat.collectAsState()
     val customLight by PlayPrefs.posterCustomLight.collectAsState()
@@ -1011,10 +1015,19 @@ fun BroadsideSheet(
             } else {
                 base
             }
-            curateBroadsideQuotes(withTrans)
+            cleanBroadsideLyrics(withTrans)
         }
     }
+    val hasTranslation = remember(quotes) {
+        quotes.any { it.translation.isNotBlank() && !it.translation.equals(it.words, ignoreCase = true) }
+    }
     var quoteIdx by remember(song?.id) { mutableIntStateOf(0) }
+    LaunchedEffect(song?.id, quotes) {
+        if (quotes.isNotEmpty()) {
+            quoteIdx = bestBroadsideQuoteIndex(quotes)
+        }
+    }
+    var studioTab by remember(song?.id) { mutableStateOf<String?>("lyric") } // "lyric" | "color" | "look" | null
     var showCustomPicker by remember { mutableStateOf(false) }
     var saveNote by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
@@ -1232,6 +1245,7 @@ fun BroadsideSheet(
                             activePick = activePick,
                             coverImg = processedArt ?: art?.image,
                             quote = quote,
+                            showTranslation = showTranslation,
                             bpm = rawSig?.bpm?.takeIf { it > 0 },
                             camelot = rawSig?.camelot,
                             dateHeader = dateHeader,
@@ -1277,172 +1291,310 @@ fun BroadsideSheet(
                         activePick = activePick,
                         coverImg = processedArt ?: art?.image,
                         quote = quote,
+                        showTranslation = showTranslation,
                         bpm = rawSig?.bpm?.takeIf { it > 0 },
                         camelot = rawSig?.camelot,
                         dateHeader = dateHeader,
                         issueTag = issueTag,
+                        onQuoteTap = if (quotes.isNotEmpty()) {
+                            { studioTab = "lyric" }
+                        } else null,
                     )
                 }
             }
 
-            // 3. Studio Customization & Export Controls (revealed cleanly after card is extracted)
+            // 3. Studio Customization & Export Controls (clean tabbed layout after card is extracted)
             AnimatedVisibility(
                 visible = ejected,
                 enter = fadeIn(tween(220)) + expandVertically(tween(260, easing = Motion.expo)),
                 exit = fadeOut(tween(140)) + shrinkVertically(tween(160)),
             ) {
+                val safeQuoteIdx = if (quotes.isEmpty()) 0 else quoteIdx.coerceIn(0, quotes.lastIndex)
                 Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
-                    // Color Swatch Rail: ALBUM + 8 curated swatches + CUSTOM
-                    PosterColorRail(
-                        colorMode = colorMode,
-                        albumDark = albumDark,
-                        customHue = customHue,
-                        customSat = customSat,
-                        customLight = customLight,
-                        albumAccent = art?.accent ?: Ink.ink,
-                        albumHsl = albumHsl,
-                        showCustomPicker = showCustomPicker,
-                        onSelectMode = { mode ->
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            if (mode == "album" && colorMode == "album") {
-                                PlayPrefs.setPosterAlbumDark(!albumDark)
-                            } else {
-                                PlayPrefs.setPosterColorMode(mode)
-                                showCustomPicker = (mode == "custom")
-                            }
-                            saveNote = null
-                        },
-                        onToggleAlbumTone = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            PlayPrefs.setPosterAlbumDark(!albumDark)
-                            saveNote = null
-                        },
-                        onToggleCustom = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            if (colorMode != "custom") {
-                                PlayPrefs.setPosterColorMode("custom")
-                                showCustomPicker = true
-                            } else {
-                                showCustomPicker = !showCustomPicker
-                            }
-                            saveNote = null
-                        },
-                    )
-
-                    AnimatedVisibility(visible = showCustomPicker && colorMode == "custom") {
-                        PosterCustomColorSliders(
-                            hue = customHue,
-                            sat = customSat,
-                            light = customLight,
-                            onChange = { h, s, l ->
-                                PlayPrefs.setPosterCustomColor(h, s, l)
-                                saveNote = null
-                            },
-                        )
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-
-                    // Layout Style Row
+                    // Studio Tab Strip: LYRIC · COLOR · LOOK (+ TRANS quick toggle when lyrics exist)
                     Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        Modifier.fillMaxWidth()
+                            .border(1.dp, Ink.line)
+                            .background(Color(0xFF0A0A0A))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        BasicText("STYLE", style = pixel(9.sp, Ink.dim))
-                        PlayPrefs.POSTER_LAYOUTS.forEach { styleId ->
-                            val active = layoutStyle == styleId
+                        Row(
+                            Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            listOf("lyric" to "LYRIC", "color" to "COLOR", "look" to "LOOK").forEach { (id, label) ->
+                                val active = studioTab == id
+                                Word(
+                                    label,
+                                    pixel(10.sp, if (active) animPalette.accent else Ink.mid),
+                                    touch = 4.dp,
+                                ) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    studioTab = if (active) null else id
+                                }
+                            }
+                        }
+                        if (hasTranslation) {
                             Word(
-                                styleId.uppercase(),
-                                pixel(10.sp, if (active) animPalette.accent else Ink.mid),
+                                "TRANS: ${if (showTranslation) "ON" else "OFF"}",
+                                pixel(10.sp, if (showTranslation) Ink.ink else Ink.dim),
                                 touch = 4.dp,
                             ) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                PlayPrefs.setPosterLayout(styleId)
+                                PlayPrefs.setPosterShowTranslation(!showTranslation)
                                 saveNote = null
                             }
                         }
                     }
 
-                    Spacer(Modifier.height(4.dp))
-
-                    // Art Print Look Row
-                    Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        BasicText("PRINT", style = pixel(9.sp, Ink.dim))
-                        PlayPrefs.POSTER_ART_LOOKS.forEach { lookId ->
-                            val active = artLook == lookId
-                            Word(
-                                lookId.uppercase(),
-                                pixel(10.sp, if (active) Ink.ink else Ink.dim),
-                                touch = 4.dp,
+                    when (studioTab) {
+                        "lyric" -> {
+                            Column(
+                                Modifier.fillMaxWidth()
+                                    .padding(top = 8.dp)
+                                    .border(1.dp, Ink.line)
+                                    .background(Ink.plate.copy(alpha = 0.45f))
+                                    .padding(10.dp),
                             ) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                PlayPrefs.setPosterArtLook(lookId)
-                                saveNote = null
+                                if (quotes.isEmpty()) {
+                                    BasicText("NO LYRICS FOUND FOR THIS TRACK", style = pixel(10.sp, Ink.dim))
+                                } else {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Word("‹ PREV", pixel(10.sp, Ink.mid), touch = 4.dp) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                quoteIdx = (safeQuoteIdx - 1 + quotes.size) % quotes.size
+                                                saveNote = null
+                                            }
+                                            BasicText("${safeQuoteIdx + 1} / ${quotes.size}", style = pixel(10.sp, Ink.ink))
+                                            Word("NEXT ›", pixel(10.sp, Ink.mid), touch = 4.dp) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                quoteIdx = (safeQuoteIdx + 1) % quotes.size
+                                                saveNote = null
+                                            }
+                                        }
+                                        BasicText("FULL SONG", style = pixel(9.sp, Ink.dim))
+                                    }
+                                    val listState = rememberLazyListState()
+                                    LaunchedEffect(song?.id, studioTab == "lyric") {
+                                        if (studioTab == "lyric" && quotes.isNotEmpty()) {
+                                            listState.scrollToItem((safeQuoteIdx - 1).coerceAtLeast(0))
+                                        }
+                                    }
+                                    LazyColumn(
+                                        state = listState,
+                                        modifier = Modifier.fillMaxWidth().heightIn(max = 168.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        itemsIndexed(quotes) { idx, line ->
+                                            val selected = idx == safeQuoteIdx
+                                            val lineTrans = line.translation.takeIf {
+                                                showTranslation && it.isNotBlank() && !it.equals(line.words, ignoreCase = true)
+                                            }
+                                            Row(
+                                                Modifier.fillMaxWidth()
+                                                    .border(1.dp, if (selected) animPalette.accent else Color.Transparent)
+                                                    .background(if (selected) animPalette.accent.copy(alpha = 0.12f) else Color.Transparent)
+                                                    .clickable(remember { MutableInteractionSource() }, indication = null) {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        quoteIdx = idx
+                                                        saveNote = null
+                                                    }
+                                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.Top,
+                                            ) {
+                                                BasicText(
+                                                    (idx + 1).toString().padStart(2, '0'),
+                                                    style = pixel(9.sp, if (selected) animPalette.accent else Ink.dim),
+                                                    modifier = Modifier.width(26.dp).padding(top = 2.dp),
+                                                )
+                                                Column(Modifier.weight(1f)) {
+                                                    BasicText(
+                                                        line.words,
+                                                        style = pixel(11.sp, if (selected) Ink.ink else Ink.ink.copy(alpha = 0.85f)),
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    if (lineTrans != null) {
+                                                        BasicText(
+                                                            lineTrans,
+                                                            style = pixel(9.sp, Ink.dim),
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.padding(top = 2.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        "color" -> {
+                            Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+                                PosterColorRail(
+                                    colorMode = colorMode,
+                                    albumDark = albumDark,
+                                    customHue = customHue,
+                                    customSat = customSat,
+                                    customLight = customLight,
+                                    albumAccent = art?.accent ?: Ink.ink,
+                                    albumHsl = albumHsl,
+                                    showCustomPicker = showCustomPicker,
+                                    onSelectMode = { mode ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        if (mode == "album" && colorMode == "album") {
+                                            PlayPrefs.setPosterAlbumDark(!albumDark)
+                                        } else {
+                                            PlayPrefs.setPosterColorMode(mode)
+                                            showCustomPicker = (mode == "custom")
+                                        }
+                                        saveNote = null
+                                    },
+                                    onToggleAlbumTone = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        PlayPrefs.setPosterAlbumDark(!albumDark)
+                                        saveNote = null
+                                    },
+                                    onToggleCustom = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        if (colorMode != "custom") {
+                                            PlayPrefs.setPosterColorMode("custom")
+                                            showCustomPicker = true
+                                        } else {
+                                            showCustomPicker = !showCustomPicker
+                                        }
+                                        saveNote = null
+                                    },
+                                )
+
+                                AnimatedVisibility(visible = showCustomPicker && colorMode == "custom") {
+                                    PosterCustomColorSliders(
+                                        hue = customHue,
+                                        sat = customSat,
+                                        light = customLight,
+                                        onChange = { h, s, l ->
+                                            PlayPrefs.setPosterCustomColor(h, s, l)
+                                            saveNote = null
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        "look" -> {
+                            Column(
+                                Modifier.fillMaxWidth()
+                                    .padding(top = 8.dp)
+                                    .border(1.dp, Ink.line)
+                                    .background(Ink.plate.copy(alpha = 0.45f))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    BasicText("STYLE", style = pixel(9.sp, Ink.dim))
+                                    PlayPrefs.POSTER_LAYOUTS.forEach { styleId ->
+                                        val active = layoutStyle == styleId
+                                        Word(
+                                            styleId.uppercase(),
+                                            pixel(10.sp, if (active) animPalette.accent else Ink.mid),
+                                            touch = 4.dp,
+                                        ) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            PlayPrefs.setPosterLayout(styleId)
+                                            saveNote = null
+                                        }
+                                    }
+                                }
+                                Row(
+                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    BasicText("PRINT", style = pixel(9.sp, Ink.dim))
+                                    PlayPrefs.POSTER_ART_LOOKS.forEach { lookId ->
+                                        val active = artLook == lookId
+                                        Word(
+                                            lookId.uppercase(),
+                                            pixel(10.sp, if (active) Ink.ink else Ink.dim),
+                                            touch = 4.dp,
+                                        ) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            PlayPrefs.setPosterArtLook(lookId)
+                                            saveNote = null
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
 
                     Spacer(Modifier.height(10.dp))
 
-                    // Action Strip
-                    FlowRow(
+                    // Clean Primary Action Strip
+                    Row(
                         Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        itemVerticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (song != null) {
-                            Box(
-                                Modifier.background(Ink.ink)
-                                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
-                                        if (saving) return@felt
-                                        saving = true
-                                        saveNote = "RENDERING..."
-                                        scope.launch {
-                                            val bmp = renderBroadsidePoster(
-                                                layoutStyle = layoutStyle,
-                                                artLook = artLook,
-                                                palette = palette,
-                                                song = song,
-                                                coverImg = processedArt ?: art?.image,
-                                                quote = quote,
-                                                sourceTag = activePick.sourceTag,
-                                                plays = activePick.plays,
-                                                bpm = rawSig?.bpm?.takeIf { it > 0 },
-                                                camelot = rawSig?.camelot,
-                                                dateHeader = dateHeader,
-                                                issueTag = issueTag,
-                                                textMeasurer = textMeasurer,
-                                            )
-                                            val res = savePosterToPhotos(bmp)
-                                            saveNote = if (res.isSuccess) "SAVED TO PHOTOS" else (res.exceptionOrNull()?.message?.uppercase() ?: "SAVE FAILED")
-                                            saving = false
-                                        }
-                                    })
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                            ) {
-                                BasicText(if (saving) "SAVING..." else "SAVE TO PHOTOS", style = pixel(11.sp, Ink.black))
-                            }
-                            if (quotes.size > 1) {
-                                Word("NEXT QUOTE", pixel(11.sp, Ink.ink), touch = 5.dp) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    quoteIdx = (quoteIdx + 1) % quotes.size
-                                    saveNote = null
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (song != null) {
+                                Box(
+                                    Modifier.background(Ink.ink)
+                                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                                            if (saving) return@felt
+                                            saving = true
+                                            saveNote = "RENDERING..."
+                                            scope.launch {
+                                                val bmp = renderBroadsidePoster(
+                                                    layoutStyle = layoutStyle,
+                                                    artLook = artLook,
+                                                    palette = palette,
+                                                    song = song,
+                                                    coverImg = processedArt ?: art?.image,
+                                                    quote = quote,
+                                                    showTranslation = showTranslation,
+                                                    sourceTag = activePick.sourceTag,
+                                                    plays = activePick.plays,
+                                                    bpm = rawSig?.bpm?.takeIf { it > 0 },
+                                                    camelot = rawSig?.camelot,
+                                                    dateHeader = dateHeader,
+                                                    issueTag = issueTag,
+                                                    textMeasurer = textMeasurer,
+                                                )
+                                                val res = savePosterToPhotos(bmp)
+                                                saveNote = if (res.isSuccess) "SAVED TO PHOTOS" else (res.exceptionOrNull()?.message?.uppercase() ?: "SAVE FAILED")
+                                                saving = false
+                                            }
+                                        })
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                ) {
+                                    BasicText(if (saving) "SAVING..." else "SAVE TO PHOTOS", style = pixel(11.sp, Ink.black))
                                 }
-                            }
-                            val altSong = initialSong ?: now?.song
-                            if (altSong != null && picked?.song != null && altSong.id != picked?.song?.id) {
-                                Word(if (useNow) "YESTERDAY" else "NOW", pixel(11.sp, Ink.mid), touch = 5.dp) {
-                                    useNow = !useNow
-                                    saveNote = null
+                                val altSong = initialSong ?: now?.song
+                                if (altSong != null && picked?.song != null && altSong.id != picked?.song?.id) {
+                                    Word(if (useNow) "YESTERDAY" else "NOW", pixel(10.sp, Ink.mid), touch = 5.dp) {
+                                        useNow = !useNow
+                                        saveNote = null
+                                    }
                                 }
+                                Word("RE-PULL", pixel(10.sp, Ink.dim), touch = 5.dp) { replayExtractor() }
                             }
-                            Word("RE-PULL", pixel(11.sp, Ink.dim), touch = 5.dp) { replayExtractor() }
                         }
                         Word("CLOSE", pixel(11.sp, Ink.ink), touch = 5.dp, onClick = onClose)
                     }
@@ -1895,13 +2047,18 @@ private fun PosterCardView(
     activePick: BroadsidePick?,
     coverImg: ImageBitmap?,
     quote: Line?,
+    showTranslation: Boolean,
     bpm: Int?,
     camelot: String?,
     dateHeader: String,
     issueTag: String,
+    onQuoteTap: (() -> Unit)? = null,
 ) {
     val crispFilter = if (artLook == "dither" || artLook == "pixels") FilterQuality.None else FilterQuality.Low
     val printTag = artLook.uppercase()
+    val quoteTapMod = if (onQuoteTap != null) {
+        Modifier.clickable(remember { MutableInteractionSource() }, indication = null, onClick = onQuoteTap)
+    } else Modifier
 
     if (song == null || activePick == null) {
         Column(Modifier.fillMaxWidth().border(1.dp, palette.line).background(palette.bg).padding(20.dp)) {
@@ -1971,16 +2128,18 @@ private fun PosterCardView(
                     Box(Modifier.fillMaxWidth(0.45f).height(1.dp).background(palette.line))
                     Spacer(Modifier.height(14.dp))
                     if (quote != null) {
-                        BasicText(
-                            "“${quote.words.uppercase()}”",
-                            style = headline(17.sp, palette.fg).copy(textAlign = TextAlign.Center),
-                        )
-                        if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                        Column(quoteTapMod, horizontalAlignment = Alignment.CenterHorizontally) {
                             BasicText(
-                                quote.translation,
-                                style = pixel(12.sp, palette.fg.copy(alpha = 0.82f)).copy(textAlign = TextAlign.Center),
-                                modifier = Modifier.padding(top = 8.dp),
+                                "“${quote.words.uppercase()}”",
+                                style = headline(17.sp, palette.fg).copy(textAlign = TextAlign.Center),
                             )
+                            if (showTranslation && quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                                BasicText(
+                                    quote.translation,
+                                    style = pixel(12.sp, palette.fg.copy(alpha = 0.82f)).copy(textAlign = TextAlign.Center),
+                                    modifier = Modifier.padding(top = 8.dp),
+                                )
+                            }
                         }
                     } else {
                         BasicText(
@@ -2041,9 +2200,11 @@ private fun PosterCardView(
                     Box(Modifier.fillMaxWidth().height(1.dp).background(palette.line))
                     Spacer(Modifier.height(12.dp))
                     if (quote != null) {
-                        BasicText("“${quote.words.uppercase()}”", style = headline(17.sp, palette.fg))
-                        if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
-                            BasicText(quote.translation, style = pixel(12.sp, palette.fg.copy(alpha = 0.84f)), modifier = Modifier.padding(top = 7.dp))
+                        Column(quoteTapMod) {
+                            BasicText("“${quote.words.uppercase()}”", style = headline(17.sp, palette.fg))
+                            if (showTranslation && quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                                BasicText(quote.translation, style = pixel(12.sp, palette.fg.copy(alpha = 0.84f)), modifier = Modifier.padding(top = 7.dp))
+                            }
                         }
                     } else {
                         BasicText(song.album.ifBlank { "INK PRESSINGS" }.uppercase(), style = headline(15.sp, palette.dim))
@@ -2139,9 +2300,11 @@ private fun PosterCardView(
                 Spacer(Modifier.height(12.dp))
 
                 if (quote != null) {
-                    BasicText("“${quote.words.uppercase()}”", style = headline(19.sp, palette.fg))
-                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
-                        BasicText(quote.translation, style = pixel(12.sp, palette.fg.copy(alpha = 0.85f)), modifier = Modifier.padding(top = 7.dp))
+                    Column(quoteTapMod) {
+                        BasicText("“${quote.words.uppercase()}”", style = headline(19.sp, palette.fg))
+                        if (showTranslation && quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                            BasicText(quote.translation, style = pixel(12.sp, palette.fg.copy(alpha = 0.85f)), modifier = Modifier.padding(top = 7.dp))
+                        }
                     }
                 } else {
                     BasicText(song.album.ifBlank { "ARCHIVE PRESSING" }.uppercase(), style = headline(17.sp, palette.dim))
@@ -2208,11 +2371,13 @@ private fun PosterCardView(
                 Spacer(Modifier.height(14.dp))
 
                 if (quote != null) {
-                    BasicText("“${quote.words.uppercase()}”", style = headline(20.sp, palette.fg))
-                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
-                        BasicText(quote.translation, style = pixel(13.sp, palette.fg.copy(alpha = 0.85f)), modifier = Modifier.padding(top = 8.dp))
-                    } else if (quote.roman.isNotBlank() && !quote.roman.equals(quote.words, ignoreCase = true)) {
-                        BasicText(quote.roman.lowercase(), style = pixel(12.sp, palette.dim), modifier = Modifier.padding(top = 8.dp))
+                    Column(quoteTapMod) {
+                        BasicText("“${quote.words.uppercase()}”", style = headline(20.sp, palette.fg))
+                        if (showTranslation && quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                            BasicText(quote.translation, style = pixel(13.sp, palette.fg.copy(alpha = 0.85f)), modifier = Modifier.padding(top = 8.dp))
+                        } else if (showTranslation && quote.roman.isNotBlank() && !quote.roman.equals(quote.words, ignoreCase = true)) {
+                            BasicText(quote.roman.lowercase(), style = pixel(12.sp, palette.dim), modifier = Modifier.padding(top = 8.dp))
+                        }
                     }
                 } else {
                     BasicText(
@@ -2308,21 +2473,30 @@ private fun resolveYesterdayPick(liked: List<Song>): BroadsidePick? {
     }
 }
 
-private fun curateBroadsideQuotes(lines: List<Line>): List<Line> {
+private fun cleanBroadsideLyrics(lines: List<Line>): List<Line> {
     val noise = listOf("作词", "作詞", "作曲", "编曲", "編曲", "制作", "製作", "词/", "曲/", "lyrics by", "produced by", "arranged by", "mixed by")
-    val cleaned = lines.filter { l ->
+    return lines.filter { l ->
         val w = l.words.trim()
-        w.length >= 6 && noise.none { w.lowercase().contains(it) }
+        w.length >= 2 && noise.none { w.lowercase().contains(it) }
     }
-    if (cleaned.isEmpty()) return emptyList()
-    return cleaned.sortedByDescending { l ->
-        var score = 0
+}
+
+private fun bestBroadsideQuoteIndex(lines: List<Line>): Int {
+    if (lines.isEmpty()) return 0
+    var bestIdx = 0
+    var bestScore = Int.MIN_VALUE
+    lines.forEachIndexed { idx, l ->
+        val len = l.words.trim().length
+        var score = if (len < 6) -50 else 0
         if (l.translation.isNotBlank() && !l.translation.equals(l.words, ignoreCase = true)) score += 100
         if (l.roman.isNotBlank() && !l.roman.equals(l.words, ignoreCase = true)) score += 20
-        val len = l.words.trim().length
         if (len in 14..58) score += 40 else if (len in 8..80) score += 15
-        score
-    }.take(16)
+        if (score > bestScore) {
+            bestScore = score
+            bestIdx = idx
+        }
+    }
+    return bestIdx
 }
 
 private fun renderBroadsidePoster(
@@ -2332,6 +2506,7 @@ private fun renderBroadsidePoster(
     song: Song,
     coverImg: ImageBitmap?,
     quote: Line?,
+    showTranslation: Boolean,
     sourceTag: String,
     plays: Int,
     bpm: Int?,
@@ -2439,7 +2614,7 @@ private fun renderBroadsidePoster(
                     )
                     drawText(qM, topLeft = Offset(contentX, y))
                     y += qM.size.height + 20f
-                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                    if (showTranslation && quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
                         val tM = textMeasurer.measure(
                             quote.translation,
                             pixel(28.sp, fg.copy(alpha = 0.84f)).copy(textAlign = TextAlign.Center),
@@ -2519,7 +2694,7 @@ private fun renderBroadsidePoster(
                     )
                     drawText(qM, topLeft = Offset(pad, y))
                     y += qM.size.height + 22f
-                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                    if (showTranslation && quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
                         val tM = textMeasurer.measure(
                             quote.translation,
                             pixel(30.sp, fg.copy(alpha = 0.85f)),
@@ -2617,7 +2792,7 @@ private fun renderBroadsidePoster(
                     )
                     drawText(qM, topLeft = Offset(pad, y))
                     y += qM.size.height + 24f
-                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                    if (showTranslation && quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
                         val tM = textMeasurer.measure(
                             quote.translation,
                             pixel(32.sp, fg.copy(alpha = 0.86f)),
@@ -2717,7 +2892,7 @@ private fun renderBroadsidePoster(
                     )
                     drawText(qM, topLeft = Offset(pad, y))
                     y += qM.size.height + 24f
-                    if (quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
+                    if (showTranslation && quote.translation.isNotBlank() && !quote.translation.equals(quote.words, ignoreCase = true)) {
                         val tM = textMeasurer.measure(
                             quote.translation,
                             pixel(32.sp, fg.copy(alpha = 0.86f)),
@@ -2726,7 +2901,7 @@ private fun renderBroadsidePoster(
                             constraints = Constraints(maxWidth = innerW.toInt()),
                         )
                         drawText(tM, topLeft = Offset(pad, y))
-                    } else if (quote.roman.isNotBlank() && !quote.roman.equals(quote.words, ignoreCase = true)) {
+                    } else if (showTranslation && quote.roman.isNotBlank() && !quote.roman.equals(quote.words, ignoreCase = true)) {
                         val rM = textMeasurer.measure(
                             quote.roman.lowercase(),
                             pixel(26.sp, dim),

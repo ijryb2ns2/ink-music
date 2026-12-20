@@ -521,7 +521,6 @@ fun Player(n: Now, onClose: () -> Unit) {
                                             onClose = { moreOpen = false },
                                             onStandby = { standbyUp = true },
                                             onBroadside = { broadsideUp = true },
-                                            onQueue = { queueUp = true },
                                             onStop = { Sound.stop(); onClose() },
                                         )
                                     }
@@ -722,13 +721,15 @@ fun Player(n: Now, onClose: () -> Unit) {
                                             else -> "sound"
                                         }
                                         Row(
-                                            Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 28.dp else 20.dp),
+                                            Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 28.dp else 24.dp),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Word("up next", pixel(15.sp, SAID), touch = 10.dp) { queueUp = true }
-                                            val none = sing && lines?.isEmpty() == true
-                                            Word(if (none) "no lyrics" else "lyrics", pixel(15.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
+                                            if (n.song.kind != "station") {
+                                                val none = sing && lines?.isEmpty() == true
+                                                Word(if (none) "no lyrics" else "lyrics", pixel(15.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
+                                            }
                                             Word(
                                                 soundLabel,
                                                 pixel(15.sp, if (soundActive) Ink.ink else OFF),
@@ -740,7 +741,6 @@ fun Player(n: Now, onClose: () -> Unit) {
                                                     else -> "tone"
                                                 }
                                             }
-                                            Word("stop", pixel(15.sp, if (n.playing) SAID else OFF), touch = 10.dp) { Sound.stop(); onClose() }
                                         }
                                     }
                                 }
@@ -1788,7 +1788,6 @@ private fun PlayerMorePopup(
     onClose: () -> Unit,
     onStandby: () -> Unit,
     onBroadside: () -> Unit,
-    onQueue: () -> Unit,
     onStop: () -> Unit,
 ) {
     val keptSet by Offline.kept.collectAsState()
@@ -1870,13 +1869,6 @@ private fun PlayerMorePopup(
                         .padding(vertical = 7.dp),
                 )
             }
-            BasicText(
-                "OPEN UP NEXT",
-                style = pixel(12.sp, Ink.mid),
-                modifier = Modifier.fillMaxWidth()
-                    .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt { onClose(); onQueue() })
-                    .padding(vertical = 7.dp),
-            )
             Box(Modifier.padding(vertical = 6.dp).fillMaxWidth().height(1.dp).background(Ink.line))
             if (sleepAt != 0L) {
                 BasicText(
@@ -2442,13 +2434,14 @@ fun MiniPlayer(n: Now, onOpen: () -> Unit) {
                         Heart(n.song, if (wide) 3.dp else 2.5.dp)
                         if (!wide) {
                             Pixel(if (n.playing) PAUSE else PLAY, if (n.playing) "pause" else "play", Ink.ink, cell = 2.dp) { Sound.toggle() }
+                        } else {
+                            Word(
+                                "now",
+                                pixel(13.sp, if (Pages.nowOpen) Ink.ink else Ink.mid),
+                                Modifier.padding(start = 6.dp),
+                                touch = 8.dp,
+                            ) { Pages.nowOpen = !Pages.nowOpen }
                         }
-                        Word(
-                            "now",
-                            pixel(13.sp, if (Pages.nowOpen) Ink.ink else Ink.mid),
-                            Modifier.padding(start = 6.dp),
-                            touch = 8.dp,
-                        ) { Pages.nowOpen = !Pages.nowOpen }
                         Box {
                             Word(
                                 "more",

@@ -461,6 +461,13 @@ object PlayPrefs {
         Store.set("poster.album_dark", if (dark) "on" else "off")
     }
 
+    private val _posterShowTranslation = MutableStateFlow(Store.get("poster.showTrans") != "off")
+    val posterShowTranslation: StateFlow<Boolean> = _posterShowTranslation
+    fun setPosterShowTranslation(on: Boolean) {
+        _posterShowTranslation.value = on
+        Store.set("poster.showTrans", if (on) "on" else "off")
+    }
+
     private val _posterCustomHue = MutableStateFlow(Store.get("poster.hue")?.toFloatOrNull()?.coerceIn(0f, 360f) ?: 14f)
     val posterCustomHue: StateFlow<Float> = _posterCustomHue
 

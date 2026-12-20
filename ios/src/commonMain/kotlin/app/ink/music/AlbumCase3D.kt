@@ -30,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -155,18 +156,16 @@ fun AlbumCase3D(
             title = s.album.ifBlank { s.title },
             artist = s.artist,
             cover = s.cover,
-            songs = 0,
+            year = 0,
             youtube = s.kind == "youtube",
         )
-        val loaded = Here.off {
-            if (alb.id.startsWith("offline:")) {
-                Offline.songsForAlbum(alb)
-            } else {
-                val remote = runCatching {
-                    if (alb.youtube) Tube.songs(alb) else Server.songs(alb.id)
-                }.getOrDefault(emptyList())
-                remote.ifEmpty { Offline.songsForAlbum(alb) }
-            }
+        val loaded = if (alb.id.startsWith("offline:")) {
+            Here.off { Offline.songsForAlbum(alb) }
+        } else {
+            val remote = runCatching {
+                if (alb.youtube) Here.off { Tube.songs(alb) } else Server.songs(alb.id)
+            }.getOrDefault(emptyList())
+            remote.ifEmpty { Here.off { Offline.songsForAlbum(alb) } }
         }
         value = loaded.ifEmpty {
             queueSongs.filter { it.albumId == s.albumId }.ifEmpty { listOf(s) }

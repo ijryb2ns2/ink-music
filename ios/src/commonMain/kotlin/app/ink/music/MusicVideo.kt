@@ -486,7 +486,7 @@ fun MvPlayerOverlay(
             }
 
             // 16:9 Cinema Stage
-            val stageMaxW = if (maxW >= 720.dp) 760.dp else maxW
+            val stageMaxW = if (screenW >= 720.dp) 760.dp else screenW
             Box(
                 Modifier
                     .widthIn(max = stageMaxW)

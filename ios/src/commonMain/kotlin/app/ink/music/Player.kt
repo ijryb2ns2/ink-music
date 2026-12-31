@@ -721,7 +721,7 @@ fun Player(n: Now, onClose: () -> Unit) {
                                             else -> "sound"
                                         }
                                         Row(
-                                            Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 28.dp else 24.dp),
+                                            Modifier.fillMaxWidth().padding(horizontal = if (tabletPortrait) 28.dp else 22.dp),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
@@ -729,6 +729,9 @@ fun Player(n: Now, onClose: () -> Unit) {
                                             if (n.song.kind != "station") {
                                                 val none = sing && lines?.isEmpty() == true
                                                 Word(if (none) "no lyrics" else "lyrics", pixel(15.sp, if (sing && !none) Ink.ink else OFF), touch = 10.dp) { Lyrics.toggle() }
+                                            }
+                                            if (n.song.kind != "station" && n.song.kind != "episode") {
+                                                Word("mv", pixel(15.sp, SAID), touch = 10.dp) { Pages.mvSong = n.song }
                                             }
                                             Word(
                                                 soundLabel,
@@ -878,6 +881,9 @@ private fun WidePlayer(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Spacer(Modifier.weight(1f))
+                if (n.song.kind != "station" && n.song.kind != "episode") {
+                    Word("MV", pixel(12.sp, SAID), Modifier.padding(end = 14.dp), touch = 8.dp) { Pages.mvSong = n.song }
+                }
                 if (broadsideEnabled && n.song.kind != "station" && n.song.kind != "episode") {
                     Word("POSTER", pixel(12.sp, SAID), Modifier.padding(end = 14.dp), touch = 8.dp, onClick = onBroadside)
                 }
@@ -1830,6 +1836,18 @@ private fun PlayerMorePopup(
                         .padding(vertical = 7.dp),
                 )
             }
+            if (song.kind != "station" && song.kind != "episode") {
+                BasicText(
+                    "WATCH OFFICIAL MV",
+                    style = pixel(12.sp, Ink.ink),
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = felt {
+                            onClose()
+                            Pages.mvSong = song
+                        })
+                        .padding(vertical = 7.dp),
+                )
+            }
             if (broadsideEnabled && song.kind != "station" && song.kind != "episode") {
                 BasicText(
                     "LYRIC POSTER",
@@ -2280,7 +2298,7 @@ private val SPEAKER = listOf("##########", "#........#", "#...##...#", "#...##..
 /** The player's controls as pixels, on the speaker's grid. Play and pause nine high, back and next seven (at 3 dp). */
 private val BACK = listOf("#...#", "#..##", "#.###", "#####", "#.###", "#..##", "#...#")
 internal val PLAY = listOf("#....", "##...", "###..", "####.", "#####", "####.", "###..", "##...", "#....")
-private val PAUSE = listOf("##.##", "##.##", "##.##", "##.##", "##.##", "##.##", "##.##", "##.##", "##.##")
+internal val PAUSE = listOf("##.##", "##.##", "##.##", "##.##", "##.##", "##.##", "##.##", "##.##", "##.##")
 internal val NEXT = listOf("#...#", "##..#", "###.#", "#####", "###.#", "##..#", "#...#")
 internal val SHUFFLE = listOf("........#..", "##....#####", "..#..#..#..", "...##......", "..#..#..#..", "##....#####", "........#..")
 private val REPEAT = listOf("..#........", ".##########", "#.#.......#", "#.........#", "#.......#.#", "##########.", "........#..")

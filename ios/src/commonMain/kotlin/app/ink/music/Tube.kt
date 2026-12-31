@@ -1765,4 +1765,178 @@ object Tube {
         else api.searchSongs("$artist $title", 8).firstOrNull { s -> Search.fold(s.title.substringBefore(" (")) == t && s.artists.any(::by) }
             ?.let { s -> s.albumId?.let { Album(it, s.album.orEmpty(), s.artists.joinToString(", "), s.art, 0, youtube = true) } }
     }
+
+    data class MvCandidate(
+        val videoId: String,
+        val title: String,
+        val artist: String,
+        val cover: String?,
+        val durationMs: Long,
+        val official: Boolean,
+        val kindLabel: String,
+    )
+
+    private val foundVideos = HashMap<String, Pair<TubeStream.VideoStream, Long>>()
+    private val mvSearchCache = HashMap<String, List<MvCandidate>>()
+    private val mvJunkRe = Regex(
+        """\b(?:reaction|reacts|cover\s+by|piano\s+cover|guitar\s+cover|drum\s+cover|vocal\s+cover|karaoke|off\s+vocal|instrumental|slowed|sped\s+up|nightcore|8d\s+audio|1\s+hour|teaser|trailer|making\s+of|behind\s+the\s+scenes|fancam|unboxing|dance\s+practice)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val mvOfficialWordRe = Regex(
+        """\b(?:official\s*(?:music\s*)?video|official\s*m/v|m/v|mv)\b|官方\s*mv|官方版""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val mvLyricWordRe = Regex("""\b(?:lyric\s*video|lyrics?)\b|歌詞版|動態歌詞""", RegexOption.IGNORE_CASE)
+    private val mvVisualizerRe = Regex("""\bvisualizer\b|視覺""", RegexOption.IGNORE_CASE)
+    private val mvAudioWordRe = Regex("""\b(?:official\s*audio|audio\s*only|topic)\b|純享|音頻""", RegexOption.IGNORE_CASE)
+
+    /** Finds ranked official music video candidates for [song] (works for both YouTube and server songs). */
+    fun findMusicVideos(song: Song, max: Int = 6): List<MvCandidate> {
+        val cacheKey = "${song.id}|${song.title}|${song.artist}"
+        guard.run { mvSearchCache[cacheKey] }?.let { return it }
+
+        val cleanTitle = cleanYtTitle(song.title).ifEmpty { song.title }.trim()
+        val baseTitle = baseTrackTitle(song.title).ifEmpty { cleanTitle }
+        val leadArtist = cleanYtArtist(song.artist.substringBefore(',')).ifEmpty { song.artist }.trim()
+        val primaryQuery = listOf(cleanTitle, leadArtist).filter { it.isNotBlank() }.joinToString(" ")
+        if (primaryQuery.isBlank()) return emptyList()
+
+        val rawPrimary = runCatching { api.searchVideos(primaryQuery, 15) }.getOrDefault(emptyList())
+        val hasStrongOmv = rawPrimary.any { it.musicVideoType == "MUSIC_VIDEO_TYPE_OMV" }
+        val rawSecondary = if (!hasStrongOmv) {
+            val q2 = listOf(baseTitle, leadArtist, "official music video").filter { it.isNotBlank() }.joinToString(" ")
+            runCatching { api.searchVideos(q2, 10) }.getOrDefault(emptyList())
+        } else emptyList()
+
+        val aliases = if (song.kind == "youtube") aliasesOf(song.id) else emptySet()
+        val aliasVideoIds = guard.run {
+            aliases.filter { it in videoThumbIds }
+        }.toSet()
+
+        val songLower = song.title.lowercase()
+        val songIsLive = isLiveVersion(song)
+        val songTitles = trackTitleOptions(song.title)
+        val songArtists = artistTokens(song.artist)
+        val baseFold = Search.fold(baseTitle)
+
+        val candidates = (rawPrimary + rawSecondary)
+            .distinctBy { it.videoId }
+            .filter { t ->
+                val tl = t.title.lowercase()
+                val junkHit = mvJunkRe.find(tl)?.value
+                if (junkHit != null && junkHit !in songLower) return@filter false
+                if (t.seconds in 1..44 && song.duration > 60_000L) return@filter false
+                if (t.videoId in aliasVideoIds) return@filter true
+                val candTitles = trackTitleOptions(t.title)
+                val candFold = Search.fold(cleanYtTitle(t.title).ifEmpty { t.title })
+                val titleOk = (songTitles.isNotEmpty() && candTitles.any { it in songTitles }) ||
+                    (baseFold.length >= 2 && candFold.contains(baseFold)) ||
+                    (candFold.length >= 2 && baseFold.contains(candFold))
+                titleOk
+            }
+            .map { t ->
+                val tl = t.title.lowercase()
+                val al = t.artists.joinToString(", ").lowercase()
+                val isOmv = t.musicVideoType == "MUSIC_VIDEO_TYPE_OMV"
+                val isAlias = t.videoId in aliasVideoIds
+                val isLyric = mvLyricWordRe.containsMatchIn(tl)
+                val isVis = mvVisualizerRe.containsMatchIn(tl)
+                val isAudio = mvAudioWordRe.containsMatchIn(tl) || mvAudioWordRe.containsMatchIn(al)
+                val isLive = isLiveTitle(t.title)
+                val hasOfficialWord = mvOfficialWordRe.containsMatchIn(tl) || "vevo" in al
+
+                var score = 0
+                if (isAlias) score += 280
+                if (isOmv) score += 520
+                if (!t.isUgc) score += 140 else score -= 240
+                if (hasOfficialWord) score += 180
+                if (isLyric) score -= 85
+                if (isVis) score -= 65
+                if (isAudio) score -= 220
+                if (isLive && !songIsLive) score -= 110
+
+                val candArtists = t.artists.flatMap(::artistTokens)
+                val candTitleFold = Search.fold(t.title)
+                val artistMatch = songArtists.isNotEmpty() && (
+                    songArtists.any { a -> candArtists.any { b -> a == b || a in b || b in a } } ||
+                        songArtists.any { a -> a.length >= 2 && a in candTitleFold }
+                    )
+                if (artistMatch) score += 150 else if (songArtists.isNotEmpty()) score -= 120
+
+                if (song.duration > 0L && t.seconds > 0) {
+                    val diff = kotlin.math.abs(t.seconds * 1000L - song.duration)
+                    if (diff <= 45_000L) score += 60
+                    else if (t.seconds * 1000L > maxOf(song.duration * 2, song.duration + 180_000L)) score -= 200
+                }
+
+                val official = (isOmv || hasOfficialWord || isAlias) && !t.isUgc && !isLyric && !isAudio && (!isLive || songIsLive)
+                val kindLabel = when {
+                    official && !isVis -> "OFFICIAL MV"
+                    isLive -> "LIVE"
+                    isLyric -> "LYRIC VIDEO"
+                    isVis -> "VISUALIZER"
+                    else -> "VIDEO"
+                }
+                score to MvCandidate(
+                    videoId = t.videoId,
+                    title = t.title,
+                    artist = t.artists.joinToString(", ").ifBlank { song.artist },
+                    cover = t.art ?: song.cover,
+                    durationMs = t.seconds * 1000L,
+                    official = official,
+                    kindLabel = kindLabel,
+                )
+            }
+            .sortedByDescending { it.first }
+            .map { it.second }
+            .toMutableList()
+
+        // Ensure linked MPTC->rawVideoId alias is always available even if search didn't surface it
+        for (aid in aliasVideoIds) {
+            if (candidates.none { it.videoId == aid }) {
+                candidates.add(
+                    0,
+                    MvCandidate(
+                        videoId = aid,
+                        title = song.title,
+                        artist = song.artist,
+                        cover = song.cover,
+                        durationMs = song.duration,
+                        official = true,
+                        kindLabel = "OFFICIAL MV",
+                    ),
+                )
+            }
+        }
+
+        val final = candidates.distinctBy { it.videoId }.take(max)
+        if (final.isNotEmpty()) guard.run {
+            if (mvSearchCache.size > 128) mvSearchCache.clear()
+            mvSearchCache[cacheKey] = final
+        }
+        return final
+    }
+
+    /** Resolves and caches a playable music video stream (HLS preferred, muxed MP4 fallback). */
+    fun videoStream(videoId: String, preferAnonymous: Boolean = SoundPrefs.stealthStreams.value): TubeStream.VideoStream? {
+        guard.run {
+            foundVideos[videoId]?.takeIf { nowMs() - it.second < 4 * 3_600_000L }?.first
+        }?.let { return it }
+        val perId = guard.run { streamLocks.getOrPut("vid:$videoId") { Guard() } }
+        return perId.run {
+            guard.run {
+                foundVideos[videoId]?.takeIf { nowMs() - it.second < 4 * 3_600_000L }?.first
+            }?.let { return@run it }
+            val vs = streams.videoStream(videoId, preferAnonymous = preferAnonymous) ?: return@run null
+            guard.run {
+                if (foundVideos.size > 64) foundVideos.clear()
+                foundVideos[videoId] = vs to nowMs()
+            }
+            vs
+        }
+    }
+
+    fun invalidateVideoStream(videoId: String) {
+        guard.run { foundVideos.remove(videoId) }
+    }
 }

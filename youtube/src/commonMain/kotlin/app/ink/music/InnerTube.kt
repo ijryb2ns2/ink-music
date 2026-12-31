@@ -20,7 +20,7 @@ class InnerTube(
         val videoId: String, val title: String, val artists: List<String>,
         val album: String?, val albumId: String?, val seconds: Int, val art: String?,
         val isVideo: Boolean = false, val isExplicit: Boolean = false, val rawVideoId: String? = null,
-        val isUgc: Boolean = false,
+        val isUgc: Boolean = false, val musicVideoType: String = "",
     )
 
     /** A record, playlist or artist as a tile or a row: its browse id ("MPREb_", "VL", "UC"). */
@@ -254,7 +254,7 @@ class InnerTube(
             val isVid = "i.ytimg.com" in rawUrl || (w > 0 && h > 0 && w > h * 1.15) || (mvType.isNotEmpty() && mvType != "MUSIC_VIDEO_TYPE_ATV")
             Track(id, text(r.optJSONObject("title")), artists, album?.optString("text"), browse(album)?.optString("browseId"),
                 text(r.optJSONObject("lengthText")).let { if (TIME.matches(it)) seconds(it) else 0 }, art(r.optJSONObject("thumbnail")),
-                isVideo = isVid, isExplicit = explicitBadge(r), isUgc = isUgc)
+                isVideo = isVid, isExplicit = explicitBadge(r), isUgc = isUgc, musicVideoType = mvType)
         }
         val collected = ArrayList(parsePanelTracks(res))
         if (collected.size < max) {
@@ -754,7 +754,7 @@ class InnerTube(
             val isUgc = mvType == "MUSIC_VIDEO_TYPE_UGC"
             val isVid = "i.ytimg.com" in rawUrl || (w > 0 && h > 0 && w > h * 1.15) || (mvType.isNotEmpty() && mvType != "MUSIC_VIDEO_TYPE_ATV")
             val artUrl = rawUrl.takeIf { it.isNotEmpty() }?.replace(Regex("=w\\d+-h\\d+"), "=w600-h600")
-            return Track(videoId, title, artists, album, albumId, length, artUrl, isVideo = isVid, isExplicit = explicitBadge(r), isUgc = isUgc)
+            return Track(videoId, title, artists, album, albumId, length, artUrl, isVideo = isVid, isExplicit = explicitBadge(r), isUgc = isUgc, musicVideoType = mvType)
         }
 
         /** A tile: a record, playlist or artist; a mix that only plays (no page), as its playlist. */
@@ -803,7 +803,7 @@ class InnerTube(
             val isUgc = mvType == "MUSIC_VIDEO_TYPE_UGC"
             val isVid = "i.ytimg.com" in rawUrl || (w > 0 && h > 0 && w > h * 1.15) || (mvType.isNotEmpty() && mvType != "MUSIC_VIDEO_TYPE_ATV")
             val artUrl = rawUrl.takeIf { it.isNotEmpty() }?.replace(Regex("=w\\d+-h\\d+"), "=w600-h600")
-            return Track(videoId, title, artists, album, albumId, length, artUrl, isVideo = isVid, isExplicit = explicitBadge(c), isUgc = isUgc)
+            return Track(videoId, title, artists, album, albumId, length, artUrl, isVideo = isVid, isExplicit = explicitBadge(c), isUgc = isUgc, musicVideoType = mvType)
         }
 
         /** Parses YouTube Music's Top Result card (`musicCardShelfRenderer`) when it points to an album or artist. */

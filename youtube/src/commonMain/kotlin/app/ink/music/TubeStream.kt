@@ -26,6 +26,7 @@ interface TubeJs {
  */
 class TubeStream(private val js: TubeJs, private val dir: File, private val signed: InnerTube? = null) {
     data class Stream(val url: String, val mime: String, val kbps: Int, val how: String, val durationMs: Long = 0L)
+    data class VideoStream(val url: String, val mime: String, val quality: String, val how: String, val durationMs: Long = 0L)
 
     private val guard = Guard()
     private var t: InnerTube? = null
@@ -175,6 +176,16 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
         }
         log("$videoId: ${s?.how ?: "none"} in ${nowMs() - t0} ms")
         return s
+    }
+
+    /** Resolves an AVPlayer-playable music video stream (adaptive HLS .m3u8 preferred, muxed MP4 fallback). */
+    fun videoStream(videoId: String, preferAnonymous: Boolean = false): VideoStream? {
+        val t0 = nowMs()
+        val picked = visionVideo(videoId)
+            ?: iosVideo(videoId)
+            ?: if (signed != null && !preferAnonymous) webVideo(videoId) else null
+        log("$videoId video: ${picked?.let { "${it.how} ${it.quality}" } ?: "none"} in ${nowMs() - t0} ms")
+        return picked
     }
 
     private var visitor: String? = null
@@ -337,6 +348,110 @@ class TubeStream(private val js: TubeJs, private val dir: File, private val sign
         if (probeCode !in 200..206) return null.also { log("$videoId: the ios client's turned away ($probeCode)") }
         Stream(link, pick.optString("mimeType").substringBefore(';'), rate(pick) / 1000, "ios client", durationMs(answer, pick)).also { log("$videoId: ios client, ${it.kbps} kbps") }
     }.onFailure { log("$videoId ios: $it") }.getOrNull()
+
+    private fun visionVideo(videoId: String): VideoStream? = runCatching {
+        val client = JSONObject().put("clientName", "VISIONOS").put("clientVersion", VISION_VERSION).put("clientScreen", "WATCH").put("platform", "MOBILE")
+            .put("deviceMake", "Apple").put("deviceModel", "RealityDevice14,1").put("osName", "visionOS").put("osVersion", "25.6.0.23O471").put("hl", "en").put("gl", "US")
+        val v = ensureVisitor() ?: return null
+        val cpn = (1..16).map { CPN[kotlin.random.Random.nextInt(CPN.length)] }.joinToString("")
+        val headers = mapOf("Content-Type" to "application/json", "User-Agent" to VISION_UA, "X-Goog-Visitor-Id" to v)
+        client.put("visitorData", v)
+        val body = JSONObject().put("videoId", videoId).put("cpn", cpn).put("contentCheckOk", true).put("racyCheckOk", true)
+            .put("context", JSONObject().put("client", client))
+        val reply = http("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", "POST", headers, body.toString().encodeToByteArray(), connectMs = 5_000, readMs = 6_000)
+        if (reply.code == 429) { recordRateLimit(severe = true, "vision video 429"); return null }
+        if (reply.code == 403) { recordRateLimit(severe = false, "vision video 403"); dropVisitor(); return null }
+        val answer = JSONObject(reply.text)
+        if (answer.optJSONObject("playabilityStatus")?.optString("status") != "OK") return null
+        extractPlayableVideo(answer, "visionos")
+    }.onFailure { log("$videoId visionos video: $it") }.getOrNull()
+
+    private fun iosVideo(videoId: String): VideoStream? = runCatching {
+        val client = JSONObject().put("clientName", "IOS").put("clientVersion", IOS_VERSION).put("deviceMake", "Apple").put("deviceModel", "iPhone16,2")
+            .put("osName", "iPhone").put("osVersion", "18.3.2.22D82").put("hl", "en").put("gl", "US")
+        val body = JSONObject().put("videoId", videoId).put("context", JSONObject().put("client", client)).put("racyCheckOk", true).put("contentCheckOk", true)
+        val r = http("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", "POST",
+            mapOf("Content-Type" to "application/json", "User-Agent" to IOS_UA), body.toString().encodeToByteArray(), connectMs = 5_000, readMs = 6_000)
+        if (r.code == 429) { recordRateLimit(severe = true, "ios video 429"); return null }
+        val answer = JSONObject(r.text)
+        if (answer.optJSONObject("playabilityStatus")?.optString("status") != "OK") return null
+        extractPlayableVideo(answer, "ios")
+    }.onFailure { log("$videoId ios video: $it") }.getOrNull()
+
+    private fun webVideo(videoId: String): VideoStream? = runCatching {
+        val (tube, s) = ready() ?: return null
+        val url = s.playerUrl ?: return null
+        val pot = js.poToken(videoId)
+        val answer = tube.player(videoId, sts, pot)
+        if (answer.optJSONObject("playabilityStatus")?.optString("status") != "OK") return null
+        extractPlayableVideo(answer, "web") { rawUrl, rawCipher ->
+            val cipher = rawCipher?.split('&')?.associate { kv ->
+                kv.substringBefore('=') to urlDecode(kv.substringAfter('='))
+            }
+            var link = cipher?.get("url") ?: rawUrl ?: return@extractPlayableVideo null
+            val n = Regex("[?&]n=([^&]+)").find(link)?.groupValues?.get(1)?.let(::urlDecode)
+            val (sig, nAnswer) = js.solve(url, code ?: return@extractPlayableVideo null, cipher?.get("s"), n)
+                ?: return@extractPlayableVideo null
+            if (cipher != null) link += "&" + (cipher["sp"] ?: "signature") + "=" + urlEncode(sig ?: return@extractPlayableVideo null)
+            if (n != null && nAnswer != null) {
+                link = link.replace("n=" + urlEncode(n), "n=" + urlEncode(nAnswer)).let { if (it == link) link.replace("n=$n", "n=$nAnswer") else it }
+            }
+            streaming?.let { link += "&pot=" + urlEncode(it) }
+            link
+        }
+    }.onFailure { log("$videoId web video: $it") }.getOrNull()
+
+    private fun extractPlayableVideo(
+        answer: JSONObject,
+        howPrefix: String,
+        solveLink: ((String?, String?) -> String?)? = null,
+    ): VideoStream? {
+        val sd = answer.optJSONObject("streamingData") ?: return null
+        val baseDuration = answer.optJSONObject("videoDetails")?.optString("lengthSeconds")?.toLongOrNull()?.takeIf { it > 0L }?.times(1000L) ?: 0L
+
+        // 1. Prefer adaptive HLS master playlist (native AVPlayer playback up to 1080p/4K with synchronized AAC audio)
+        val hlsUrl = sd.optString("hlsManifestUrl").takeIf { it.isNotEmpty() }
+        if (hlsUrl != null) {
+            val hlsCheck = runCatching {
+                val r = http(hlsUrl, connectMs = 4_500, readMs = 4_500, follow = 3)
+                if (r.code !in 200..299 || "#EXTM3U" !in r.text) return@runCatching null
+                val firstVariant = r.text.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") }
+                if (firstVariant != null) {
+                    val vr = http(firstVariant, connectMs = 3_500, readMs = 3_500, follow = 3)
+                    if (vr.code !in 200..299) return@runCatching null
+                }
+                val maxHeight = Regex("""RESOLUTION=\d+x(\d+)""").findAll(r.text)
+                    .mapNotNull { it.groupValues[1].toIntOrNull() }
+                    .maxOrNull()
+                val qLabel = if (maxHeight != null && maxHeight > 0) "HLS ${maxHeight}P" else "HLS HD"
+                recordHealthy()
+                VideoStream(hlsUrl, "application/x-mpegURL", qLabel, "$howPrefix hls", baseDuration)
+            }.getOrNull()
+            if (hlsCheck != null) return hlsCheck
+        }
+
+        // 2. Fallback: progressive muxed MP4 formats (both H.264 video + AAC audio)
+        val formats = sd.optJSONArray("formats") ?: return null
+        val mp4s = (0 until formats.length())
+            .map { formats.getJSONObject(it) }
+            .filter { it.optString("mimeType").startsWith("video/mp4") }
+            .sortedWith(compareByDescending<JSONObject> { it.optInt("height") }.thenByDescending { rate(it) })
+        for (pick in mp4s) {
+            val rawUrl = pick.optString("url").takeIf { it.isNotEmpty() }
+            val cipher = pick.optString("signatureCipher").takeIf { it.isNotEmpty() }
+            val link = when {
+                solveLink != null -> solveLink(rawUrl, cipher)
+                else -> rawUrl
+            } ?: continue
+            val probeCode = probe(link, pick.optString("contentLength").toLongOrNull())
+            if (probeCode in 200..206) {
+                val h = pick.optInt("height")
+                val qLabel = if (h > 0) "MP4 ${h}P" else "MP4"
+                return VideoStream(link, "video/mp4", qLabel, "$howPrefix mp4", durationMs(answer, pick).takeIf { it > 0L } ?: baseDuration)
+            }
+        }
+        return null
+    }
 
     private fun durationMs(answer: JSONObject, pick: JSONObject): Long =
         pick.optString("approxDurationMs").toLongOrNull()?.takeIf { it > 0L }

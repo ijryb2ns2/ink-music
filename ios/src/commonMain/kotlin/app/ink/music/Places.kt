@@ -93,6 +93,8 @@ object Pages {
     var queue by mutableStateOf(false)
     /** The compact floating NOW drawer from the mini player's NOW button. */
     var nowOpen by mutableStateOf(false)
+    /** Official Music Video theater overlay target song. */
+    var mvSong by mutableStateOf<Song?>(null)
     /** The top page's frost, for the mini player's soft edge over it. */
     var frost by mutableStateOf<HazeState?>(null)
     fun open(p: Page) { stack += p }
@@ -267,6 +269,15 @@ fun Places() {
             last?.let { n -> Player(now ?: n) { Pages.player = false } }
         }
         SongMenuOverlay()
+        AnimatedVisibility(
+            Pages.mvSong != null,
+            enter = slideInVertically(tween(Motion.ENTER, easing = Motion.expo)) { it / 6 } + fadeIn(tween(Motion.ENTER, easing = Motion.expo)),
+            exit = slideOutVertically(tween(Motion.EXIT, easing = Motion.expo)) { it / 6 } + fadeOut(tween(Motion.EXIT, easing = Motion.expo)),
+        ) {
+            Pages.mvSong?.let { mvTarget ->
+                MvPlayerOverlay(song = mvTarget, onClose = { Pages.mvSong = null })
+            }
+        }
     }
 }
 

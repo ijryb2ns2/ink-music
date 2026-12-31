@@ -3116,6 +3116,15 @@ fun SongMenuOverlay() {
                                     SongMenu.close()
                                 }
 
+                                PixelMenuAction(
+                                    icon = PX_VIDEO,
+                                    label = "WATCH OFFICIAL MV",
+                                    hint = "MV",
+                                ) {
+                                    SongMenu.close()
+                                    Pages.mvSong = s
+                                }
+
                                 Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(Ink.line))
 
                                 PixelMenuAction(
